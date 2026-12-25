@@ -331,6 +331,74 @@ _OPAQUE_REASONING_ROW_KEYS = frozenset(
 _OPAQUE_REASONING_PART_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 
+def _part_has_opaque_reasoning(part: Any) -> bool:
+    if not isinstance(part, Mapping):
+        return False
+    if part.get("type") in _OPAQUE_REASONING_PART_TYPES:
+        return True
+    if part.get("signature") or part.get("encrypted_content"):
+        return True
+    return False
+
+
+def _is_compaction_item(item: Any) -> bool:
+    return isinstance(item, Mapping) and item.get("type") == "compaction"
+
+
+def _strip_row_opaque_reasoning(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of row with opaque reasoning fields and content blocks removed.
+
+    Genuine native compaction items (``type == "compaction"``) are preserved byte-identically
+    in their original order while any other reasoning items, parts, or keys on the same row
+    are removed.
+    """
+    is_tool_row = row.get("role") == "tool"
+    is_row_compaction = row.get("type") == "compaction"
+    stripped_codex_reasoning = False
+    cleaned: dict[str, Any] = {}
+    for k, v in row.items():
+        if k in _OPAQUE_REASONING_ROW_KEYS:
+            if k in ("codex_reasoning_items", "reasoning_details"):
+                if isinstance(v, list):
+                    kept_compaction = [
+                        copy.deepcopy(item) for item in v if _is_compaction_item(item)
+                    ]
+                    if kept_compaction:
+                        cleaned[k] = kept_compaction
+                        if k == "codex_reasoning_items" and len(kept_compaction) < len(v):
+                            stripped_codex_reasoning = True
+                    elif k == "codex_reasoning_items":
+                        stripped_codex_reasoning = True
+                elif k == "codex_reasoning_items":
+                    stripped_codex_reasoning = True
+                continue
+            if k == "encrypted_content" and is_row_compaction:
+                cleaned[k] = copy.deepcopy(v)
+                continue
+            if (
+                is_tool_row
+                and k == "_anthropic_content_blocks"
+                and isinstance(v, list)
+                and not any(_part_has_opaque_reasoning(p) for p in v)
+            ):
+                cleaned[k] = copy.deepcopy(v)
+            continue
+        cleaned[k] = copy.deepcopy(v)
+    if stripped_codex_reasoning and isinstance(cleaned.get("codex_message_items"), list):
+        cleaned["codex_message_items"] = [
+            {mk: mv for mk, mv in item.items() if mk != "id"}
+            if isinstance(item, dict)
+            else item
+            for item in cleaned["codex_message_items"]
+        ]
+    content = cleaned.get("content")
+    if isinstance(content, list):
+        cleaned["content"] = [
+            p for p in content if _is_compaction_item(p) or not _part_has_opaque_reasoning(p)
+        ]
+    return cleaned
+
+
 def _strip_opaque_reasoning_for_summarizer(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -357,6 +425,66 @@ def _strip_opaque_reasoning_for_summarizer(
             cleaned["content"] = kept_parts
         sanitized.append(cleaned)
     return sanitized
+
+
+def _strip_in_turn_reasoning_if_compacted(
+    original_messages: list[dict[str, Any]],
+    output_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Strip opaque reasoning from all remaining rows of the in-flight turn when any row of that turn was compacted.
+
+    When nothing in the in-flight turn was dropped, summarized, or modified, return output_rows unchanged.
+    Genuine native compaction items (``type == "compaction"``) are preserved byte-identically while any
+    other reasoning on the same row is removed.
+    """
+    orig_start = selection._current_turn_start_index(original_messages)
+    if orig_start < 0:
+        return output_rows
+    out_start = selection._current_turn_start_index(output_rows)
+    if out_start >= 0 and output_rows[out_start:] == original_messages[orig_start:]:
+        return output_rows
+    strip_from = out_start if out_start >= 0 else 0
+    return [
+        copy.deepcopy(row) if idx < strip_from else _strip_row_opaque_reasoning(row)
+        for idx, row in enumerate(output_rows)
+    ]
+
+
+def _in_flight_turn_structure(
+    candidate: list[dict[str, Any]],
+    units: list[Any],
+) -> tuple[int | None, int | None, set[int]]:
+    """Return (current_turn_start_unit, latest_step_unit, releasable_older_in_turn_units)."""
+    current_turn_start = selection._current_turn_start_index(candidate)
+    current_turn_start_unit: int | None = None
+    if current_turn_start >= 0:
+        for u in units:
+            if current_turn_start in u.indices:
+                current_turn_start_unit = u.unit_idx
+                break
+    if current_turn_start_unit is None:
+        return None, None, set()
+
+    latest_step_unit: int | None = None
+    for u in reversed(units):
+        if u.unit_idx <= current_turn_start_unit:
+            break
+        if u.kind in ("tool_group", "assistant"):
+            latest_step_unit = u.unit_idx
+            break
+
+    older_releasable: set[int] = set()
+    if latest_step_unit is not None and latest_step_unit > current_turn_start_unit + 1:
+        for u in units:
+            if current_turn_start_unit < u.unit_idx < latest_step_unit:
+                if u.kind == "system":
+                    continue
+                if u.has_native_state or any(
+                    _row_has_compaction_state(candidate[idx]) for idx in u.indices
+                ):
+                    continue
+                older_releasable.add(u.unit_idx)
+    return current_turn_start_unit, latest_step_unit, older_releasable
 
 
 def _is_todo_store(obj: Any) -> bool:
@@ -776,17 +904,25 @@ class Compiler(ContextEngine):
         manual: bool = False,
         require_strict_reduction_below: int | None = None,
         cand_tokens: int | None = None,
+        narrow_current_turn: bool = False,
     ) -> tuple[list[Any], set[int], list[int]] | None:
         """Partition compiled candidate into protected vs non-protected atomic turn units.
 
-        Never splits tool_call/tool pairs. Protects system rows, genuine native compaction
-        checkpoints (``type == "compaction"`` only; opaque reasoning metadata on rows outside
-        the current turn is not hard-protected on any leg, and prior HCC summary rows remain
-        summarizer input protected from mechanical drop only), original-only guidance reads,
-        active/unresolved evidence, authority grants/revocations, the current turn's user and
-        assistant/tool chain, ``protect_first_n`` head rows, and ``protect_last_n`` tail rows
-        (soft-tail units relax oldest-first to fit ``target_budget``, and in manual mode also
-        to leave room below ``require_strict_reduction_below`` / ``cand_tokens``).
+        Never splits tool_call/tool pairs. In tier 1 (``narrow_current_turn=False``), protects
+        system rows, genuine native compaction checkpoints (``type == "compaction"`` only;
+        opaque reasoning metadata on rows outside the current turn is not hard-protected on
+        any leg, and prior HCC summary rows remain summarizer input protected from mechanical
+        drop only), original-only guidance reads, active/unresolved evidence, authority
+        grants/revocations, the entire current turn's user and assistant/tool chain,
+        ``protect_first_n`` head rows, and ``protect_last_n`` tail rows (soft-tail units relax
+        oldest-first to fit ``target_budget``, and in manual mode also to leave room below
+        ``require_strict_reduction_below`` / ``cand_tokens``).
+
+        In tier 2 (``narrow_current_turn=True``), used only when tier 1 cannot fit because the
+        current turn itself is too large, hard protection inside the in-flight turn narrows to
+        the turn's starting user row, the latest assistant step (with its tool calls and tool
+        results), and any genuine native compaction checkpoint; older in-turn steps become
+        summarizable/droppable as whole atomic units (dropped after older-history units).
         """
         units, valid_pairs = selection._group_turns(candidate)
         if not valid_pairs or not units:
@@ -796,13 +932,10 @@ class Compiler(ContextEngine):
         selection._assign_priorities(units, candidate, clusters)
 
         hard_protected: set[int] = set()
-        current_turn_start = selection._current_turn_start_index(candidate)
-        current_turn_start_unit: int | None = None
-        if current_turn_start >= 0:
-            for u in units:
-                if current_turn_start in u.indices:
-                    current_turn_start_unit = u.unit_idx
-                    break
+        current_turn_start_unit, latest_step_unit, older_in_turn_releasable = (
+            _in_flight_turn_structure(candidate, units)
+        )
+        narrow_active = bool(narrow_current_turn and older_in_turn_releasable)
 
         for u in units:
             if u.kind == "system":
@@ -810,6 +943,10 @@ class Compiler(ContextEngine):
                 continue
             if u.has_native_state or any(_row_has_compaction_state(candidate[idx]) for idx in u.indices):
                 hard_protected.add(u.unit_idx)
+                continue
+            if narrow_active and u.unit_idx in older_in_turn_releasable:
+                # Prefer dropping older-history units (priority 3..0) before older in-turn steps.
+                u.priority = -1
                 continue
             if u.kind == "tool_group":
                 for item in u.tools:
@@ -852,9 +989,15 @@ class Compiler(ContextEngine):
                     hard_protected.add(u.unit_idx)
 
         if current_turn_start_unit is not None:
-            for u in units:
-                if u.unit_idx >= current_turn_start_unit:
-                    hard_protected.add(u.unit_idx)
+            if narrow_active and latest_step_unit is not None:
+                hard_protected.add(current_turn_start_unit)
+                for u in units:
+                    if u.unit_idx >= latest_step_unit:
+                        hard_protected.add(u.unit_idx)
+            else:
+                for u in units:
+                    if u.unit_idx >= current_turn_start_unit:
+                        hard_protected.add(u.unit_idx)
         else:
             hard_protected.add(units[-1].unit_idx)
 
@@ -868,6 +1011,8 @@ class Compiler(ContextEngine):
             if u.kind == "system":
                 hard_protected.add(u.unit_idx)
                 continue
+            if narrow_active and u.unit_idx in older_in_turn_releasable:
+                break
             if _unit_has_summary_row(u, candidate):
                 continue
             if non_sys_head < protect_first_n:
@@ -913,14 +1058,30 @@ class Compiler(ContextEngine):
                 ui for ui in sorted(tail_protected_set) if ui not in hard_protected
             ]
             if soft_tail_oldest:
-                prot_rows = [
-                    candidate[idx]
-                    for u in units
-                    if u.unit_idx in protected_set
-                    for idx in u.indices
-                ]
-                prot_tokens, _ = selection.count_messages_tokens(prot_rows)
-                while prot_tokens + summary_margin > relax_limit and soft_tail_oldest:
+                def _protected_token_estimate() -> int:
+                    if narrow_active and current_turn_start_unit is not None:
+                        prot_rows = [
+                            _strip_row_opaque_reasoning(candidate[idx])
+                            if u.unit_idx >= current_turn_start_unit
+                            else candidate[idx]
+                            for u in units
+                            if u.unit_idx in protected_set
+                            for idx in u.indices
+                        ]
+                    else:
+                        prot_rows = [
+                            candidate[idx]
+                            for u in units
+                            if u.unit_idx in protected_set
+                            for idx in u.indices
+                        ]
+                    return selection.count_messages_tokens(prot_rows)[0]
+
+                prot_tokens = _protected_token_estimate()
+                while soft_tail_oldest and (
+                    prot_tokens + summary_margin > relax_limit
+                    or (narrow_active and older_in_turn_releasable.issubset(protected_set))
+                ):
                     relaxed_ui = soft_tail_oldest.pop(0)
                     protected_set.discard(relaxed_ui)
                     if (
@@ -932,13 +1093,7 @@ class Compiler(ContextEngine):
                     ):
                         paired_asst_ui = soft_tail_oldest.pop(0)
                         protected_set.discard(paired_asst_ui)
-                    prot_rows = [
-                        candidate[idx]
-                        for u in units
-                        if u.unit_idx in protected_set
-                        for idx in u.indices
-                    ]
-                    prot_tokens, _ = selection.count_messages_tokens(prot_rows)
+                    prot_tokens = _protected_token_estimate()
 
         non_protected_indices = [
             u.unit_idx for u in units if u.unit_idx not in protected_set
@@ -953,6 +1108,7 @@ class Compiler(ContextEngine):
         *,
         target_budget: int,
         require_strict_reduction_below: int | None = None,
+        original_messages: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Mechanically drop lowest-priority non-protected non-summary atomic units until budget is met.
 
@@ -979,6 +1135,8 @@ class Compiler(ContextEngine):
             ]
             if not remaining:
                 return None
+            if original_messages is not None:
+                remaining = _strip_in_turn_reasoning_if_compacted(original_messages, remaining)
             rem_tokens, _ = selection.count_messages_tokens(remaining)
             fits_budget = rem_tokens <= target_budget
             fits_strict = (
@@ -989,11 +1147,13 @@ class Compiler(ContextEngine):
                 return remaining
         return None
 
-    def _compact_with_summarizer_or_drop(
+    def _compact_partition_pass(
         self,
         messages: list[dict[str, Any]],
-        candidate: Any,
+        candidate: list[dict[str, Any]],
+        partition: tuple[list[Any], set[int], list[int]],
         *,
+        cand_tokens: int,
         target_budget: int,
         require_strict_reduction_below: int | None = None,
         focus_topic: Optional[str] = None,
@@ -1001,51 +1161,12 @@ class Compiler(ContextEngine):
         manual: bool = False,
         window_fallback_budget: int | None = None,
         window_fallback_strict_below: int | None = None,
-    ) -> list[dict[str, Any]]:
-        """Summarize non-protected oldest compiled rows via configured backend, or mechanically drop / fail closed.
+        tier2_fallback_available: bool = False,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Execute one compaction pass for a given partition.
 
-        Never delegates to Hermes stock compaction.
+        Returns ``(result_rows, committed, had_summary_text)``.
         """
-        self._clear_deferred_compaction()
-        self._clear_request_budget()
-
-        if (
-            not isinstance(candidate, list)
-            or not candidate
-            or not all(isinstance(r, dict) for r in candidate)
-        ):
-            return messages
-
-        try:
-            cand_tokens, _ = selection.count_messages_tokens(candidate)
-        except Exception:
-            logger.debug("candidate token recount failed during compress; returning input unchanged")
-            return messages
-
-        if isinstance(cand_tokens, bool) or not isinstance(cand_tokens, int) or cand_tokens < 0:
-            return messages
-
-        if target_budget <= 0:
-            msg = "compaction budget exhausted by request overhead; cannot fit safely"
-            logger.warning("%s", msg)
-            self.last_compaction_error = msg
-            return messages
-
-        partition = self._partition_compaction_units(
-            candidate,
-            target_budget=target_budget,
-            manual=manual,
-            require_strict_reduction_below=require_strict_reduction_below,
-            cand_tokens=cand_tokens,
-        )
-        if partition is None:
-            msg = "cannot safely partition compiled messages without breaking tool pairs"
-            logger.warning("%s", msg)
-            self.last_compaction_error = msg
-            if allow_compiled_fallback and cand_tokens <= target_budget:
-                return _apply_persistence_identity_rule(messages, candidate)
-            return messages
-
         units, protected_set, non_protected_indices = partition
         protected_rows = [
             candidate[idx]
@@ -1098,15 +1219,24 @@ class Compiler(ContextEngine):
                     or cand_tokens < require_strict_reduction_below
                 )
             ) or compiled_fits_window:
-                return _apply_persistence_identity_rule(messages, candidate)
+                prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
+                return _apply_persistence_identity_rule(messages, prepared), True, False
             if cand_tokens > target_budget:
-                msg = (
-                    "protected context alone exceeds compaction budget; "
-                    "cannot compact without dropping protected data"
-                )
-                logger.warning("%s (tokens=%d budget=%d)", msg, cand_tokens, target_budget)
-                self.last_compaction_error = msg
-            return messages
+                if tier2_fallback_available:
+                    logger.info(
+                        "tier-1 protected context exceeds compaction budget "
+                        "(tokens=%d budget=%d); narrowing in-turn protection",
+                        cand_tokens,
+                        target_budget,
+                    )
+                else:
+                    msg = (
+                        "protected context alone exceeds compaction budget; "
+                        "cannot compact without dropping protected data"
+                    )
+                    logger.warning("%s (tokens=%d budget=%d)", msg, cand_tokens, target_budget)
+                    self.last_compaction_error = msg
+            return messages, False, False
 
         can_commit_compiled = (
             allow_compiled_fallback
@@ -1170,6 +1300,7 @@ class Compiler(ContextEngine):
             if not inserted:
                 summarized_rows.append(summary_row)
 
+            summarized_rows = _strip_in_turn_reasoning_if_compacted(messages, summarized_rows)
             sum_tokens, _ = selection.count_messages_tokens(summarized_rows)
             fits_budget = sum_tokens <= target_budget
             fits_strict = (
@@ -1180,7 +1311,7 @@ class Compiler(ContextEngine):
             if fits_budget and fits_strict and shorter_than_candidate:
                 self.compression_count += 1
                 self.last_compaction_error = None
-                return _apply_persistence_identity_rule(messages, summarized_rows)
+                return _apply_persistence_identity_rule(messages, summarized_rows), True, True
 
             failed_predicates: list[str] = []
             if not fits_budget:
@@ -1192,7 +1323,7 @@ class Compiler(ContextEngine):
             failed_str = ",".join(failed_predicates) or "unknown"
             rejection_details = (failed_str, sum_tokens)
 
-        def _record_summary_rejection(next_action: str) -> None:
+        def _record_summary_rejection(next_action: str, *, non_terminal: bool = False) -> None:
             if rejection_details is None:
                 return
             failed_str, rej_sum_tokens = rejection_details
@@ -1206,6 +1337,9 @@ class Compiler(ContextEngine):
                 f"protected_units={protected_unit_count} "
                 f"non_protected_units={non_protected_unit_count})"
             )
+            if non_terminal:
+                logger.info("%s", msg)
+                return
             if self.last_compaction_error is None:
                 self.last_compaction_error = msg
             logger.warning("%s", msg)
@@ -1215,7 +1349,8 @@ class Compiler(ContextEngine):
         if can_commit_compiled:
             _record_summary_rejection("compiled rows committed")
             self.compression_count += 1
-            return _apply_persistence_identity_rule(messages, candidate)
+            prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
+            return _apply_persistence_identity_rule(messages, prepared), True, bool(summary_text)
 
         # 1b. On automatic over-window legs (including large overhead), if no candidate reached target_budget
         # (< threshold), commit the smallest window-fitting candidate (aux summary or compiled
@@ -1242,17 +1377,24 @@ class Compiler(ContextEngine):
                 )
                 self.compression_count += 1
                 self.last_compaction_error = None
-                return _apply_persistence_identity_rule(messages, summarized_rows)
+                return _apply_persistence_identity_rule(messages, summarized_rows), True, True
             if compiled_fits_window:
                 _record_summary_rejection("compiled rows committed")
                 self.compression_count += 1
-                return _apply_persistence_identity_rule(messages, candidate)
+                prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
+                return _apply_persistence_identity_rule(messages, prepared), True, bool(summary_text)
 
         # 2. On the manual force leg, when the summarizer returned usable text and the candidate
         # already fits target_budget, never mechanically drop rows on summary rejection; return unchanged.
         if manual and summary_text and cand_tokens <= target_budget:
-            _record_summary_rejection("returning input unchanged")
-            return messages
+            if tier2_fallback_available and protected_tokens >= target_budget:
+                _record_summary_rejection(
+                    "narrowing in-turn protection",
+                    non_terminal=True,
+                )
+            else:
+                _record_summary_rejection("returning input unchanged")
+            return messages, False, True
 
         # 3. Mechanical drop (never drops SUMMARY_MARKER units; manual leg reaches this only when
         # the summarizer is unavailable/failed/jev or when candidate exceeds target_budget).
@@ -1262,15 +1404,33 @@ class Compiler(ContextEngine):
             protected_set,
             target_budget=target_budget,
             require_strict_reduction_below=require_strict_reduction_below,
+            original_messages=messages,
         )
         if dropped_rows is not None:
             _record_summary_rejection("falling back to mechanical drop")
             self.compression_count += 1
-            return _apply_persistence_identity_rule(messages, dropped_rows)
+            return _apply_persistence_identity_rule(messages, dropped_rows), True, bool(summary_text)
 
         if rejection_details is not None:
-            _record_summary_rejection("mechanical drop could not fit; returning input unchanged")
-            return messages
+            if tier2_fallback_available:
+                _record_summary_rejection(
+                    "mechanical drop could not fit; narrowing in-turn protection",
+                    non_terminal=True,
+                )
+            else:
+                _record_summary_rejection(
+                    "mechanical drop could not fit; returning input unchanged"
+                )
+            return messages, False, True
+
+        if tier2_fallback_available:
+            logger.info(
+                "tier-1 compaction could not fit within budget after mechanical drop of non-protected rows; "
+                "narrowing in-turn protection (tokens=%d budget=%d)",
+                cand_tokens,
+                target_budget,
+            )
+            return messages, False, bool(summary_text)
 
         if cand_tokens <= target_budget:
             msg = (
@@ -1285,7 +1445,173 @@ class Compiler(ContextEngine):
         logger.warning("%s (tokens=%d budget=%d)", msg, cand_tokens, target_budget)
         if self.last_compaction_error is None:
             self.last_compaction_error = msg
-        return messages
+        return messages, False, bool(summary_text)
+
+    def _compact_with_summarizer_or_drop(
+        self,
+        messages: list[dict[str, Any]],
+        candidate: Any,
+        *,
+        target_budget: int,
+        require_strict_reduction_below: int | None = None,
+        focus_topic: Optional[str] = None,
+        allow_compiled_fallback: bool = False,
+        manual: bool = False,
+        window_fallback_budget: int | None = None,
+        window_fallback_strict_below: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Summarize non-protected oldest compiled rows via configured backend, or mechanically drop / fail closed.
+
+        Tier 1 protects the entire current turn byte-identically. Only when tier 1 cannot meet
+        the leg's target and older in-turn steps exist does tier 2 narrow in-turn hard protection
+        to the user request and the latest assistant/tool step (removing reasoning from all
+        remaining rows of that turn). Never delegates to Hermes stock compaction.
+        """
+        self._clear_deferred_compaction()
+        self._clear_request_budget()
+
+        if (
+            not isinstance(candidate, list)
+            or not candidate
+            or not all(isinstance(r, dict) for r in candidate)
+        ):
+            return messages
+
+        try:
+            cand_tokens, _ = selection.count_messages_tokens(candidate)
+        except Exception:
+            logger.debug("candidate token recount failed during compress; returning input unchanged")
+            return messages
+
+        if isinstance(cand_tokens, bool) or not isinstance(cand_tokens, int) or cand_tokens < 0:
+            return messages
+
+        if target_budget <= 0:
+            msg = "compaction budget exhausted by request overhead; cannot fit safely"
+            logger.warning("%s", msg)
+            self.last_compaction_error = msg
+            return messages
+
+        tier1_partition = self._partition_compaction_units(
+            candidate,
+            target_budget=target_budget,
+            manual=manual,
+            require_strict_reduction_below=require_strict_reduction_below,
+            cand_tokens=cand_tokens,
+            narrow_current_turn=False,
+        )
+        if tier1_partition is None:
+            msg = "cannot safely partition compiled messages without breaking tool pairs"
+            logger.warning("%s", msg)
+            self.last_compaction_error = msg
+            if allow_compiled_fallback and cand_tokens <= target_budget:
+                prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
+                return _apply_persistence_identity_rule(messages, prepared)
+            return messages
+
+        tier1_units, tier1_protected_set, tier1_non_protected = tier1_partition
+        _, _, older_in_turn_releasable = _in_flight_turn_structure(candidate, tier1_units)
+        has_tier2 = bool(older_in_turn_releasable)
+
+        if not has_tier2:
+            result_rows, _committed, _had_summary = self._compact_partition_pass(
+                messages,
+                candidate,
+                tier1_partition,
+                cand_tokens=cand_tokens,
+                target_budget=target_budget,
+                require_strict_reduction_below=require_strict_reduction_below,
+                focus_topic=focus_topic,
+                allow_compiled_fallback=allow_compiled_fallback,
+                manual=manual,
+                window_fallback_budget=window_fallback_budget,
+                window_fallback_strict_below=window_fallback_strict_below,
+            )
+            return result_rows
+
+        tier1_prot_rows = [
+            candidate[idx]
+            for u in tier1_units
+            if u.unit_idx in tier1_protected_set
+            for idx in u.indices
+        ]
+        tier1_prot_tokens, _ = selection.count_messages_tokens(tier1_prot_rows)
+        tier1_max_budget = (
+            max(target_budget, window_fallback_budget)
+            if (window_fallback_budget is not None and window_fallback_budget > 0)
+            else target_budget
+        )
+        tier1_compiled_ok = (
+            allow_compiled_fallback
+            and cand_tokens <= target_budget
+            and (
+                require_strict_reduction_below is None
+                or cand_tokens < require_strict_reduction_below
+            )
+        ) or (
+            allow_compiled_fallback
+            and window_fallback_budget is not None
+            and window_fallback_budget > 0
+            and cand_tokens <= window_fallback_budget
+            and (
+                window_fallback_strict_below is None
+                or cand_tokens < window_fallback_strict_below
+            )
+        )
+        tier1_impossible = (not tier1_compiled_ok) and (
+            (not tier1_non_protected) or tier1_prot_tokens > tier1_max_budget
+        )
+
+        if not tier1_impossible:
+            tier1_out, tier1_committed, tier1_had_summary = self._compact_partition_pass(
+                messages,
+                candidate,
+                tier1_partition,
+                cand_tokens=cand_tokens,
+                target_budget=target_budget,
+                require_strict_reduction_below=require_strict_reduction_below,
+                focus_topic=focus_topic,
+                allow_compiled_fallback=allow_compiled_fallback,
+                manual=manual,
+                window_fallback_budget=window_fallback_budget,
+                window_fallback_strict_below=window_fallback_strict_below,
+                tier2_fallback_available=True,
+            )
+            if tier1_committed:
+                return tier1_out
+            if (
+                manual
+                and tier1_had_summary
+                and cand_tokens <= target_budget
+                and tier1_prot_tokens < target_budget
+            ):
+                return tier1_out
+
+        self.last_compaction_error = None
+        tier2_partition = self._partition_compaction_units(
+            candidate,
+            target_budget=target_budget,
+            manual=manual,
+            require_strict_reduction_below=require_strict_reduction_below,
+            cand_tokens=cand_tokens,
+            narrow_current_turn=True,
+        )
+        if tier2_partition is None:
+            return messages
+        tier2_out, _tier2_committed, _tier2_had_summary = self._compact_partition_pass(
+            messages,
+            candidate,
+            tier2_partition,
+            cand_tokens=cand_tokens,
+            target_budget=target_budget,
+            require_strict_reduction_below=require_strict_reduction_below,
+            focus_topic=focus_topic,
+            allow_compiled_fallback=allow_compiled_fallback,
+            manual=manual,
+            window_fallback_budget=window_fallback_budget,
+            window_fallback_strict_below=window_fallback_strict_below,
+        )
+        return tier2_out
 
     def compress(
         self,
@@ -1410,7 +1736,8 @@ class Compiler(ContextEngine):
                 ):
                     self._clear_deferred_compaction()
                     self._clear_request_budget()
-                    return _apply_persistence_identity_rule(messages, outcome.rows)
+                    prepared = _strip_in_turn_reasoning_if_compacted(messages, outcome.rows)
+                    return _apply_persistence_identity_rule(messages, prepared)
 
                 x2_budget = (
                     min(effective_budget, max(0, ctx_len - overhead))
@@ -1463,7 +1790,8 @@ class Compiler(ContextEngine):
                     if compiled_fits_window and outcome.tokens <= x1_budget and not live_todo_snapshot:
                         self._clear_deferred_compaction()
                         self._clear_request_budget()
-                        return _apply_persistence_identity_rule(messages, outcome.rows)
+                        prepared = _strip_in_turn_reasoning_if_compacted(messages, outcome.rows)
+                        return _apply_persistence_identity_rule(messages, prepared)
                     return self._compact_with_summarizer_or_drop(
                         messages,
                         compiled_candidate,
@@ -1480,7 +1808,8 @@ class Compiler(ContextEngine):
                 if compiled_fits_window and not live_todo_snapshot:
                     self._clear_deferred_compaction()
                     self._clear_request_budget()
-                    return _apply_persistence_identity_rule(messages, outcome.rows)
+                    prepared = _strip_in_turn_reasoning_if_compacted(messages, outcome.rows)
+                    return _apply_persistence_identity_rule(messages, prepared)
                 x1_budget = max(0, ctx_len - overhead)
                 return self._compact_with_summarizer_or_drop(
                     messages,
