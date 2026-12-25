@@ -1,0 +1,92 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Native tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Checkout Hermes host
+        uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6a705983d77be85fa50121eb5f7768f4f6c321d
+          path: .host-staging
+          persist-credentials: false
+
+      - name: Prepare isolated test environment
+        env:
+          TEST_ROOT: ${{ runner.temp }}/context-compiler
+        run: |
+          mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/hermes" "$TEST_ROOT/runtime" "$TEST_ROOT/tmp" "$TEST_ROOT/xdg-config" "$TEST_ROOT/xdg-data" "$TEST_ROOT/xdg-cache"
+          mv .host-staging "$TEST_ROOT/host"
+          python -m venv "$TEST_ROOT/venv"
+          "$TEST_ROOT/venv/bin/python" -m pip install -r requirements-dev.txt
+          {
+            printf 'TEST_ROOT=%s\n' "$TEST_ROOT"
+            printf 'HOME=%s\n' "$TEST_ROOT/home"
+            printf 'HERMES_HOME=%s\n' "$TEST_ROOT/hermes"
+            printf 'HERMES_RUNTIME_DIR=%s\n' "$TEST_ROOT/runtime"
+            printf 'TMPDIR=%s\n' "$TEST_ROOT/tmp"
+            printf 'XDG_CONFIG_HOME=%s\n' "$TEST_ROOT/xdg-config"
+            printf 'XDG_DATA_HOME=%s\n' "$TEST_ROOT/xdg-data"
+            printf 'XDG_CACHE_HOME=%s\n' "$TEST_ROOT/xdg-cache"
+            printf 'PYTHONPATH=%s\n' "$TEST_ROOT/host"
+            printf 'HERMES_DISABLE_LAZY_INSTALLS=1\n'
+            printf 'UV_OFFLINE=1\n'
+            printf 'PIP_NO_INDEX=1\n'
+          } >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: |
+          "$TEST_ROOT/venv/bin/python" -B -m unittest -v \
+            tests.test_automatic_turn_start \
+            tests.test_cleanup.TestCleanupLocal \
+            tests.test_compaction \
+            tests.test_current_evidence \
+            tests.test_distribution \
+            tests.test_guidance_boundary \
+            tests.test_guidance_recall \
+            tests.test_guidance_skills \
+            tests.test_host \
+            tests.test_manual_real_session \
+            tests.test_missing_outcomes \
+            tests.test_openviking \
+            tests.test_ov_documents \
+            tests.test_ov_integration \
+            tests.test_ov_mode_guard \
+            tests.test_prefix_reuse \
+            tests.test_preservation \
+            tests.test_restart \
+            tests.test_run_evidence \
+            tests.test_run_scope \
+            tests.test_scope_fallback \
+            tests.test_scope_provenance \
+            tests.test_scope_recovery \
+            tests.test_scope_retention \
+            tests.test_selection \
+            tests.test_session_files \
+            tests.test_session_owner
+
+      - name: Validate plugin
+        run: |
+          "$TEST_ROOT/venv/bin/python" -m hermes_cli.main plugins validate . --json

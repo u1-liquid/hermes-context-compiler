@@ -1,0 +1,3 @@
+name: hermes-context-compiler
+version: "0.1.0"
+description: "Context engine for Hermes that compiles the request context and compacts long sessions."

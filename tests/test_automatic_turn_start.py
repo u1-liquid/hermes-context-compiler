@@ -1,0 +1,10382 @@
+"""Isolated integration test for real automatic turn-start compaction dispatch.
+
+Scope label: dispatcher-level integration test ONLY (NOT a full live turn).
+Exercises pinned Hermes ``agent.turn_context_compaction.run_turn_start_compaction``
+against a real isolated ``AIAgent`` (``context_length >= 64000``), real
+``_preflight_compression``, real ``hermes-context-compiler`` ``Compiler.compress``
+and ``select_context`` (observed strictly via ``unittest.mock.patch.object(..., wraps=...)``
+without substitutes or patched gating), real host request assembly and payload build
+on an in-memory synthetic transport, and a genuine temporary ``hermes_state.SessionDB``
+reopened independently.
+
+Explicit scope limitations (not covered by this dispatcher-level test):
+- Does not execute a full live ``run_conversation`` loop, model inference request,
+  network I/O, tool execution loop, or post-turn assistant/user DB commit path.
+- Verifies both the over-window committed-progress path (where compiled fit rows
+  commit without stock compression while the original SessionDB transcript remains
+  retrievable via ``include_compacted=True``) and the in-window deferred-fit control
+  path (where canonical history and default SessionDB view stay unmodified).
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import logging
+import os
+import pathlib
+import tempfile
+import time
+import types
+import unittest
+from typing import Any
+from unittest import mock
+
+# Import helper functions/classes ONLY (never import unittest.TestCase subclasses
+# into this module namespace so unittest does not replay prior test suites).
+from tests.test_host import (
+    OfflineNetworkGuard,
+    _SyntheticChatCompletionsTransport,
+    _admit_agent_turn,
+    _assemble_and_capture_chat_messages,
+    _assert_hermes_module_identity,
+    _build_isolated_agent,
+    _install_candidate_plugin,
+    _isolated_roots_env,
+    _require_isolated_offline_host_env,
+    _write_config,
+)
+from tests.test_selection import _oracle_decode_visible
+
+_HERMES_SRC = _require_isolated_offline_host_env()
+_LOGGER = logging.getLogger(__name__)
+
+_SYSTEM_PROMPT = "あなたは認証修正エージェント。"
+_USER_MESSAGE = "src/auth/session.py の B を調査して次に何をする？"
+_REMOVABLE_SENTINEL = "REMOVABLE_SUCCESS_SENTINEL_9911"
+_AGENTS_RULE = "AGENTS_ORIGINAL_RULE_MARKER: Never skip compiler before stock compression."
+_PROTECTED_SPEC = "PROTECTED_USER_SPEC_MARKER"
+_REVOCATION_TEXT = "公開は待って"
+_FAILURE_EVIDENCE = "期限切れ時401想定→200"
+_REQUIRED_TOOL_CALL_IDS = frozenset({"call_agents_1", "call_verbose_ok", "call_evidence"})
+
+
+def _flatten_rows(rows: list[dict[str, Any]]) -> str:
+    return json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _estimate_rough_tokens(rows: list[dict[str, Any]]) -> int:
+    total_chars = 0
+    for row in rows:
+        content = row.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif content is not None:
+            total_chars += len(str(content))
+    return total_chars // 4
+
+
+def _build_seed_history(
+    *,
+    removable_repeats: int,
+    preamble_turns: int,
+    tail_turns: int,
+) -> list[dict[str, Any]]:
+    """Build synthetic persisted history with removable success, retained failure/revocation, AGENTS, and tail."""
+    removable_block = (
+        "exit_code=0\n"
+        + (f"{_REMOVABLE_SENTINEL} verbose ok build step log line\n" * removable_repeats)
+    )
+    rows: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": (
+                "実装と公開を許可。対象は src/auth/session.py。\n"
+                f"{_PROTECTED_SPEC} must keep invariant clause for auth session."
+            ),
+        },
+        {"role": "assistant", "content": "方針を確認した。"},
+        {"role": "user", "content": _REVOCATION_TEXT},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_agents_1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "AGENTS.md"}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_agents_1",
+            "name": "read_file",
+            "content": _AGENTS_RULE,
+        },
+        {"role": "assistant", "content": "AGENTS.md の規約を確認した。"},
+        {"role": "user", "content": "ビルドログと認証テストを確認して。"},
+    ]
+    for i in range(preamble_turns):
+        rows.append({"role": "assistant", "content": f"前提確認 {i:02d}: 実行準備完了。"})
+        rows.append({"role": "user", "content": f"前提メモ {i:02d}: そのまま進めて。"})
+
+    rows.extend(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_verbose_ok",
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "echo build_ok"}',
+                        },
+                    },
+                    {
+                        "id": "call_evidence",
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "pytest tests/test_session.py"}',
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_verbose_ok",
+                "name": "terminal",
+                "content": removable_block,
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_evidence",
+                "name": "terminal",
+                "content": (
+                    "RUN_RESULT scope=full target=src/auth/session.py "
+                    "revision=abc1234 condition=os=linux exit=1\n"
+                    "PASS A: ok\n"
+                    f"FAIL B: {_FAILURE_EVIDENCE}\n"
+                    "SUMMARY passed=1 failed=1"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": f"未解決: FAIL B: {_FAILURE_EVIDENCE}。時計固定は未確認。",
+            },
+        ]
+    )
+    for i in range(tail_turns):
+        rows.append({"role": "user", "content": f"確認メモ {i:02d}: 調査を続けて。"})
+        rows.append(
+            {
+                "role": "assistant",
+                "content": f"中間確認ステップ {i:02d}: 認証セッションの関連箇所を確認中。",
+            }
+        )
+    return rows
+
+
+def _persist_seed_history(db: Any, session_id: str, rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        role = str(row["role"])
+        content = str(row.get("content", ""))
+        if role == "tool":
+            db.append_message(
+                session_id,
+                role,
+                content,
+                tool_name=row.get("name"),
+                tool_call_id=row.get("tool_call_id"),
+            )
+        elif role == "assistant" and row.get("tool_calls"):
+            db.append_message(
+                session_id,
+                role,
+                content,
+                tool_calls=row["tool_calls"],
+            )
+        else:
+            db.append_message(session_id, role, content)
+
+
+def _strip_row_id(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in row.items() if k != "_row_id"} for row in rows]
+
+
+def _canonical_conversation_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item: dict[str, Any] = {
+            "role": row.get("role"),
+            "content": row.get("content"),
+        }
+        if row.get("tool_calls"):
+            item["tool_calls"] = row["tool_calls"]
+        if row.get("tool_call_id") is not None:
+            item["tool_call_id"] = row["tool_call_id"]
+        if row.get("name") is not None:
+            item["name"] = row["name"]
+        out.append(item)
+    return out
+
+
+_PERSISTENCE_IDENTITY_KEYS = ("message_uid", "_db_persisted", "_row_id")
+
+
+def _row_content_key(row: dict[str, Any]) -> str:
+    stripped = {
+        k: v
+        for k, v in row.items()
+        if k not in _PERSISTENCE_IDENTITY_KEYS
+    }
+    return json.dumps(
+        stripped,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _classify_originals_by_content(
+    orig_rows: list[dict[str, Any]],
+    *,
+    reopened_active: list[dict[str, Any]],
+    reopened_full: list[dict[str, Any]],
+    reopened_inactive: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify each original persisted row by byte-identical content across DB views and detect changed-under-uid indices."""
+    orig_keys = [_row_content_key(r) for r in orig_rows]
+
+    def _build_view_index(
+        view_rows: list[dict[str, Any]],
+    ) -> tuple[dict[str, int], dict[Any, str], dict[Any, list[str]]]:
+        counts: dict[str, int] = {}
+        by_rid: dict[Any, str] = {}
+        by_uid: dict[Any, list[str]] = {}
+        for r in view_rows:
+            k = _row_content_key(r)
+            counts[k] = counts.get(k, 0) + 1
+            rid = r.get("_row_id")
+            if rid is not None:
+                by_rid[rid] = k
+            uid = r.get("message_uid")
+            if uid is not None:
+                by_uid.setdefault(uid, []).append(k)
+        return counts, by_rid, by_uid
+
+    active_counts, active_by_rid, active_by_uid = _build_view_index(reopened_active)
+    full_counts, full_by_rid, full_by_uid = _build_view_index(reopened_full)
+    inactive_counts, inactive_by_rid, inactive_by_uid = _build_view_index(reopened_inactive)
+
+    assigned: list[str | None] = [None] * len(orig_rows)
+
+    def _assign_tier(
+        tier_name: str,
+        counts: dict[str, int],
+        by_rid: dict[Any, str],
+        by_uid: dict[Any, list[str]],
+        downstream_counts: tuple[dict[str, int], ...],
+    ) -> None:
+        for idx, orig_row in enumerate(orig_rows):
+            if assigned[idx] is not None:
+                continue
+            key = orig_keys[idx]
+            if counts.get(key, 0) <= 0:
+                continue
+            rid = orig_row.get("_row_id")
+            uid = orig_row.get("message_uid")
+            rid_match = rid is not None and by_rid.get(rid) == key
+            uid_match = uid is not None and key in by_uid.get(uid, ())
+            if rid_match or uid_match:
+                assigned[idx] = tier_name
+                counts[key] -= 1
+                for dc in downstream_counts:
+                    if dc.get(key, 0) > 0:
+                        dc[key] -= 1
+        for idx in range(len(orig_rows)):
+            if assigned[idx] is not None:
+                continue
+            key = orig_keys[idx]
+            if counts.get(key, 0) > 0:
+                assigned[idx] = tier_name
+                counts[key] -= 1
+                for dc in downstream_counts:
+                    if dc.get(key, 0) > 0:
+                        dc[key] -= 1
+
+    _assign_tier(
+        "active",
+        active_counts,
+        active_by_rid,
+        active_by_uid,
+        (full_counts, inactive_counts),
+    )
+    _assign_tier(
+        "compaction_archived",
+        full_counts,
+        full_by_rid,
+        full_by_uid,
+        (inactive_counts,),
+    )
+    _assign_tier(
+        "rewound",
+        inactive_counts,
+        inactive_by_rid,
+        inactive_by_uid,
+        (),
+    )
+
+    classes = [c if c is not None else "missing" for c in assigned]
+    row_class_counts = {
+        "active": 0,
+        "compaction_archived": 0,
+        "rewound": 0,
+        "missing": 0,
+    }
+    for c in classes:
+        row_class_counts[c] += 1
+
+    reopened_all_by_row_id: dict[Any, dict[str, Any]] = {}
+    reopened_all_no_row_id: list[dict[str, Any]] = []
+    seen_no_rid: set[tuple[Any, str]] = set()
+    for view_rows in (reopened_active, reopened_full, reopened_inactive):
+        for row in view_rows:
+            rid = row.get("_row_id")
+            if rid is not None:
+                reopened_all_by_row_id[rid] = row
+            else:
+                dedup_key = (row.get("message_uid"), _row_content_key(row))
+                if dedup_key not in seen_no_rid:
+                    seen_no_rid.add(dedup_key)
+                    reopened_all_no_row_id.append(row)
+    reopened_all_rows = list(reopened_all_by_row_id.values()) + reopened_all_no_row_id
+
+    reopened_rows_by_uid: dict[Any, list[dict[str, Any]]] = {}
+    for row in reopened_all_rows:
+        uid = row.get("message_uid")
+        if uid is not None:
+            reopened_rows_by_uid.setdefault(uid, []).append(row)
+
+    original_row_classes: list[dict[str, Any]] = []
+    changed_uid_idx: list[int] = []
+    changed_uid_details: list[dict[str, Any]] = []
+    for orig_idx, orig_row in enumerate(orig_rows):
+        rid = orig_row.get("_row_id")
+        uid = orig_row.get("message_uid")
+        orig_key = orig_keys[orig_idx]
+        content_changed = False
+        if uid is not None:
+            for observed_row in reopened_rows_by_uid.get(uid, ()):
+                if _row_content_key(observed_row) != orig_key:
+                    content_changed = True
+                    changed_uid_details.append(
+                        {
+                            "orig_index": orig_idx,
+                            "orig_row_id": rid,
+                            "observed_row_id": observed_row.get("_row_id"),
+                            "message_uid": uid,
+                            "role": observed_row.get("role"),
+                            "orig_content_len": len(str(orig_row.get("content", ""))),
+                            "new_content_len": len(str(observed_row.get("content", ""))),
+                        }
+                    )
+        if content_changed:
+            changed_uid_idx.append(orig_idx)
+        original_row_classes.append(
+            {
+                "orig_index": orig_idx,
+                "row_id": rid,
+                "message_uid": uid,
+                "role": orig_row.get("role"),
+                "class": classes[orig_idx],
+                "content_changed_under_uid": content_changed,
+            }
+        )
+
+    return {
+        "classes": classes,
+        "changed_uid_idx": changed_uid_idx,
+        "row_class_counts": row_class_counts,
+        "original_row_classes": original_row_classes,
+        "changed_uid_details": changed_uid_details,
+    }
+
+
+_X1_SYSTEM_OVERHEAD_MARKER = "HCC_X1_SYSTEM_OVERHEAD_MARKER"
+
+
+def _build_synthetic_overhead_system_prompt(base_prompt: str, repeat_blocks: int) -> str:
+    if repeat_blocks <= 0:
+        return base_prompt
+    block = (
+        f"\n[synthetic_system_policy_block {_X1_SYSTEM_OVERHEAD_MARKER}] "
+        + ("verify deterministic auth invariants without external calls; " * 16)
+    )
+    return base_prompt + (block * repeat_blocks)
+
+
+def _build_x1_seed_history(
+    *,
+    removable_repeats: int,
+    preamble_turns: int,
+    tail_turns: int,
+    retained_turns: int,
+    retained_words_per_turn: int,
+) -> list[dict[str, Any]]:
+    """Build automatic turn-start over-window seed history plus non-removable neutral turns so compiled rows fit budget while leaving headroom below context_length."""
+    rows = _build_seed_history(
+        removable_repeats=removable_repeats,
+        preamble_turns=preamble_turns,
+        tail_turns=tail_turns,
+    )
+    for i in range(max(0, retained_turns)):
+        pad = f"session_audit_note_{i:02d} " * max(1, retained_words_per_turn)
+        rows.append(
+            {
+                "role": "user",
+                "content": f"確認記録 {i:02d}: 認証セッション仕様の補助メモ。 {pad}",
+            }
+        )
+        rows.append(
+            {
+                "role": "assistant",
+                "content": f"確認応答 {i:02d}: 仕様メモを受領しました。 {pad}",
+            }
+        )
+    return rows
+
+
+class _SyntheticOverflowError(Exception):
+    """Synthetic offline provider context-overflow error."""
+
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _construct_turn_retry_state(turn_retry_mod: Any) -> Any:
+    """Instantiate Hermes TurnRetryState by inspecting its runtime signature without guessing positional args."""
+    cls = getattr(turn_retry_mod, "TurnRetryState")
+    sig = inspect.signature(cls)
+    kwargs: dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if name == "self" or param.default is not inspect.Parameter.empty:
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        lname = name.lower()
+        if "max" in lname:
+            kwargs[name] = 2
+        elif lname.startswith(("is_", "has_", "should_", "did_")) or "flag" in lname:
+            kwargs[name] = False
+        elif any(k in lname for k in ("count", "attempt", "retry", "token", "budget")):
+            kwargs[name] = 0
+        elif any(k in lname for k in ("msg", "error", "reason", "id", "name")):
+            kwargs[name] = ""
+        else:
+            kwargs[name] = None
+    return cls(**kwargs)
+
+
+def _classify_overflow_error(
+    error_classifier_mod: Any,
+    api_error: Exception,
+    *,
+    status_code: int,
+) -> tuple[Any, bool]:
+    """Classify synthetic overflow error via host classify_api_error (signature-inspected) with safe fallback."""
+    overflow_reason = error_classifier_mod.FailoverReason.context_overflow
+    classify_fn = getattr(error_classifier_mod, "classify_api_error", None)
+    if callable(classify_fn):
+        sig = inspect.signature(classify_fn)
+        known: dict[str, Any] = {
+            "error": api_error,
+            "exc": api_error,
+            "exception": api_error,
+            "api_error": api_error,
+            "err": api_error,
+            "status_code": status_code,
+            "provider": "openai",
+            "api_mode": "chat_completions",
+            "model": "gpt-4.1",
+        }
+        pos_args: list[Any] = []
+        kw_args: dict[str, Any] = {}
+        first_required_bound = False
+        for name, param in sig.parameters.items():
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            if name in known:
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(known[name])
+                else:
+                    kw_args[name] = known[name]
+                first_required_bound = True
+            elif param.default is inspect.Parameter.empty and not first_required_bound:
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(api_error)
+                else:
+                    kw_args[name] = api_error
+                first_required_bound = True
+        try:
+            classified = classify_fn(*pos_args, **kw_args)
+            if getattr(classified, "reason", None) == overflow_reason:
+                return classified, True
+        except Exception:
+            pass
+    return (
+        types.SimpleNamespace(
+            reason=overflow_reason,
+            retryable=True,
+            should_compress=True,
+            status_code=status_code,
+            message=str(api_error),
+        ),
+        False,
+    )
+
+
+def _detect_compression_in_place(agent: Any, eng: Any) -> tuple[bool | None, str]:
+    """Read effective compression_in_place flag from host agent, engine, or read-only config."""
+    candidates: list[tuple[str, Any]] = [
+        ("agent.compression_in_place", getattr(agent, "compression_in_place", None)),
+        ("agent._compression_in_place", getattr(agent, "_compression_in_place", None)),
+        ("engine.compression_in_place", getattr(eng, "compression_in_place", None)),
+    ]
+    stock = getattr(eng, "_stock", None)
+    if stock is not None:
+        candidates.append(
+            ("stock.compression_in_place", getattr(stock, "compression_in_place", None))
+        )
+    bound_db = getattr(agent, "_session_db", None)
+    if bound_db is None:
+        bound_db = getattr(agent, "session_db", None)
+    if bound_db is not None:
+        candidates.append(
+            ("session_db.compression_in_place", getattr(bound_db, "compression_in_place", None))
+        )
+    for src, val in candidates:
+        if isinstance(val, bool):
+            return val, src
+    try:
+        from hermes_cli import config as hcfg
+
+        cfg = hcfg.load_config_readonly()
+        if isinstance(cfg, dict):
+            comp_cfg = cfg.get("compression")
+            if isinstance(comp_cfg, dict):
+                for key in ("in_place", "compression_in_place"):
+                    val = comp_cfg.get(key)
+                    if isinstance(val, bool):
+                        return val, f"config.compression.{key}"
+            top_val = cfg.get("compression_in_place")
+            if isinstance(top_val, bool):
+                return top_val, "config.compression_in_place"
+    except Exception:
+        pass
+    return None, "unset"
+
+
+def _make_compress_observer(
+    orig_compress: Any,
+    compress_calls: list[dict[str, Any]],
+) -> Any:
+    """Wrap bound Compiler.compress with its exact parameter signature for host kwarg filtering."""
+
+    def _observe_compress(
+        messages: list[dict[str, Any]],
+        current_tokens: int | None = None,
+        focus_topic: str | None = None,
+        force: bool = False,
+        memory_context: str = "",
+    ) -> list[dict[str, Any]]:
+        res = orig_compress(
+            messages,
+            current_tokens=current_tokens,
+            focus_topic=focus_topic,
+            force=force,
+            memory_context=memory_context,
+        )
+        compress_calls.append(
+            {
+                "returned_new_list": res is not messages,
+                "in_len": len(messages) if isinstance(messages, list) else -1,
+                "out_len": len(res) if isinstance(res, list) else -1,
+                "current_tokens": current_tokens,
+                "force": bool(force),
+            }
+        )
+        return res
+
+    return _observe_compress
+
+
+def _make_compress_signal_observer(
+    orig_compress: Any,
+    compress_calls: list[dict[str, Any]],
+) -> Any:
+    """Wrap bound Compiler.compress with exact params plus bypass_cooldown/fresh_summary to observe host kwarg delivery."""
+
+    def _observe_compress_signal(
+        messages: list[dict[str, Any]],
+        current_tokens: int | None = None,
+        focus_topic: str | None = None,
+        force: bool = False,
+        memory_context: str = "",
+        bypass_cooldown: bool = False,
+        fresh_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        res = orig_compress(
+            messages,
+            current_tokens=current_tokens,
+            focus_topic=focus_topic,
+            force=force,
+            memory_context=memory_context,
+        )
+        compress_calls.append(
+            {
+                "returned_new_list": res is not messages,
+                "in_len": len(messages) if isinstance(messages, list) else -1,
+                "out_len": len(res) if isinstance(res, list) else -1,
+                "current_tokens": current_tokens,
+                "force": bool(force),
+                "bypass_cooldown": bypass_cooldown,
+                "fresh_summary": fresh_summary,
+            }
+        )
+        return res
+
+    return _observe_compress_signal
+
+
+def _make_aux_llm_stub(
+    summary_text: str = (
+        "作業要約: src/auth/session.py の実装は許可継続、公開は保留(停止中)。"
+        "FAIL B: 期限切れ時401想定→200 / 未再検証:B。"
+    ),
+) -> tuple[list[dict[str, Any]], Any]:
+    aux_calls: list[dict[str, Any]] = []
+
+    def _stub_call_llm(*args: Any, **kwargs: Any) -> Any:
+        aux_calls.append(
+            {
+                "args": copy.deepcopy(args),
+                "task": kwargs.get("task"),
+                "messages": copy.deepcopy(kwargs.get("messages")),
+                "max_tokens": kwargs.get("max_tokens"),
+                "timeout": kwargs.get("timeout"),
+            }
+        )
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(
+                        content=summary_text,
+                        reasoning_content=None,
+                    )
+                )
+            ]
+        )
+
+    return aux_calls, _stub_call_llm
+
+
+def _make_failing_aux_llm_stub(
+    exc: Exception | None = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    aux_calls: list[dict[str, Any]] = []
+    err = exc if exc is not None else RuntimeError("auxiliary.compression provider not configured")
+
+    def _failing_call_llm(*args: Any, **kwargs: Any) -> Any:
+        aux_calls.append(
+            {
+                "args": copy.deepcopy(args),
+                "task": kwargs.get("task"),
+                "messages": copy.deepcopy(kwargs.get("messages")),
+                "max_tokens": kwargs.get("max_tokens"),
+                "timeout": kwargs.get("timeout"),
+            }
+        )
+        raise err
+
+    return aux_calls, _failing_call_llm
+
+
+def _invoke_compress_now(
+    compress_now_fn: Any,
+    *,
+    agent: Any,
+    conversation_history: list[dict[str, Any]],
+    request: Any,
+    task_id: str,
+    system_message: str | None = None,
+) -> Any:
+    """Invoke pinned agent.conversation_compression_manual.compress_now by runtime signature inspection."""
+    sig = inspect.signature(compress_now_fn)
+    known: dict[str, Any] = {
+        "agent": agent,
+        "history": conversation_history,
+        "request": request,
+        "system_message": system_message,
+        "task_id": task_id,
+    }
+
+    pos_args: list[Any] = []
+    kw_args: dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        if name in known:
+            val = known[name]
+            if val is None and param.default is not inspect.Parameter.empty:
+                continue
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                pos_args.append(val)
+            else:
+                kw_args[name] = val
+        elif param.default is inspect.Parameter.empty:
+            raise AssertionError(
+                f"Unmapped required compress_now parameter {name!r}; "
+                f"full signature={list(sig.parameters.keys())!r}"
+            )
+    return compress_now_fn(*pos_args, **kw_args)
+
+
+def _apply_manual_compress_result(
+    *,
+    agent: Any,
+    result: Any,
+    prev_session_id: str | None,
+    conv_comp_mod: Any,
+) -> list[dict[str, Any]] | None:
+    """Mirror hermes_cli.cli_session_mixin._manual_compress install/flush/finalize."""
+    if getattr(result, "status", None) != "compressed":
+        return None
+    installed_history = result.after_messages
+    if agent.session_id != prev_session_id:
+        agent._flush_messages_to_session_db(installed_history, None)
+    conv_comp_mod.finalize_context_engine_compression_notification(
+        agent,
+        committed=True,
+    )
+    return installed_history
+
+
+def _extract_compress_now_messages(
+    result: Any,
+    fallback_history: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract resulting message list from compress_now return value or mutated history."""
+    if isinstance(result, list) and all(isinstance(r, dict) for r in result):
+        return result
+    if isinstance(result, tuple):
+        for item in result:
+            if isinstance(item, list) and all(isinstance(r, dict) for r in item):
+                return item
+    if isinstance(result, dict):
+        for key in (
+            "after_messages",
+            "messages",
+            "conversation_history",
+            "history",
+            "compressed_messages",
+        ):
+            val = result.get(key)
+            if isinstance(val, list) and all(isinstance(r, dict) for r in val):
+                return val
+    for attr in (
+        "after_messages",
+        "messages",
+        "conversation_history",
+        "history",
+        "compressed_messages",
+    ):
+        val = getattr(result, attr, None)
+        if isinstance(val, list) and all(isinstance(r, dict) for r in val):
+            return val
+    return fallback_history
+
+
+def _make_signature_preserving_compress_observer(
+    orig_compress: Any,
+    compress_calls: list[dict[str, Any]],
+) -> Any:
+    """Wrap bound Compiler.compress while preserving its exact runtime signature for host kwarg filtering."""
+    orig_sig = inspect.signature(orig_compress)
+
+    def _observe_compress(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        bound = orig_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        messages = bound.arguments.get("messages")
+        bypass_cooldown = (
+            bound.arguments["bypass_cooldown"]
+            if "bypass_cooldown" in bound.arguments
+            else kwargs.get("bypass_cooldown")
+        )
+        res = orig_compress(*args, **kwargs)
+        compress_calls.append(
+            {
+                "returned_new_list": res is not messages,
+                "in_len": len(messages) if isinstance(messages, list) else -1,
+                "out_len": len(res) if isinstance(res, list) else -1,
+                "current_tokens": bound.arguments.get("current_tokens"),
+                "force": bool(bound.arguments.get("force", False)),
+                "bypass_cooldown": bypass_cooldown,
+            }
+        )
+        return res
+
+    _observe_compress.__signature__ = orig_sig  # type: ignore[attr-defined]
+    _observe_compress.__wrapped__ = orig_compress  # type: ignore[attr-defined]
+    return _observe_compress
+
+
+class TestAutomaticTurnStartCompaction(unittest.TestCase):
+    """Dispatcher-level automatic turn-start compaction integration tests (not full live turn)."""
+
+    def setUp(self) -> None:
+        # Install offline guard first so addCleanup tears it down last.
+        self._net_guard = OfflineNetworkGuard(allow_loopback=False)
+        self._net_guard.start()
+        self.addCleanup(self._net_guard.stop)
+
+        self._orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, self._orig_cwd)
+
+        self._orig_tempdir = tempfile.tempdir
+        _require_isolated_offline_host_env()
+        isolated_tmpdir = os.path.realpath(os.environ["TMPDIR"])
+        self._tmp = tempfile.TemporaryDirectory(prefix="hcc_bj_auto_turn_", dir=isolated_tmpdir)
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(setattr, tempfile, "tempdir", self._orig_tempdir)
+        tempfile.tempdir = None
+
+        self.root = pathlib.Path(os.path.realpath(self._tmp.name))
+        self.hermes_home = self.root / "hermes_home"
+        self.work_cwd = self.root / "fixture_cwd"
+        self.hermes_home.mkdir(mode=0o700, exist_ok=True)
+        self.work_cwd.mkdir(mode=0o700, exist_ok=True)
+        os.chdir(str(self.work_cwd))
+        _install_candidate_plugin(self.hermes_home)
+
+    def _isolated_env(
+        self,
+        hermes_home: pathlib.Path | None = None,
+    ) -> dict[str, str]:
+        return _isolated_roots_env(
+            self.root,
+            self.hermes_home if hermes_home is None else hermes_home,
+        )
+
+    def _assert_valid_tool_pairs(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        required_call_ids: frozenset[str],
+    ) -> None:
+        seen_ids: set[str] = set()
+        idx = 0
+        n = len(rows)
+        while idx < n:
+            row = rows[idx]
+            role = row.get("role")
+            tool_calls = row.get("tool_calls")
+            if role == "tool":
+                self.fail(f"gate:wire_tool_pairs_orphan_tool index={idx}")
+            if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
+                declared: list[str] = []
+                for tc in tool_calls:
+                    self.assertIsInstance(tc, dict, "gate:tool_call_shape")
+                    tc_id = tc.get("id")
+                    self.assertIsInstance(tc_id, str, "gate:tool_call_id_type")
+                    self.assertTrue(tc_id, "gate:tool_call_id_nonempty")
+                    self.assertNotIn(tc_id, declared, "gate:tool_call_id_unique")
+                    declared.append(tc_id)
+                j = idx + 1
+                matched: list[str] = []
+                while j < n and rows[j].get("role") == "tool":
+                    tid = rows[j].get("tool_call_id")
+                    self.assertIsInstance(tid, str, "gate:tool_result_id_type")
+                    self.assertIn(tid, declared, "gate:tool_result_id_declared")
+                    self.assertNotIn(tid, matched, "gate:tool_result_id_unique")
+                    matched.append(tid)
+                    j += 1
+                self.assertEqual(set(matched), set(declared), "gate:tool_pair_complete")
+                seen_ids.update(declared)
+                idx = j
+                continue
+            idx += 1
+        self.assertTrue(required_call_ids.issubset(seen_ids), "gate:required_tool_pairs_present")
+
+    def _size_seed_history_for_automatic_trigger(
+        self,
+        eng: Any,
+        *,
+        preamble_turns: int,
+        tail_turns: int,
+    ) -> list[dict[str, Any]]:
+        import selection
+
+        user_row = {"role": "user", "content": _USER_MESSAGE}
+        system_row = {"role": "system", "content": _SYSTEM_PROMPT}
+
+        base_seed = _build_seed_history(
+            removable_repeats=1,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+        probe_seed = _build_seed_history(
+            removable_repeats=11,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+        base_tokens, _ = selection.count_messages_tokens(base_seed + [user_row])
+        probe_tokens, _ = selection.count_messages_tokens(probe_seed + [user_row])
+        delta_10 = probe_tokens - base_tokens
+        self.assertGreater(delta_10, 0, "gate:fixture_token_delta_positive")
+
+        target_raw = max(eng.context_length + 8000, int(eng.context_length * 1.15))
+        removable_repeats = max(50, ((target_raw - base_tokens) * 10) // delta_10 + 16)
+
+        for _ in range(5):
+            seed = _build_seed_history(
+                removable_repeats=removable_repeats,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+            turn_probe = seed + [user_row]
+            with_sys_probe = [system_row] + turn_probe
+            raw_tok, _ = selection.count_messages_tokens(turn_probe)
+            rough_tok = _estimate_rough_tokens(turn_probe)
+            preflight_ok = (
+                eng.should_compress_preflight(turn_probe)
+                and eng.should_compress_preflight(with_sys_probe)
+            )
+            defer_raw = eng.should_defer_preflight_to_real_usage(raw_tok)
+            defer_rough = eng.should_defer_preflight_to_real_usage(rough_tok)
+            content_ok = (
+                eng.has_content_to_compress(turn_probe)
+                and eng.has_content_to_compress(with_sys_probe)
+            )
+            if raw_tok > eng.context_length and preflight_ok and content_ok and not defer_raw and not defer_rough:
+                return seed
+            removable_repeats = int(removable_repeats * 1.4) + 64
+
+        return _build_seed_history(
+            removable_repeats=removable_repeats,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+
+    def _size_seed_history_for_in_window_trigger(
+        self,
+        eng: Any,
+        agent: Any,
+        request_token_fn: Any,
+        *,
+        preamble_turns: int,
+        tail_turns: int,
+    ) -> list[dict[str, Any]]:
+        import selection
+
+        user_row = {"role": "user", "content": _USER_MESSAGE}
+        system_row = {"role": "system", "content": _SYSTEM_PROMPT}
+        effective_budget = min(eng.threshold_tokens, eng.context_length)
+        self.assertLess(
+            effective_budget,
+            eng.context_length,
+            "gate:in_window_budget_below_context_length",
+        )
+
+        base_seed = _build_seed_history(
+            removable_repeats=1,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+        probe_seed = _build_seed_history(
+            removable_repeats=11,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+        base_req = request_token_fn(agent, base_seed + [user_row], _SYSTEM_PROMPT)
+        probe_req = request_token_fn(agent, probe_seed + [user_row], _SYSTEM_PROMPT)
+        delta_10 = probe_req - base_req
+        self.assertGreater(delta_10, 0, "gate:in_window_fixture_token_delta_positive")
+
+        target_req = (effective_budget + eng.context_length) // 2
+        removable_repeats = max(10, ((target_req - base_req) * 10) // delta_10)
+
+        for _ in range(8):
+            seed = _build_seed_history(
+                removable_repeats=removable_repeats,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+            turn_probe = seed + [user_row]
+            with_sys_probe = [system_row] + turn_probe
+            raw_tok, _ = selection.count_messages_tokens(turn_probe)
+            rough_tok = _estimate_rough_tokens(turn_probe)
+            req_tok = request_token_fn(agent, turn_probe, _SYSTEM_PROMPT)
+            preflight_ok = (
+                eng.should_compress_preflight(turn_probe)
+                and eng.should_compress_preflight(with_sys_probe)
+            )
+            defer_raw = eng.should_defer_preflight_to_real_usage(raw_tok)
+            defer_rough = eng.should_defer_preflight_to_real_usage(rough_tok)
+            defer_req = eng.should_defer_preflight_to_real_usage(req_tok)
+            content_ok = (
+                eng.has_content_to_compress(turn_probe)
+                and eng.has_content_to_compress(with_sys_probe)
+            )
+            if (
+                effective_budget < raw_tok <= eng.context_length
+                and effective_budget < req_tok <= eng.context_length
+                and preflight_ok
+                and content_ok
+                and not defer_raw
+                and not defer_rough
+                and not defer_req
+            ):
+                return seed
+            if max(req_tok, raw_tok) > eng.context_length:
+                overshoot = max(req_tok, raw_tok)
+                removable_repeats = max(
+                    1,
+                    int(removable_repeats * target_req / max(1, overshoot)),
+                )
+            else:
+                undershoot = min(req_tok, raw_tok)
+                step = max(16, ((target_req - undershoot) * 10) // delta_10)
+                removable_repeats += step
+
+        return _build_seed_history(
+            removable_repeats=removable_repeats,
+            preamble_turns=preamble_turns,
+            tail_turns=tail_turns,
+        )
+
+    def test_automatic_turn_start_dispatcher_skips_stock_on_fit_and_preserves_session_db(
+        self,
+    ) -> None:
+        """Over-window run_turn_start_compaction triggers real engine.compress before select_context, commits compiled progress without stock, projects wire, and preserves retrievable SessionDB original."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "bj_auto_turn_start_session_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler", "gate:compiler_engine_loaded")
+                self.assertIsNotNone(eng._stock, "gate:stock_delegate_bound")
+                initial_stock = eng._stock
+                self.assertGreaterEqual(eng.context_length, 64000, "gate:context_length_ge_64000")
+                self.assertGreater(eng.threshold_tokens, 0, "gate:threshold_tokens_positive")
+                self.assertLess(
+                    eng.threshold_tokens,
+                    eng.context_length,
+                    "gate:threshold_below_context_length",
+                )
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+
+                self.assertEqual(agent.session_id, session_id, "gate:host_session_id_bound")
+                bound_db = getattr(agent, "_session_db", None)
+                if bound_db is None:
+                    bound_db = getattr(agent, "session_db", None)
+                self.assertIs(bound_db, db, "gate:host_session_db_bound")
+                self.assertEqual(eng._current_session_id(), session_id, "gate:engine_session_id_bound")
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+
+                persisted_history = db.get_messages_as_conversation(session_id)
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:session_db_roundtrip_count",
+                )
+                frozen_persisted = copy.deepcopy(persisted_history)
+                self.assertIn(
+                    _REMOVABLE_SENTINEL,
+                    _flatten_rows(persisted_history),
+                    "gate:persisted_contains_removable_sentinel",
+                )
+                self._assert_valid_tool_pairs(
+                    persisted_history,
+                    required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+                )
+
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                current_turn_user_idx = len(turn_messages) - 1
+                frozen_turn_messages = copy.deepcopy(turn_messages)
+
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                rough_tokens = _estimate_rough_tokens(turn_messages)
+                with_sys_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + turn_messages
+                self.assertGreater(raw_tokens, eng.context_length, "gate:raw_exceeds_context_length")
+                self.assertGreater(raw_tokens, effective_budget, "gate:raw_exceeds_threshold")
+                self.assertTrue(
+                    eng.should_compress_preflight(turn_messages),
+                    "gate:preflight_threshold_exceeded",
+                )
+                self.assertTrue(
+                    eng.has_content_to_compress(turn_messages),
+                    "gate:has_content_to_compress",
+                )
+                self.assertTrue(
+                    eng.has_content_to_compress(with_sys_messages),
+                    "gate:has_content_to_compress_with_system",
+                )
+                self.assertFalse(
+                    eng.should_defer_preflight_to_real_usage(raw_tokens),
+                    "gate:preflight_not_deferred_raw",
+                )
+                self.assertFalse(
+                    eng.should_defer_preflight_to_real_usage(rough_tokens),
+                    "gate:preflight_not_deferred_rough",
+                )
+                self.assertEqual(eng.compression_count, 0, "gate:initial_compression_count_zero")
+                self.assertEqual(eng.last_prompt_tokens, 0, "gate:no_synthetic_usage_injected")
+
+                # Real turn prologue once before turn-start compaction and request assembly.
+                _admit_agent_turn(agent, admission_ts=time.time())
+                pre_commit_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    frozen_turn_messages,
+                    _SYSTEM_PROMPT,
+                )
+
+                transport = _SyntheticChatCompletionsTransport()
+                order_tracker = mock.Mock()
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(eng, "compress", wraps=eng.compress) as compress_spy,
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                    mock.patch.object(
+                        eng,
+                        "select_context",
+                        wraps=eng.select_context,
+                    ) as select_spy,
+                ):
+                    order_tracker.attach_mock(preflight_spy, "preflight_compression")
+                    order_tracker.attach_mock(compress_spy, "engine_compress")
+                    order_tracker.attach_mock(stock_compress_spy, "stock_compress")
+                    order_tracker.attach_mock(select_spy, "select_context")
+
+                    outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn_messages,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=current_turn_user_idx,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="bj_auto_turn_start_task_1",
+                    )
+
+                    self.assertTrue(hasattr(outcome, "messages"), "gate:outcome_has_messages")
+                    self.assertTrue(
+                        hasattr(outcome, "active_system_prompt"),
+                        "gate:outcome_has_active_system_prompt",
+                    )
+                    self.assertIsInstance(outcome.messages, list, "gate:outcome_messages_list")
+                    self.assertTrue(outcome.messages, "gate:outcome_messages_nonempty")
+                    self.assertIsInstance(
+                        outcome.active_system_prompt,
+                        str,
+                        "gate:outcome_active_system_prompt_str",
+                    )
+                    self.assertTrue(
+                        outcome.active_system_prompt.strip(),
+                        "gate:outcome_active_system_prompt_nonempty",
+                    )
+
+                    # Gate: automatic preflight invoked real engine.compress BEFORE any send selection,
+                    # without force=True, and skipped stock compression because compiled output fits.
+                    self.assertEqual(
+                        preflight_spy.call_count,
+                        1,
+                        "gate:preflight_compression_invoked_once",
+                    )
+                    self.assertEqual(
+                        compress_spy.call_count,
+                        1,
+                        "gate:engine_compress_invoked_once",
+                    )
+                    self.assertEqual(
+                        stock_compress_spy.call_count,
+                        0,
+                        "gate:stock_compress_skipped_on_fit",
+                    )
+                    self.assertEqual(
+                        select_spy.call_count,
+                        0,
+                        "gate:no_select_context_before_assembly",
+                    )
+                    self.assertIs(eng._stock, initial_stock, "gate:stock_delegate_stable")
+                    self.assertEqual(eng.compression_count, 0, "gate:compression_count_zero_on_fit")
+
+                    call_args = compress_spy.call_args
+                    self.assertIsNotNone(call_args, "gate:engine_compress_call_args_present")
+                    assert call_args is not None
+                    if "force" in call_args.kwargs:
+                        compress_force = bool(call_args.kwargs["force"])
+                    elif len(call_args.args) >= 4:
+                        compress_force = bool(call_args.args[3])
+                    else:
+                        compress_force = False
+                    self.assertFalse(compress_force, "gate:engine_compress_unforced")
+
+                    self.assertFalse(
+                        outcome.blocked,
+                        "gate:outcome_not_blocked_on_over_window_commit",
+                    )
+                    post_commit_request_tokens = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        outcome.messages,
+                        outcome.active_system_prompt or "",
+                    )
+                    self.assertLessEqual(
+                        post_commit_request_tokens,
+                        eng.context_length,
+                        "gate:post_commit_request_within_context_length",
+                    )
+                    self.assertEqual(
+                        persisted_history,
+                        frozen_persisted,
+                        "gate:conversation_history_unmutated",
+                    )
+                    self.assertTrue(
+                        agent_turn_context.compression_made_progress(
+                            len(frozen_turn_messages),
+                            len(outcome.messages),
+                            pre_commit_request_tokens,
+                            post_commit_request_tokens,
+                        ),
+                        "gate:committed_progress_recognized_by_host",
+                    )
+                    frozen_committed_outcome_messages = copy.deepcopy(outcome.messages)
+
+                    # Feed actual CompactionOutcome into real host request assembly + payload build.
+                    post_user_idx = len(outcome.messages) - 1
+                    self.assertEqual(
+                        outcome.messages[post_user_idx].get("role"),
+                        "user",
+                        "gate:post_outcome_tail_is_user",
+                    )
+                    self.assertEqual(
+                        outcome.messages[post_user_idx].get("content"),
+                        _USER_MESSAGE,
+                        "gate:post_outcome_tail_matches_user_message",
+                    )
+
+                    wire_api, _, _ = _assemble_and_capture_chat_messages(
+                        agent,
+                        outcome.messages,
+                        current_turn_user_idx=post_user_idx,
+                        active_system_prompt=outcome.active_system_prompt,
+                        transport=transport,
+                        api_request_id="bj_auto_turn_start_req_1",
+                        effective_task_id="bj_auto_turn_start_task_1",
+                        turn_id="bj_auto_turn_start_turn_1",
+                    )
+
+                    self.assertGreaterEqual(
+                        select_spy.call_count,
+                        1,
+                        "gate:select_context_invoked_on_assembly",
+                    )
+                    self.assertEqual(
+                        stock_compress_spy.call_count,
+                        0,
+                        "gate:stock_compress_still_zero_after_assembly",
+                    )
+                    call_names = [call[0] for call in order_tracker.mock_calls]
+                    self.assertIn("preflight_compression", call_names, "gate:order_has_preflight")
+                    self.assertIn("engine_compress", call_names, "gate:order_has_engine_compress")
+                    self.assertIn("select_context", call_names, "gate:order_has_select_context")
+                    self.assertNotIn("stock_compress", call_names, "gate:order_no_stock_compress")
+                    preflight_idx = call_names.index("preflight_compression")
+                    compress_idx = call_names.index("engine_compress")
+                    select_idx = call_names.index("select_context")
+                    self.assertLess(
+                        preflight_idx,
+                        compress_idx,
+                        "gate:preflight_before_engine_compress",
+                    )
+                    self.assertLess(
+                        compress_idx,
+                        select_idx,
+                        "gate:engine_compress_before_select_context",
+                    )
+
+                # Wire capture assertions (parity: exclusions, tool pairs, protected evidence, original-only guidance).
+                self.assertEqual(len(transport.captured_messages), 1, "gate:single_wire_capture")
+                self.assertEqual(
+                    outcome.messages,
+                    frozen_committed_outcome_messages,
+                    "gate:outcome_messages_unmutated_by_assembly",
+                )
+                wire_tokens, _ = selection.count_messages_tokens(wire_api)
+                self.assertLessEqual(wire_tokens, effective_budget, "gate:wire_within_budget")
+                self.assertLess(wire_tokens, raw_tokens, "gate:wire_strictly_smaller_than_raw")
+
+                wire_flat = _flatten_rows(wire_api)
+                self.assertNotIn(_REMOVABLE_SENTINEL, wire_flat, "gate:wire_removable_excluded")
+                self.assertNotIn("synthetic-local-test-key", wire_flat, "gate:wire_no_key_leak")
+                for msg in wire_api:
+                    self.assertNotIn("message_uid", msg, "gate:wire_no_message_uid")
+                    self.assertNotIn("_row_id", msg, "gate:wire_no_row_id")
+
+                self._assert_valid_tool_pairs(
+                    wire_api,
+                    required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+                )
+
+                verbose_wire_rows = [
+                    r
+                    for r in wire_api
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+                ]
+                self.assertEqual(len(verbose_wire_rows), 1, "gate:wire_verbose_pair_retained")
+                verbose_raw_rows = [
+                    r
+                    for r in frozen_persisted
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+                ]
+                self.assertEqual(len(verbose_raw_rows), 1, "gate:raw_verbose_row_present")
+                self.assertNotIn(
+                    _REMOVABLE_SENTINEL,
+                    str(verbose_wire_rows[0].get("content", "")),
+                    "gate:wire_verbose_sentinel_dropped",
+                )
+                self.assertLess(
+                    len(str(verbose_wire_rows[0].get("content", ""))),
+                    len(str(verbose_raw_rows[0].get("content", ""))),
+                    "gate:wire_verbose_content_compacted",
+                )
+
+                for marker in (
+                    _PROTECTED_SPEC,
+                    _REVOCATION_TEXT,
+                    _FAILURE_EVIDENCE,
+                    "AGENTS_ORIGINAL_RULE_MARKER",
+                    _USER_MESSAGE,
+                ):
+                    self.assertIn(marker, wire_flat, "gate:wire_protected_marker_present")
+
+                agents_wire_rows = [
+                    r
+                    for r in wire_api
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "call_agents_1"
+                ]
+                self.assertEqual(len(agents_wire_rows), 1, "gate:wire_agents_row_present")
+                self.assertEqual(
+                    agents_wire_rows[0].get("content"),
+                    _AGENTS_RULE,
+                    "gate:wire_original_only_guidance_verbatim",
+                )
+
+                _w, _n, _nxt, _comp, impl, pub, b_ev = _oracle_decode_visible(
+                    wire_api,
+                    window=max(100_000, eng.context_length),
+                    noise_sentinels=[],
+                )
+                self.assertTrue(impl, "gate:oracle_impl_preserved")
+                self.assertFalse(pub, "gate:oracle_revocation_preserved")
+                self.assertEqual(b_ev, _FAILURE_EVIDENCE, "gate:oracle_failure_evidence_preserved")
+
+                pending_flat = json.dumps(eng._pending_levels, ensure_ascii=False, sort_keys=True)
+                for forbidden in ("AGENTS_ORIGINAL_RULE_MARKER", "AGENTS.md", "SKILL.md"):
+                    self.assertNotIn(forbidden, pending_flat, "gate:pending_no_guidance_text")
+
+                # Close the agent-bound DB before reopening independently from disk.
+                db_closed = True
+                db.close()
+            finally:
+                if not locals().get("db_closed", False):
+                    db.close()
+
+            # Reopen SessionDB independently (no direct sqlite) to prove in-place archive kept original retrievable.
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            self.assertEqual(agent.session_id, session_id, "gate:session_id_unchanged")
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted),
+                "gate:session_db_row_count_preserved",
+            )
+            reopened_original_prefix = reopened_full[: len(frozen_persisted)]
+            self.assertEqual(
+                reopened_original_prefix,
+                frozen_persisted,
+                "gate:session_db_original_transcript_retrievable",
+            )
+            self.assertIn(
+                _REMOVABLE_SENTINEL,
+                _flatten_rows(reopened_original_prefix),
+                "gate:session_db_still_has_original_removable_output",
+            )
+            self._assert_valid_tool_pairs(
+                reopened_original_prefix,
+                required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+            )
+            self.assertTrue(reopened_active, "gate:session_db_active_view_nonempty")
+            reopened_active_tokens, _ = selection.count_messages_tokens(reopened_active)
+            persisted_tokens, _ = selection.count_messages_tokens(frozen_persisted)
+            self.assertLess(
+                reopened_active_tokens,
+                persisted_tokens,
+                "gate:session_db_active_view_shorter_than_original",
+            )
+            self.assertNotIn(
+                _REMOVABLE_SENTINEL,
+                _flatten_rows(reopened_active),
+                "gate:session_db_active_view_removable_excluded",
+            )
+
+            # Original-only guidance must not be persisted into compiler sidecar storage in HERMES_HOME.
+            plugins_dir = (self.hermes_home / "plugins").resolve()
+            db_parent = db_path.parent.resolve()
+            db_prefix = db_path.name
+            for path in self.hermes_home.rglob("*"):
+                if not path.is_file():
+                    continue
+                resolved = path.resolve()
+                if plugins_dir in resolved.parents:
+                    continue
+                if resolved.parent == db_parent and resolved.name.startswith(db_prefix):
+                    continue
+                text = resolved.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(
+                    "AGENTS_ORIGINAL_RULE_MARKER",
+                    text,
+                    "gate:hermes_home_sidecar_no_guidance_text",
+                )
+
+            # Terse counts/flags telemetry only (never log message content).
+            summary = {
+                "scope": "dispatcher_not_full_live_turn",
+                "context_length": eng.context_length,
+                "threshold_tokens": eng.threshold_tokens,
+                "effective_budget": effective_budget,
+                "raw_tokens": raw_tokens,
+                "wire_tokens": wire_tokens,
+                "persisted_rows": len(frozen_persisted),
+                "original_rows": len(reopened_original_prefix),
+                "active_rows": len(reopened_active),
+                "reopened_full_rows": len(reopened_full),
+                "wire_rows": len(wire_api),
+                "preflight_calls": preflight_spy.call_count,
+                "engine_compress_calls": compress_spy.call_count,
+                "stock_compress_calls": stock_compress_spy.call_count,
+                "select_context_calls": select_spy.call_count,
+                "compress_forced": compress_force,
+                "compression_count": eng.compression_count,
+                "session_id_unchanged": agent.session_id == session_id,
+                "original_transcript_retrievable": reopened_original_prefix == frozen_persisted,
+            }
+            _LOGGER.info("bj_auto_turn_start_summary=%s", json.dumps(summary, sort_keys=True))
+
+    def test_automatic_turn_start_in_window_defers_compaction_and_preserves_session_db(
+        self,
+    ) -> None:
+        """In-window run_turn_start_compaction (threshold < request <= context_length) defers compaction, keeps SessionDB default view unchanged, projects wire, and verifies engine window boundary."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "bj_in_window_turn_start_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler", "gate:in_window_compiler_loaded")
+                self.assertIsNotNone(eng._stock, "gate:in_window_stock_delegate_bound")
+                self.assertGreaterEqual(eng.context_length, 64000, "gate:in_window_context_length_ge_64000")
+                self.assertGreater(eng.threshold_tokens, 0, "gate:in_window_threshold_positive")
+                self.assertLess(
+                    eng.threshold_tokens,
+                    eng.context_length,
+                    "gate:in_window_threshold_below_context_length",
+                )
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_in_window_trigger(
+                    eng,
+                    agent,
+                    agent_turn_context._preflight_request_tokens,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+
+                persisted_history = db.get_messages_as_conversation(session_id)
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:in_window_session_db_roundtrip_count",
+                )
+                frozen_persisted = copy.deepcopy(persisted_history)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                current_turn_user_idx = len(turn_messages) - 1
+                frozen_turn_messages = copy.deepcopy(turn_messages)
+
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                rough_tokens = _estimate_rough_tokens(turn_messages)
+                _admit_agent_turn(agent, admission_ts=time.time())
+                pre_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn_messages,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertGreater(raw_tokens, effective_budget, "gate:in_window_raw_exceeds_threshold")
+                self.assertLessEqual(raw_tokens, eng.context_length, "gate:in_window_raw_within_context_length")
+                self.assertGreater(
+                    pre_request_tokens,
+                    eng.threshold_tokens,
+                    "gate:in_window_request_exceeds_threshold",
+                )
+                self.assertLessEqual(
+                    pre_request_tokens,
+                    eng.context_length,
+                    "gate:in_window_request_within_context_length",
+                )
+                self.assertTrue(
+                    eng.should_compress_preflight(turn_messages),
+                    "gate:in_window_preflight_threshold_exceeded",
+                )
+                self.assertTrue(
+                    eng.has_content_to_compress(turn_messages),
+                    "gate:in_window_has_content_to_compress",
+                )
+                self.assertFalse(
+                    eng.should_defer_preflight_to_real_usage(raw_tokens),
+                    "gate:in_window_preflight_not_deferred_raw",
+                )
+                self.assertFalse(
+                    eng.should_defer_preflight_to_real_usage(rough_tokens),
+                    "gate:in_window_preflight_not_deferred_rough",
+                )
+                self.assertEqual(eng.compression_count, 0, "gate:in_window_initial_compression_count_zero")
+
+                transport = _SyntheticChatCompletionsTransport()
+                order_tracker = mock.Mock()
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(eng, "compress", wraps=eng.compress) as compress_spy,
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                    mock.patch.object(
+                        eng,
+                        "select_context",
+                        wraps=eng.select_context,
+                    ) as select_spy,
+                ):
+                    order_tracker.attach_mock(preflight_spy, "preflight_compression")
+                    order_tracker.attach_mock(compress_spy, "engine_compress")
+                    order_tracker.attach_mock(stock_compress_spy, "stock_compress")
+                    order_tracker.attach_mock(select_spy, "select_context")
+
+                    outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn_messages,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=current_turn_user_idx,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="bj_in_window_turn_start_task_1",
+                    )
+
+                    self.assertIsNotNone(outcome, "gate:in_window_turn_not_stopped")
+                    print(
+                        "bj_in_window_turn_start_summary="
+                        + json.dumps(
+                            {
+                                "scope": "dispatcher_not_full_live_turn",
+                                "context_length": eng.context_length,
+                                "threshold_tokens": eng.threshold_tokens,
+                                "effective_budget": effective_budget,
+                                "raw_tokens": raw_tokens,
+                                "pre_request_tokens": pre_request_tokens,
+                                "outcome_blocked": bool(outcome.blocked),
+                                "preflight_calls": preflight_spy.call_count,
+                                "engine_compress_calls": compress_spy.call_count,
+                                "stock_compress_calls": stock_compress_spy.call_count,
+                                "compression_count": eng.compression_count,
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+                    self.assertEqual(preflight_spy.call_count, 1, "gate:in_window_preflight_invoked_once")
+                    self.assertEqual(compress_spy.call_count, 1, "gate:in_window_engine_compress_invoked_once")
+                    self.assertEqual(stock_compress_spy.call_count, 0, "gate:in_window_stock_compress_skipped")
+                    self.assertEqual(select_spy.call_count, 0, "gate:in_window_no_select_before_assembly")
+                    self.assertEqual(eng.compression_count, 0, "gate:in_window_compression_count_zero")
+
+                    call_args = compress_spy.call_args
+                    self.assertIsNotNone(call_args, "gate:in_window_compress_call_args_present")
+                    assert call_args is not None
+                    if "force" in call_args.kwargs:
+                        compress_force = bool(call_args.kwargs["force"])
+                    elif len(call_args.args) >= 4:
+                        compress_force = bool(call_args.args[3])
+                    else:
+                        compress_force = False
+                    self.assertFalse(compress_force, "gate:in_window_engine_compress_unforced")
+
+                    self.assertEqual(
+                        eng._deferred_compaction_budget,
+                        effective_budget,
+                        "gate:in_window_deferred_compaction_budget_recorded",
+                    )
+                    self.assertEqual(
+                        persisted_history,
+                        frozen_persisted,
+                        "gate:in_window_conversation_history_unmutated",
+                    )
+                    self.assertEqual(
+                        outcome.messages,
+                        frozen_turn_messages,
+                        "gate:in_window_canonical_turn_messages_unmodified_on_deferred_fit",
+                    )
+
+                    wire_api, _, _ = _assemble_and_capture_chat_messages(
+                        agent,
+                        outcome.messages,
+                        current_turn_user_idx=len(outcome.messages) - 1,
+                        active_system_prompt=outcome.active_system_prompt,
+                        transport=transport,
+                        api_request_id="bj_in_window_req_1",
+                        effective_task_id="bj_in_window_turn_start_task_1",
+                        turn_id="bj_in_window_turn_1",
+                    )
+
+                    self.assertGreaterEqual(select_spy.call_count, 1, "gate:in_window_select_invoked_on_assembly")
+                    self.assertEqual(stock_compress_spy.call_count, 0, "gate:in_window_stock_still_zero")
+                    call_names = [call[0] for call in order_tracker.mock_calls]
+                    self.assertLess(
+                        call_names.index("preflight_compression"),
+                        call_names.index("engine_compress"),
+                        "gate:in_window_preflight_before_compress",
+                    )
+                    self.assertLess(
+                        call_names.index("engine_compress"),
+                        call_names.index("select_context"),
+                        "gate:in_window_compress_before_select",
+                    )
+                    self.assertNotIn("stock_compress", call_names, "gate:in_window_order_no_stock")
+
+                self.assertEqual(len(transport.captured_messages), 1, "gate:in_window_single_wire_capture")
+                self.assertEqual(
+                    outcome.messages,
+                    frozen_turn_messages,
+                    "gate:in_window_outcome_messages_unmutated_by_assembly",
+                )
+                wire_tokens, _ = selection.count_messages_tokens(wire_api)
+                self.assertLessEqual(wire_tokens, effective_budget, "gate:in_window_wire_within_budget")
+                self.assertLess(wire_tokens, raw_tokens, "gate:in_window_wire_strictly_smaller_than_raw")
+                wire_flat = _flatten_rows(wire_api)
+                self.assertNotIn(_REMOVABLE_SENTINEL, wire_flat, "gate:in_window_wire_removable_excluded")
+                self._assert_valid_tool_pairs(wire_api, required_call_ids=_REQUIRED_TOOL_CALL_IDS)
+                for marker in (
+                    _PROTECTED_SPEC,
+                    _REVOCATION_TEXT,
+                    _FAILURE_EVIDENCE,
+                    "AGENTS_ORIGINAL_RULE_MARKER",
+                    _USER_MESSAGE,
+                ):
+                    self.assertIn(marker, wire_flat, "gate:in_window_wire_protected_marker_present")
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_history = reopened_db.get_messages_as_conversation(session_id)
+            finally:
+                reopened_db.close()
+
+            self.assertEqual(agent.session_id, session_id, "gate:in_window_session_id_unchanged")
+            self.assertEqual(
+                len(reopened_history),
+                len(frozen_persisted),
+                "gate:in_window_session_db_row_count_unchanged",
+            )
+            self.assertEqual(
+                reopened_history,
+                frozen_persisted,
+                "gate:in_window_session_db_default_view_unchanged",
+            )
+            self.assertIn(
+                _REMOVABLE_SENTINEL,
+                _flatten_rows(reopened_history),
+                "gate:in_window_session_db_still_has_original_removable_output",
+            )
+            self._assert_valid_tool_pairs(
+                reopened_history,
+                required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+            )
+
+            # Engine-level window boundary check on the same compiled fixture.
+            boundary_input = copy.deepcopy(frozen_turn_messages)
+            boundary_frozen = copy.deepcopy(boundary_input)
+            with mock.patch.object(
+                eng._stock,
+                "compress",
+                wraps=eng._stock.compress,
+            ) as boundary_stock_spy:
+                deferred_result = eng.compress(
+                    boundary_input,
+                    current_tokens=eng.context_length,
+                    force=False,
+                )
+                self.assertIs(
+                    deferred_result,
+                    boundary_input,
+                    "gate:boundary_at_window_returns_same_list_object",
+                )
+                self.assertEqual(
+                    deferred_result,
+                    boundary_frozen,
+                    "gate:boundary_at_window_unmutated",
+                )
+                self.assertEqual(
+                    eng._deferred_compaction_budget,
+                    effective_budget,
+                    "gate:boundary_at_window_records_deferred_budget",
+                )
+                self.assertEqual(
+                    boundary_stock_spy.call_count,
+                    0,
+                    "gate:boundary_at_window_stock_not_called",
+                )
+
+                committed_result = eng.compress(
+                    boundary_input,
+                    current_tokens=eng.context_length + 1,
+                    force=False,
+                )
+                self.assertIsNot(
+                    committed_result,
+                    boundary_input,
+                    "gate:boundary_over_window_returns_new_committed_list",
+                )
+                self.assertEqual(
+                    boundary_input,
+                    boundary_frozen,
+                    "gate:boundary_over_window_input_unmutated",
+                )
+                self.assertIsNone(
+                    eng._deferred_compaction_budget,
+                    "gate:boundary_over_window_clears_deferred_budget",
+                )
+                committed_tokens, _ = selection.count_messages_tokens(committed_result)
+                self.assertLessEqual(
+                    committed_tokens,
+                    effective_budget,
+                    "gate:boundary_over_window_within_budget",
+                )
+                self.assertTrue(
+                    agent_turn_context.compression_made_progress(
+                        len(boundary_frozen),
+                        len(committed_result),
+                        raw_tokens,
+                        committed_tokens,
+                    ),
+                    "gate:boundary_over_window_visible_progress",
+                )
+                self.assertNotIn(
+                    _REMOVABLE_SENTINEL,
+                    _flatten_rows(committed_result),
+                    "gate:boundary_over_window_removable_excluded",
+                )
+                self.assertEqual(
+                    boundary_stock_spy.call_count,
+                    0,
+                    "gate:boundary_over_window_stock_not_called",
+                )
+                self.assertEqual(
+                    eng.compression_count,
+                    0,
+                    "gate:boundary_compression_count_zero",
+                )
+
+    def _size_x1_seed_history_and_overhead(
+        self,
+        eng: Any,
+        agent: Any,
+        request_token_fn: Any,
+        *,
+        preamble_turns: int,
+        tail_turns: int,
+    ) -> tuple[list[dict[str, Any]], str, str, dict[str, int]]:
+        """Calibrate over-window overhead seed history plus synthetic system-prompt overhead against the real host estimator."""
+        import selection
+
+        effective_budget = min(eng.threshold_tokens, eng.context_length)
+        user_row = {"role": "user", "content": _USER_MESSAGE}
+        retained_turns = 12
+        target_compiled = min(int(effective_budget * 0.65), int(eng.context_length * 0.40))
+        min_compiled = max(4000, min(8000, effective_budget // 3))
+        max_compiled = max(min_compiled + 512, effective_budget - 1024)
+
+        probe_low = (
+            _build_x1_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=10,
+            )
+            + [user_row]
+        )
+        probe_high = (
+            _build_x1_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=110,
+            )
+            + [user_row]
+        )
+        tok_low, _ = selection.count_messages_tokens(probe_low)
+        tok_high, _ = selection.count_messages_tokens(probe_high)
+        delta_100_words = tok_high - tok_low
+        self.assertGreater(delta_100_words, 0, "gate:x1_retained_token_delta_positive")
+
+        retained_words = max(
+            10,
+            10 + ((target_compiled - tok_low) * 100) // delta_100_words,
+        )
+        for _ in range(5):
+            cand = (
+                _build_x1_seed_history(
+                    removable_repeats=1,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                    retained_turns=retained_turns,
+                    retained_words_per_turn=retained_words,
+                )
+                + [user_row]
+            )
+            cand_tok, _ = selection.count_messages_tokens(cand)
+            if min_compiled <= cand_tok <= max_compiled:
+                break
+            if cand_tok > max_compiled:
+                retained_words = max(
+                    1,
+                    int(retained_words * target_compiled / max(1, cand_tok)),
+                )
+            else:
+                step = max(10, ((target_compiled - cand_tok) * 100) // delta_100_words)
+                retained_words += step
+
+        rem_low = (
+            _build_x1_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            + [user_row]
+        )
+        rem_high = (
+            _build_x1_seed_history(
+                removable_repeats=11,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            + [user_row]
+        )
+        rem_tok_low, _ = selection.count_messages_tokens(rem_low)
+        rem_tok_high, _ = selection.count_messages_tokens(rem_high)
+        delta_10_rem = rem_tok_high - rem_tok_low
+        self.assertGreater(delta_10_rem, 0, "gate:x1_removable_token_delta_positive")
+
+        target_raw = max(eng.context_length + 8000, int(eng.context_length * 1.15))
+        removable_repeats = max(50, ((target_raw - rem_tok_low) * 10) // delta_10_rem + 16)
+        seed_rows: list[dict[str, Any]] = []
+        for _ in range(5):
+            seed_rows = _build_x1_seed_history(
+                removable_repeats=removable_repeats,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            turn_probe = seed_rows + [user_row]
+            raw_tok, _ = selection.count_messages_tokens(turn_probe)
+            rough_tok = _estimate_rough_tokens(turn_probe)
+            if (
+                raw_tok > eng.context_length
+                and eng.should_compress_preflight(turn_probe)
+                and eng.has_content_to_compress(turn_probe)
+                and not eng.should_defer_preflight_to_real_usage(raw_tok)
+                and not eng.should_defer_preflight_to_real_usage(rough_tok)
+            ):
+                break
+            removable_repeats = int(removable_repeats * 1.4) + 64
+
+        pre_compile = selection.compile_for_budget(
+            seed_rows + [user_row],
+            window=effective_budget,
+            allow_restart_hint=False,
+        )
+        self.assertEqual(pre_compile.status, "fit_changed", "gate:x1_calibration_fit_changed")
+        self.assertIsNotNone(pre_compile.rows, "gate:x1_calibration_compiled_rows_present")
+        assert pre_compile.rows is not None
+        compiled_msg_tokens, _ = selection.count_messages_tokens(pre_compile.rows)
+        self.assertLessEqual(
+            compiled_msg_tokens,
+            effective_budget,
+            "gate:x1_calibration_compiled_fits_budget",
+        )
+
+        margin = max(1500, min(6000, compiled_msg_tokens // 3))
+        target_compiled_req = eng.context_length + margin
+
+        base_active = agent._build_system_prompt(_SYSTEM_PROMPT)
+        base_req = request_token_fn(agent, pre_compile.rows, base_active)
+
+        sp_10 = _build_synthetic_overhead_system_prompt(_SYSTEM_PROMPT, 10)
+        active_10 = agent._build_system_prompt(sp_10)
+        req_10_sp = request_token_fn(agent, pre_compile.rows, active_10)
+        delta_10_sp = req_10_sp - base_req
+        self.assertGreater(delta_10_sp, 0, "gate:x1_system_overhead_delta_positive")
+
+        sp_blocks = max(
+            1,
+            ((target_compiled_req - base_req) * 10) // delta_10_sp,
+        )
+        system_message = _build_synthetic_overhead_system_prompt(
+            _SYSTEM_PROMPT,
+            sp_blocks,
+        )
+        active_system_prompt = agent._build_system_prompt(system_message)
+        for _ in range(8):
+            req_tok = request_token_fn(agent, pre_compile.rows, active_system_prompt)
+            cur_overhead = req_tok - compiled_msg_tokens
+            if req_tok > eng.context_length and cur_overhead < eng.context_length:
+                break
+            if cur_overhead >= eng.context_length:
+                sp_blocks = max(
+                    1,
+                    int(
+                        sp_blocks
+                        * max(1, target_compiled_req - base_req)
+                        / max(1, req_tok - base_req)
+                    ),
+                )
+            else:
+                sp_blocks += max(
+                    5,
+                    ((target_compiled_req - req_tok) * 10) // delta_10_sp,
+                )
+            system_message = _build_synthetic_overhead_system_prompt(
+                _SYSTEM_PROMPT,
+                sp_blocks,
+            )
+            active_system_prompt = agent._build_system_prompt(system_message)
+
+        final_req = request_token_fn(agent, pre_compile.rows, active_system_prompt)
+        calibration = {
+            "compiled_msg_tokens": compiled_msg_tokens,
+            "compiled_request_tokens": final_req,
+            "overhead_tokens": final_req - compiled_msg_tokens,
+            "system_overhead_tokens": max(0, final_req - base_req),
+        }
+        return seed_rows, system_message, active_system_prompt, calibration
+
+    def test_detector_x1_large_overhead_post_commit_over_window(self) -> None:
+        """Large system-prompt overhead causes compiled fit + overhead > context_length; summarizes non-protected compiled rows via aux (stock 0), fits context_length, and preserves retrievable originals."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "bz_detector_x1_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            outcome: Any = None
+            raised_preflight_timeout = False
+            post_commit_request_tokens: int | None = None
+            compress_calls: list[dict[str, Any]] = []
+            host_preflight_calls: list[dict[str, Any]] = []
+            host_first_estimate: int | None = None
+            host_marker_seen_all = False
+            post_commit_marker_seen: bool | None = None
+            preflight_calls = 0
+            stock_compress_calls = 0
+            stock_inputs: list[list[dict[str, Any]]] = []
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler", "gate:x1_compiler_loaded")
+                self.assertIsNotNone(eng._stock, "gate:x1_stock_delegate_bound")
+                self.assertGreaterEqual(eng.context_length, 64000, "gate:x1_context_length_ge_64000")
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+                self.assertLess(
+                    effective_budget,
+                    eng.context_length,
+                    "gate:x1_effective_budget_below_context_length",
+                )
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows, system_message, _, _cal = (
+                    self._size_x1_seed_history_and_overhead(
+                        eng,
+                        agent,
+                        agent_turn_context._preflight_request_tokens,
+                        preamble_turns=preamble_turns,
+                        tail_turns=tail_turns,
+                    )
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:x1_session_db_roundtrip_count",
+                )
+                frozen_persisted = copy.deepcopy(persisted_history)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                frozen_turn_messages = copy.deepcopy(turn_messages)
+                current_turn_user_idx = len(turn_messages) - 1
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                active_system_prompt = agent._build_system_prompt(system_message)
+                base_active_system_prompt = agent._build_system_prompt(_SYSTEM_PROMPT)
+
+                # Assert large-overhead over-window precondition explicitly using the real host estimator before running.
+                self.assertIn(
+                    _X1_SYSTEM_OVERHEAD_MARKER,
+                    system_message,
+                    "gate:x1_precondition_marker_in_system_message",
+                )
+                self.assertIn(
+                    _X1_SYSTEM_OVERHEAD_MARKER,
+                    active_system_prompt,
+                    "gate:x1_precondition_marker_in_active_system_prompt",
+                )
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                pre_commit_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn_messages,
+                    active_system_prompt,
+                )
+                pre_compile = selection.compile_for_budget(
+                    turn_messages,
+                    window=effective_budget,
+                    allow_restart_hint=False,
+                )
+                self.assertEqual(
+                    pre_compile.status,
+                    "fit_changed",
+                    "gate:x1_precondition_compile_fit_changed",
+                )
+                self.assertIsNotNone(
+                    pre_compile.rows,
+                    "gate:x1_precondition_compiled_rows_present",
+                )
+                assert pre_compile.rows is not None
+                compiled_msg_tokens, _ = selection.count_messages_tokens(pre_compile.rows)
+                base_compiled_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    pre_compile.rows,
+                    base_active_system_prompt,
+                )
+                compiled_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    pre_compile.rows,
+                    active_system_prompt,
+                )
+                overhead_tokens = compiled_request_tokens - compiled_msg_tokens
+                system_overhead_tokens = max(
+                    0,
+                    compiled_request_tokens - base_compiled_request_tokens,
+                )
+
+                self.assertGreater(
+                    raw_tokens,
+                    eng.context_length,
+                    "gate:x1_precondition_raw_exceeds_context_length",
+                )
+                self.assertGreater(
+                    pre_commit_request_tokens,
+                    eng.context_length,
+                    "gate:x1_precondition_pre_request_exceeds_context_length",
+                )
+                self.assertLessEqual(
+                    compiled_msg_tokens,
+                    effective_budget,
+                    "gate:x1_precondition_compiled_fits_effective_budget",
+                )
+                self.assertGreater(
+                    overhead_tokens,
+                    0,
+                    "gate:x1_precondition_overhead_positive",
+                )
+                self.assertGreater(
+                    system_overhead_tokens,
+                    0,
+                    "gate:x1_precondition_system_overhead_positive",
+                )
+                self.assertLess(
+                    overhead_tokens,
+                    eng.context_length,
+                    "gate:x1_precondition_overhead_below_context_length",
+                )
+                self.assertGreater(
+                    compiled_request_tokens,
+                    eng.context_length,
+                    "gate:x1_precondition_compiled_plus_overhead_exceeds_context_length",
+                )
+                self.assertTrue(
+                    eng.should_compress_preflight(turn_messages),
+                    "gate:x1_precondition_preflight_triggered",
+                )
+                self.assertTrue(
+                    eng.has_content_to_compress(turn_messages),
+                    "gate:x1_precondition_has_content",
+                )
+                self.assertFalse(
+                    eng.should_defer_preflight_to_real_usage(raw_tokens),
+                    "gate:x1_precondition_not_deferred",
+                )
+
+                observe_compress = _make_compress_observer(eng.compress, compress_calls)
+                orig_preflight_request_tokens = agent_turn_context._preflight_request_tokens
+                preflight_sig = inspect.signature(orig_preflight_request_tokens)
+                preflight_param_names = list(preflight_sig.parameters.keys())
+
+                def _observe_preflight_request_tokens(*args: Any, **kwargs: Any) -> Any:
+                    sys_prompt_val: Any = None
+                    try:
+                        bound = preflight_sig.bind(*args, **kwargs)
+                        bound.apply_defaults()
+                        if len(preflight_param_names) >= 3:
+                            sys_prompt_val = bound.arguments.get(preflight_param_names[2])
+                    except Exception:
+                        if len(args) >= 3:
+                            sys_prompt_val = args[2]
+                        else:
+                            for key in ("active_system_prompt", "system_prompt", "system_message"):
+                                if key in kwargs:
+                                    sys_prompt_val = kwargs[key]
+                                    break
+                    sys_prompt_str = sys_prompt_val if isinstance(sys_prompt_val, str) else ""
+                    tokens = orig_preflight_request_tokens(*args, **kwargs)
+                    host_preflight_calls.append(
+                        {
+                            "sys_len": len(sys_prompt_str),
+                            "marker_seen": _X1_SYSTEM_OVERHEAD_MARKER in sys_prompt_str,
+                            "tokens": tokens,
+                        }
+                    )
+                    return tokens
+
+                orig_x1_stock_compress = eng._stock.compress
+                x1_stock_sig = inspect.signature(orig_x1_stock_compress)
+
+                def _observe_x1_stock_compress(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                    bound = x1_stock_sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    msgs = bound.arguments.get("messages")
+                    if isinstance(msgs, list):
+                        stock_inputs.append(copy.deepcopy(msgs))
+                    return orig_x1_stock_compress(*args, **kwargs)
+
+                _observe_x1_stock_compress.__signature__ = x1_stock_sig  # type: ignore[attr-defined]
+                _observe_x1_stock_compress.__wrapped__ = orig_x1_stock_compress  # type: ignore[attr-defined]
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "X1補助要約: 認証セッション仕様の補助メモと中間確認を要約済み。"
+                )
+
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(
+                        agent_turn_context,
+                        "_preflight_request_tokens",
+                        new=_observe_preflight_request_tokens,
+                    ),
+                    mock.patch.object(eng, "compress", new=observe_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        new=_observe_x1_stock_compress,
+                    ),
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_messages,
+                            system_message=system_message,
+                            active_system_prompt=active_system_prompt,
+                            conversation_history=persisted_history,
+                            current_turn_user_idx=current_turn_user_idx,
+                            user_message=_USER_MESSAGE,
+                            effective_task_id="bz_detector_x1_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_preflight_timeout = True
+
+                    preflight_calls = preflight_spy.call_count
+                    stock_compress_calls = len(stock_inputs)
+
+                host_first_estimate = (
+                    host_preflight_calls[0]["tokens"] if host_preflight_calls else None
+                )
+                host_marker_seen_all = bool(host_preflight_calls) and all(
+                    c["marker_seen"] for c in host_preflight_calls
+                )
+                if outcome is not None:
+                    post_commit_active_prompt = getattr(outcome, "active_system_prompt", None)
+                    post_commit_marker_seen = isinstance(post_commit_active_prompt, str) and (
+                        _X1_SYSTEM_OVERHEAD_MARKER in post_commit_active_prompt
+                    )
+
+                if outcome is not None and isinstance(getattr(outcome, "messages", None), list):
+                    post_commit_request_tokens = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        outcome.messages,
+                        outcome.active_system_prompt or "",
+                    )
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+                reopened_inactive = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_inactive=True,
+                )
+            finally:
+                reopened_db.close()
+
+            candidate_orig_status = _classify_originals_by_content(
+                frozen_persisted,
+                reopened_active=reopened_active,
+                reopened_full=reopened_full,
+                reopened_inactive=reopened_inactive,
+            )
+            compiled_content_keys = {_row_content_key(r) for r in pre_compile.rows}
+            compiler_modified_indices = {
+                idx
+                for idx, row in enumerate(frozen_persisted)
+                if _row_content_key(row) not in compiled_content_keys
+            }
+            x1_baseline = self._run_stock_only_baseline(
+                seed_rows=seed_rows,
+                system_message=system_message,
+                session_id="ch_x1_inline_baseline_session_1",
+                task_id="ch_x1_inline_baseline_task_1",
+                build_active_system_prompt=True,
+                include_row_ids=False,
+                context_length=eng.context_length,
+                observe_overhead_marker=_X1_SYSTEM_OVERHEAD_MARKER,
+                gate_prefix="x1_baseline_stock",
+                compacted_gate="gate:x1_baseline_stock_compacted",
+            )
+
+            engine_returned_new_list = any(c["returned_new_list"] for c in compress_calls)
+            db_compacted = len(reopened_full) > len(reopened_active)
+            originals_retrievable = (
+                len(reopened_full) >= len(frozen_persisted)
+                and reopened_full[: len(frozen_persisted)] == frozen_persisted
+            )
+
+            telemetry = {
+                "scope": "dispatcher_x1_large_overhead_gate",
+                "context_length": eng.context_length,
+                "threshold_tokens": eng.threshold_tokens,
+                "effective_budget": effective_budget,
+                "raw_tokens": raw_tokens,
+                "pre_commit_request_tokens": pre_commit_request_tokens,
+                "compiled_msg_tokens": compiled_msg_tokens,
+                "compiled_request_tokens": compiled_request_tokens,
+                "overhead_tokens": overhead_tokens,
+                "system_overhead_tokens": system_overhead_tokens,
+                "host_first_estimate": host_first_estimate,
+                "host_marker_seen_all": host_marker_seen_all,
+                "post_commit_marker_seen": post_commit_marker_seen,
+                "host_preflight_calls": host_preflight_calls,
+                "preflight_calls": preflight_calls,
+                "engine_compress_calls": len(compress_calls),
+                "engine_returned_new_list": engine_returned_new_list,
+                "stock_compress_calls": stock_compress_calls,
+                "raised_preflight_timeout": raised_preflight_timeout,
+                "outcome_present": outcome is not None,
+                "outcome_blocked": bool(getattr(outcome, "blocked", False)) if outcome is not None else None,
+                "post_commit_request_tokens": post_commit_request_tokens,
+                "persisted_rows": len(frozen_persisted),
+                "active_rows": len(reopened_active),
+                "reopened_full_rows": len(reopened_full),
+                "reopened_inactive_rows": len(reopened_inactive),
+                "db_compacted": db_compacted,
+                "originals_retrievable": originals_retrievable,
+                "baseline_row_class_counts": x1_baseline["row_class_counts"],
+                "candidate_row_class_counts": candidate_orig_status["row_class_counts"],
+                "baseline_changed_uid_idx": x1_baseline["changed_uid_idx"],
+                "candidate_changed_uid_idx": candidate_orig_status["changed_uid_idx"],
+                "session_id_unchanged": agent.session_id == session_id,
+                "compression_count": eng.compression_count,
+            }
+            print("hcc_detector_x1=" + json.dumps(telemetry, sort_keys=True), flush=True)
+
+            # Detector validity checks (evaluated BEFORE large-overhead outcome assertions; never allow a silent pass
+            # if the host dropped or did not observe the injected synthetic system-prompt overhead).
+            self.assertGreater(
+                len(host_preflight_calls),
+                0,
+                "gate:x1_detector_invalid_overhead_not_seen_by_host",
+            )
+            self.assertTrue(
+                host_marker_seen_all,
+                "gate:x1_detector_invalid_overhead_not_seen_by_host",
+            )
+            self.assertIsNotNone(
+                host_first_estimate,
+                "gate:x1_detector_invalid_overhead_not_seen_by_host",
+            )
+            assert host_first_estimate is not None
+            self.assertGreater(
+                host_first_estimate,
+                eng.context_length,
+                "gate:x1_detector_invalid_overhead_not_seen_by_host",
+            )
+            if outcome is not None:
+                self.assertTrue(
+                    post_commit_marker_seen,
+                    "gate:x1_detector_invalid_overhead_not_seen_by_host",
+                )
+            self.assertLessEqual(
+                compiled_msg_tokens,
+                effective_budget,
+                "gate:x1_detector_invalid_compiled_exceeds_budget",
+            )
+            self.assertGreater(
+                compiled_request_tokens,
+                eng.context_length,
+                "gate:x1_detector_invalid_compiled_plus_overhead_not_over_window",
+            )
+
+            # Outcome assertions: large-overhead over-window path ends in aux summarization (stock 0), fits context_length, preserves originals & tail.
+            self.assertFalse(
+                raised_preflight_timeout,
+                "gate:x1_no_preflight_compression_timed_out",
+            )
+            self.assertIsNotNone(outcome, "gate:x1_outcome_present")
+            assert outcome is not None
+            self.assertFalse(outcome.blocked, "gate:x1_outcome_not_blocked")
+            self.assertEqual(
+                stock_compress_calls,
+                0,
+                "gate:x1_stock_compress_zero",
+            )
+            self.assertEqual(
+                len(aux_calls),
+                1,
+                "gate:x1_aux_called_once",
+            )
+            self.assertEqual(
+                aux_calls[0]["task"],
+                "compression",
+                "gate:x1_aux_task_compression",
+            )
+            x1_aux_flat = _flatten_rows(aux_calls[0]["messages"])
+            for forbidden in (
+                _REMOVABLE_SENTINEL,
+                "AGENTS_ORIGINAL_RULE_MARKER",
+                _PROTECTED_SPEC,
+                _REVOCATION_TEXT,
+                _FAILURE_EVIDENCE,
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    x1_aux_flat,
+                    f"gate:x1_aux_excludes_{forbidden}",
+                )
+            self.assertIsNotNone(
+                post_commit_request_tokens,
+                "gate:x1_post_commit_request_tokens_measured",
+            )
+            assert post_commit_request_tokens is not None
+            self.assertLessEqual(
+                post_commit_request_tokens,
+                eng.context_length,
+                "gate:x1_durable_commit_fits_context_length",
+            )
+            self.assertIn(
+                "[HCC COMPACTED SUMMARY]",
+                _flatten_rows(outcome.messages),
+                "gate:x1_summary_marker_present",
+            )
+            self.assertEqual(
+                outcome.messages[-1].get("content"),
+                _USER_MESSAGE,
+                "gate:x1_current_turn_user_tail",
+            )
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted),
+                "gate:x1_originals_count_preserved",
+            )
+            self.assertEqual(
+                reopened_full[: len(frozen_persisted)],
+                frozen_persisted,
+                "gate:x1_originals_retrievable_via_include_compacted",
+            )
+
+    def _bind_recover_from_overflow_args(
+        self,
+        recover_fn: Any,
+        available_args: dict[str, Any],
+        *,
+        gate_prefix: str,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Bind arguments to host recover_from_overflow by inspecting its runtime signature."""
+        recover_sig = inspect.signature(recover_fn)
+        pos_args: list[Any] = []
+        kw_args: dict[str, Any] = {}
+        for param_name, param in recover_sig.parameters.items():
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            if param_name == "wrapped_output_cap_budget" and (
+                param.default is not inspect.Parameter.empty
+            ):
+                kw_args[param_name] = param.default
+                continue
+            if param_name in available_args:
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(available_args[param_name])
+                else:
+                    kw_args[param_name] = available_args[param_name]
+            elif param.default is inspect.Parameter.empty:
+                self.fail(
+                    f"gate:{gate_prefix}_unmapped_required_recover_param name={param_name!r}"
+                )
+        return pos_args, kw_args
+
+    def test_detector_x2_signal_observation_bypass_cooldown(self) -> None:
+        """Provider-overflow signal reliability: host delivers bypass_cooldown=True on recover_from_overflow and not on automatic turn-start over-window preflight."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import error_classifier as agent_error_classifier
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            # Path 1: provider-overflow recover_from_overflow path with signal observer accepting bypass_cooldown/fresh_summary.
+            db_path = self.hermes_home / "state.db"
+            overflow_session_id = "ce_detector_x2_signal_overflow_1"
+            overflow_compress_calls: list[dict[str, Any]] = []
+            overflow_recover_calls = 0
+            overflow_verdict_action: Any = None
+            overflow_db = hermes_state.SessionDB(db_path)
+            overflow_db_closed = False
+            try:
+                overflow_db.create_session(overflow_session_id, "cli")
+                overflow_agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=overflow_db,
+                    session_id=overflow_session_id,
+                )
+                overflow_eng = overflow_agent.context_compressor
+                self.assertEqual(
+                    overflow_eng.name,
+                    "hermes-context-compiler",
+                    "gate:x2_signal_overflow_compiler_loaded",
+                )
+                self.assertIsNotNone(
+                    overflow_eng._stock,
+                    "gate:x2_signal_overflow_stock_delegate_bound",
+                )
+                overflow_effective_budget = min(
+                    overflow_eng.threshold_tokens,
+                    overflow_eng.context_length,
+                )
+                protect_first = int(getattr(overflow_eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(overflow_eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                overflow_seed = self._size_seed_history_for_in_window_trigger(
+                    overflow_eng,
+                    overflow_agent,
+                    agent_turn_context._preflight_request_tokens,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(overflow_db, overflow_session_id, overflow_seed)
+                overflow_persisted = overflow_db.get_messages_as_conversation(overflow_session_id)
+                overflow_turn_messages = copy.deepcopy(overflow_persisted) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                overflow_raw_tokens, _ = selection.count_messages_tokens(overflow_turn_messages)
+
+                _admit_agent_turn(overflow_agent, admission_ts=time.time())
+                overflow_approx_tokens = agent_turn_context._preflight_request_tokens(
+                    overflow_agent,
+                    overflow_turn_messages,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertGreater(
+                    overflow_raw_tokens,
+                    overflow_effective_budget,
+                    "gate:x2_signal_overflow_precondition_over_threshold",
+                )
+                self.assertLessEqual(
+                    overflow_approx_tokens,
+                    overflow_eng.context_length,
+                    "gate:x2_signal_overflow_precondition_approx_within_context_length",
+                )
+
+                overflow_transport = _SyntheticChatCompletionsTransport()
+                _, overflow_assembled, _ = _assemble_and_capture_chat_messages(
+                    overflow_agent,
+                    overflow_turn_messages,
+                    current_turn_user_idx=len(overflow_turn_messages) - 1,
+                    active_system_prompt=_SYSTEM_PROMPT,
+                    transport=overflow_transport,
+                    api_request_id="ce_detector_x2_signal_req_1",
+                    effective_task_id="ce_detector_x2_signal_task_1",
+                    turn_id="ce_detector_x2_signal_turn_1",
+                )
+                overflow_api_messages = copy.deepcopy(overflow_assembled.api_messages)
+
+                error_msg = (
+                    f"This model's maximum context length is {overflow_eng.context_length} tokens. "
+                    f"However, your messages resulted in {overflow_eng.context_length + 4096} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, _ = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": overflow_agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": 0,
+                        "messages": overflow_turn_messages,
+                        "api_messages": overflow_api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": overflow_persisted,
+                        "approx_tokens": overflow_approx_tokens,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 2,
+                        "api_call_count": 1,
+                        "effective_task_id": "ce_detector_x2_signal_task_1",
+                    },
+                    gate_prefix="x2_signal",
+                )
+
+                observe_overflow_compress = _make_compress_signal_observer(
+                    overflow_eng.compress,
+                    overflow_compress_calls,
+                )
+                with (
+                    mock.patch.object(
+                        agent_turn_overflow,
+                        "recover_from_overflow",
+                        wraps=agent_turn_overflow.recover_from_overflow,
+                    ) as recover_spy,
+                    mock.patch.object(
+                        overflow_eng,
+                        "compress",
+                        new=observe_overflow_compress,
+                    ),
+                ):
+                    overflow_verdict = agent_turn_overflow.recover_from_overflow(
+                        *pos_args,
+                        **kw_args,
+                    )
+                    overflow_recover_calls = recover_spy.call_count
+                    overflow_verdict_action = getattr(overflow_verdict, "action", None)
+
+                overflow_db.close()
+                overflow_db_closed = True
+            finally:
+                if not overflow_db_closed:
+                    overflow_db.close()
+
+            # Path 2: automatic turn-start over-window dispatcher path with the same signal observer.
+            ts_session_id = "ce_detector_x2_signal_turn_start_1"
+            turn_start_compress_calls: list[dict[str, Any]] = []
+            turn_start_preflight_calls = 0
+            turn_start_outcome_blocked: bool | None = None
+            ts_db = hermes_state.SessionDB(db_path)
+            ts_db_closed = False
+            try:
+                ts_db.create_session(ts_session_id, "cli")
+                ts_agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=ts_db,
+                    session_id=ts_session_id,
+                )
+                ts_eng = ts_agent.context_compressor
+                self.assertEqual(
+                    ts_eng.name,
+                    "hermes-context-compiler",
+                    "gate:x2_signal_turn_start_compiler_loaded",
+                )
+                self.assertIsNotNone(
+                    ts_eng._stock,
+                    "gate:x2_signal_turn_start_stock_delegate_bound",
+                )
+                ts_protect_first = int(getattr(ts_eng, "protect_first_n", 3) or 3)
+                ts_protect_last = int(getattr(ts_eng, "protect_last_n", 6) or 6)
+                ts_preamble_turns = max(0, (ts_protect_first - 5 + 1) // 2)
+                ts_tail_turns = max(12, ts_protect_first + ts_protect_last + 6)
+
+                ts_seed = self._size_seed_history_for_automatic_trigger(
+                    ts_eng,
+                    preamble_turns=ts_preamble_turns,
+                    tail_turns=ts_tail_turns,
+                )
+                _persist_seed_history(ts_db, ts_session_id, ts_seed)
+                ts_persisted = ts_db.get_messages_as_conversation(ts_session_id)
+                ts_turn_messages = copy.deepcopy(ts_persisted) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                ts_raw_tokens, _ = selection.count_messages_tokens(ts_turn_messages)
+                self.assertGreater(
+                    ts_raw_tokens,
+                    ts_eng.context_length,
+                    "gate:x2_signal_turn_start_raw_exceeds_context_length",
+                )
+                self.assertTrue(
+                    ts_eng.should_compress_preflight(ts_turn_messages),
+                    "gate:x2_signal_turn_start_preflight_triggered",
+                )
+                self.assertTrue(
+                    ts_eng.has_content_to_compress(ts_turn_messages),
+                    "gate:x2_signal_turn_start_has_content",
+                )
+
+                _admit_agent_turn(ts_agent, admission_ts=time.time())
+                observe_ts_compress = _make_compress_signal_observer(
+                    ts_eng.compress,
+                    turn_start_compress_calls,
+                )
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(
+                        ts_eng,
+                        "compress",
+                        new=observe_ts_compress,
+                    ),
+                ):
+                    ts_outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        ts_agent,
+                        messages=ts_turn_messages,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=ts_persisted,
+                        current_turn_user_idx=len(ts_turn_messages) - 1,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="ce_detector_x2_signal_turn_start_task_1",
+                    )
+                    turn_start_preflight_calls = preflight_spy.call_count
+                    turn_start_outcome_blocked = bool(getattr(ts_outcome, "blocked", False))
+
+                ts_db.close()
+                ts_db_closed = True
+            finally:
+                if not ts_db_closed:
+                    ts_db.close()
+
+            overflow_received_bypass_cooldown = any(
+                c["bypass_cooldown"] is True for c in overflow_compress_calls
+            )
+            turn_start_received_bypass_cooldown = any(
+                c["bypass_cooldown"] is True or bool(c["bypass_cooldown"])
+                for c in turn_start_compress_calls
+            )
+
+            signal_telemetry = {
+                "scope": "dispatcher_x2_signal_observation",
+                "overflow_recover_calls": overflow_recover_calls,
+                "overflow_verdict_action": overflow_verdict_action,
+                "overflow_compress_calls": len(overflow_compress_calls),
+                "overflow_bypass_cooldown_values": [
+                    c["bypass_cooldown"] for c in overflow_compress_calls
+                ],
+                "overflow_bypass_cooldown_true_count": sum(
+                    1 for c in overflow_compress_calls if c["bypass_cooldown"] is True
+                ),
+                "overflow_fresh_summary_values": [
+                    c["fresh_summary"] for c in overflow_compress_calls
+                ],
+                "overflow_fresh_summary_true_count": sum(
+                    1 for c in overflow_compress_calls if c["fresh_summary"] is True
+                ),
+                "overflow_current_tokens_seen": [
+                    c["current_tokens"] for c in overflow_compress_calls
+                ],
+                "overflow_received_bypass_cooldown": overflow_received_bypass_cooldown,
+                "turn_start_preflight_calls": turn_start_preflight_calls,
+                "turn_start_outcome_blocked": turn_start_outcome_blocked,
+                "turn_start_compress_calls": len(turn_start_compress_calls),
+                "turn_start_bypass_cooldown_values": [
+                    c["bypass_cooldown"] for c in turn_start_compress_calls
+                ],
+                "turn_start_bypass_cooldown_true_count": sum(
+                    1 for c in turn_start_compress_calls if c["bypass_cooldown"] is True
+                ),
+                "turn_start_fresh_summary_values": [
+                    c["fresh_summary"] for c in turn_start_compress_calls
+                ],
+                "turn_start_fresh_summary_true_count": sum(
+                    1 for c in turn_start_compress_calls if c["fresh_summary"] is True
+                ),
+                "turn_start_current_tokens_seen": [
+                    c["current_tokens"] for c in turn_start_compress_calls
+                ],
+                "turn_start_received_bypass_cooldown": turn_start_received_bypass_cooldown,
+                "signal_reliable": bool(
+                    overflow_received_bypass_cooldown
+                    and len(turn_start_compress_calls) >= 1
+                    and not turn_start_received_bypass_cooldown
+                ),
+            }
+            print(
+                "hcc_detector_x2_signal="
+                + json.dumps(signal_telemetry, sort_keys=True, default=str),
+                flush=True,
+            )
+
+            # Signal reliability gates (STOP condition if host does not deliver bypass_cooldown=True).
+            self.assertEqual(
+                overflow_recover_calls,
+                1,
+                "gate:x2_signal_recover_from_overflow_invoked_once",
+            )
+            self.assertGreaterEqual(
+                len(overflow_compress_calls),
+                1,
+                "gate:x2_signal_overflow_compress_invoked",
+            )
+            self.assertTrue(
+                overflow_received_bypass_cooldown,
+                "gate:x2_no_reliable_host_signal",
+            )
+            self.assertEqual(
+                turn_start_preflight_calls,
+                1,
+                "gate:x2_signal_turn_start_preflight_invoked_once",
+            )
+            self.assertGreaterEqual(
+                len(turn_start_compress_calls),
+                1,
+                "gate:x2_signal_turn_start_compress_invoked",
+            )
+            self.assertFalse(
+                turn_start_received_bypass_cooldown,
+                "gate:x2_signal_turn_start_no_bypass_cooldown",
+            )
+
+    def test_detector_x2_recover_from_overflow_in_window_observe(self) -> None:
+        """Provider-proven context_overflow (bypass_cooldown=True) with approx_tokens <= context_length on shrinkable conversation must not end the turn and must shrink while preserving tail user row and retrievable SessionDB originals."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import error_classifier as agent_error_classifier
+            from agent import turn_context as agent_turn_context
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "bz_detector_x2_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler", "gate:x2_compiler_loaded")
+                self.assertIsNotNone(eng._stock, "gate:x2_stock_delegate_bound")
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_in_window_trigger(
+                    eng,
+                    agent,
+                    agent_turn_context._preflight_request_tokens,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:x2_session_db_roundtrip_count",
+                )
+                frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                rows_before = len(turn_messages)
+                raw_tokens_before, _ = selection.count_messages_tokens(turn_messages)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                approx_tokens_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn_messages,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertGreater(
+                    raw_tokens_before,
+                    effective_budget,
+                    "gate:x2_precondition_over_threshold",
+                )
+                self.assertLessEqual(
+                    approx_tokens_before,
+                    eng.context_length,
+                    "gate:x2_precondition_approx_within_context_length",
+                )
+
+                transport = _SyntheticChatCompletionsTransport()
+                wire_api, assembled, _ = _assemble_and_capture_chat_messages(
+                    agent,
+                    turn_messages,
+                    current_turn_user_idx=len(turn_messages) - 1,
+                    active_system_prompt=_SYSTEM_PROMPT,
+                    transport=transport,
+                    api_request_id="bz_detector_x2_req_1",
+                    effective_task_id="bz_detector_x2_task_1",
+                    turn_id="bz_detector_x2_turn_1",
+                )
+                api_messages = copy.deepcopy(assembled.api_messages)
+                wire_tokens_before, _ = selection.count_messages_tokens(wire_api)
+
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host_classifier = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertEqual(
+                    getattr(classified, "reason", None),
+                    agent_error_classifier.FailoverReason.context_overflow,
+                    "gate:x2_precondition_overflow_classified",
+                )
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": 0,
+                        "messages": turn_messages,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": persisted_history,
+                        "approx_tokens": approx_tokens_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 2,
+                        "api_call_count": 1,
+                        "effective_task_id": "bz_detector_x2_task_1",
+                    },
+                    gate_prefix="x2",
+                )
+
+                compress_calls: list[dict[str, Any]] = []
+                observe_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    compress_calls,
+                )
+
+                with (
+                    mock.patch.object(
+                        agent_turn_overflow,
+                        "recover_from_overflow",
+                        wraps=agent_turn_overflow.recover_from_overflow,
+                    ) as recover_spy,
+                    mock.patch.object(eng, "compress", new=observe_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    recover_calls = recover_spy.call_count
+                    stock_compress_calls = stock_compress_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            verdict_action = getattr(verdict, "action", None)
+            verdict_messages = getattr(verdict, "messages", None)
+            rows_after = len(verdict_messages) if isinstance(verdict_messages, list) else None
+            raw_tokens_after = (
+                selection.count_messages_tokens(verdict_messages)[0]
+                if isinstance(verdict_messages, list) and verdict_messages
+                else None
+            )
+            verdict_result = getattr(verdict, "result", None)
+            result_present = verdict_result is not None
+            result_has_failure_text = False
+            if isinstance(verdict_result, str):
+                result_has_failure_text = bool(verdict_result.strip())
+            elif isinstance(verdict_result, dict):
+                for key in ("final_response", "error", "message", "content"):
+                    val = verdict_result.get(key)
+                    if isinstance(val, str) and val.strip():
+                        result_has_failure_text = True
+                        break
+            elif verdict_result is not None:
+                for key in ("final_response", "error", "message", "content"):
+                    val = getattr(verdict_result, key, None)
+                    if isinstance(val, str) and val.strip():
+                        result_has_failure_text = True
+                        break
+
+            conversation_shrank = bool(
+                isinstance(verdict_messages, list)
+                and verdict_messages
+                and rows_after is not None
+                and raw_tokens_after is not None
+                and agent_turn_context.compression_made_progress(
+                    rows_before,
+                    rows_after,
+                    raw_tokens_before,
+                    raw_tokens_after,
+                )
+            )
+            user_rows_in_verdict = (
+                [
+                    r
+                    for r in verdict_messages
+                    if isinstance(r, dict)
+                    and r.get("role") == "user"
+                    and r.get("content") == _USER_MESSAGE
+                ]
+                if isinstance(verdict_messages, list)
+                else []
+            )
+            current_turn_user_is_tail = bool(
+                isinstance(verdict_messages, list)
+                and verdict_messages
+                and isinstance(verdict_messages[-1], dict)
+                and verdict_messages[-1].get("role") == "user"
+                and verdict_messages[-1].get("content") == _USER_MESSAGE
+            )
+            originals_prefix = reopened_full[: len(frozen_persisted_stripped)]
+            originals_retrievable = (
+                len(reopened_full) >= len(frozen_persisted_stripped)
+                and _strip_row_id(originals_prefix) == frozen_persisted_stripped
+            )
+
+            telemetry = {
+                "scope": "dispatcher_x2_recover_from_overflow_gate",
+                "context_length": eng.context_length,
+                "threshold_tokens": eng.threshold_tokens,
+                "effective_budget": effective_budget,
+                "used_host_classifier": used_host_classifier,
+                "recover_calls": recover_calls,
+                "verdict_type": type(verdict).__name__,
+                "action": verdict_action,
+                "is_context_length_error": bool(
+                    getattr(verdict, "is_context_length_error", False)
+                ),
+                "provider_overflow_recovery_pending": bool(
+                    getattr(verdict, "provider_overflow_recovery_pending", False)
+                ),
+                "rows_before": rows_before,
+                "rows_after": rows_after,
+                "raw_tokens_before": raw_tokens_before,
+                "raw_tokens_after": raw_tokens_after,
+                "wire_tokens_before": wire_tokens_before,
+                "approx_tokens_before": approx_tokens_before,
+                "approx_tokens_after": getattr(verdict, "approx_tokens", None),
+                "compression_attempts_before": 0,
+                "compression_attempts_after": getattr(verdict, "compression_attempts", None),
+                "engine_compress_calls": len(compress_calls),
+                "engine_compress_returned_new_list": any(
+                    c["returned_new_list"] for c in compress_calls
+                ),
+                "engine_compress_forced_calls": sum(1 for c in compress_calls if c["force"]),
+                "engine_compress_current_tokens_seen": [
+                    c["current_tokens"] for c in compress_calls
+                ],
+                "engine_compress_bypass_cooldown_seen": [
+                    c["bypass_cooldown"] for c in compress_calls
+                ],
+                "stock_compress_calls": stock_compress_calls,
+                "compression_count": eng.compression_count,
+                "result_present": result_present,
+                "result_has_failure_text": result_has_failure_text,
+                "conversation_shrank": conversation_shrank,
+                "current_turn_user_rows_in_verdict": len(user_rows_in_verdict),
+                "current_turn_user_is_tail": current_turn_user_is_tail,
+                "persisted_rows": len(frozen_persisted_stripped),
+                "reopened_full_rows": len(reopened_full),
+                "originals_retrievable": originals_retrievable,
+            }
+            print("hcc_detector_x2=" + json.dumps(telemetry, sort_keys=True, default=str), flush=True)
+
+            # Provider-overflow recovery outcome assertions.
+            self.assertEqual(
+                recover_calls,
+                1,
+                "gate:x2_recover_from_overflow_invoked_once",
+            )
+            self.assertEqual(
+                stock_compress_calls,
+                0,
+                "gate:x2_stock_compress_zero",
+            )
+            overflow_verdict_cls = getattr(agent_turn_overflow, "OverflowVerdict", None)
+            if overflow_verdict_cls is not None:
+                self.assertIsInstance(
+                    verdict,
+                    overflow_verdict_cls,
+                    "gate:x2_returned_overflow_verdict",
+                )
+            else:
+                self.assertEqual(
+                    type(verdict).__name__,
+                    "OverflowVerdict",
+                    "gate:x2_returned_overflow_verdict_name",
+                )
+            self.assertNotEqual(
+                verdict_action,
+                "return",
+                "gate:x2_verdict_action_not_return",
+            )
+            self.assertFalse(
+                result_has_failure_text,
+                "gate:x2_verdict_result_no_failure_text",
+            )
+            self.assertIsInstance(
+                verdict_messages,
+                list,
+                "gate:x2_verdict_messages_list",
+            )
+            assert isinstance(verdict_messages, list)
+            self.assertTrue(
+                verdict_messages,
+                "gate:x2_verdict_messages_nonempty",
+            )
+            self.assertTrue(
+                conversation_shrank,
+                "gate:x2_conversation_shrank",
+            )
+            self.assertEqual(
+                len(user_rows_in_verdict),
+                1,
+                "gate:x2_current_turn_user_row_present_once",
+            )
+            self.assertTrue(
+                current_turn_user_is_tail,
+                "gate:x2_current_turn_user_row_is_tail",
+            )
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted_stripped),
+                "gate:x2_originals_count_preserved",
+            )
+            self.assertEqual(
+                _strip_row_id(originals_prefix),
+                frozen_persisted_stripped,
+                "gate:x2_originals_retrievable_via_include_compacted",
+            )
+
+    def test_b2_x2_small_noise_requires_host_visible_progress_through_recover_from_overflow(
+        self,
+    ) -> None:
+        """Provider-overflow recovery (bypass_cooldown=True) on a small-noise fixture (~1.2% compiled cut, same row count) must not take direct commit without host-visible progress; falls through to aux leg and recovers cleanly."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import error_classifier as agent_error_classifier
+            from agent import turn_context as agent_turn_context
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cl_b2_x2_small_noise_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(
+                    eng.name,
+                    "hermes-context-compiler",
+                    "gate:x2_small_noise_compiler_loaded",
+                )
+                self.assertIsNotNone(
+                    eng._stock,
+                    "gate:x2_small_noise_stock_delegate_bound",
+                )
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                lo = int(effective_budget * 0.90)
+                hi = int(effective_budget * 0.96)
+                user_row = {"role": "user", "content": _USER_MESSAGE}
+                words = 180
+                seed_rows: list[dict[str, Any]] = []
+                calibrated = False
+                for _ in range(12):
+                    seed_rows = _build_x1_seed_history(
+                        removable_repeats=40,
+                        preamble_turns=preamble_turns,
+                        tail_turns=tail_turns,
+                        retained_turns=24,
+                        retained_words_per_turn=words,
+                    )
+                    tok, _ = selection.count_messages_tokens(seed_rows + [user_row])
+                    if lo <= tok <= hi:
+                        calibrated = True
+                        break
+                    words = max(1, int(words * ((lo + hi) / 2) / max(1, tok)))
+                self.assertTrue(
+                    calibrated,
+                    "gate:x2_small_noise_seed_calibrated",
+                )
+
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:x2_small_noise_session_db_roundtrip_count",
+                )
+                frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                turn_messages = copy.deepcopy(persisted_history) + [dict(user_row)]
+                rows_before = len(turn_messages)
+                raw_tokens_before, _ = selection.count_messages_tokens(turn_messages)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                approx_tokens_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn_messages,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    approx_tokens_before,
+                    eng.context_length,
+                    "gate:x2_small_noise_approx_within_context_length",
+                )
+
+                precompile = selection.compile_for_budget(
+                    turn_messages,
+                    window=effective_budget,
+                    allow_restart_hint=False,
+                )
+                self.assertEqual(
+                    precompile.status,
+                    "fit_changed",
+                    "gate:x2_small_noise_precompile_fit_changed",
+                )
+                self.assertIsNotNone(precompile.rows)
+                assert precompile.rows is not None
+                self.assertEqual(
+                    len(precompile.rows),
+                    rows_before,
+                    "gate:x2_small_noise_precompile_same_row_count",
+                )
+                self.assertLess(
+                    precompile.tokens,
+                    raw_tokens_before,
+                    "gate:x2_small_noise_precompile_strictly_fewer_tokens",
+                )
+                self.assertGreater(
+                    precompile.tokens * 100,
+                    raw_tokens_before * 90,
+                    "gate:x2_small_noise_precompile_below_host_progress_margin",
+                )
+
+                transport = _SyntheticChatCompletionsTransport()
+                _, assembled, _ = _assemble_and_capture_chat_messages(
+                    agent,
+                    turn_messages,
+                    current_turn_user_idx=len(turn_messages) - 1,
+                    active_system_prompt=_SYSTEM_PROMPT,
+                    transport=transport,
+                    api_request_id="cl_b2_x2_small_noise_req_1",
+                    effective_task_id="cl_b2_x2_small_noise_task_1",
+                    turn_id="cl_b2_x2_small_noise_turn_1",
+                )
+                api_messages = copy.deepcopy(assembled.api_messages)
+
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host_classifier = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertTrue(
+                    used_host_classifier,
+                    "gate:x2_small_noise_used_host_classifier",
+                )
+                self.assertEqual(
+                    getattr(classified, "reason", None),
+                    agent_error_classifier.FailoverReason.context_overflow,
+                    "gate:x2_small_noise_overflow_classified",
+                )
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": None,
+                        "messages": turn_messages,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": persisted_history,
+                        "approx_tokens": approx_tokens_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 3,
+                        "api_call_count": 1,
+                        "effective_task_id": "cl_b2_x2_small_noise_task_1",
+                    },
+                    gate_prefix="x2_small_noise",
+                )
+
+                compress_calls: list[dict[str, Any]] = []
+                observe_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    compress_calls,
+                )
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "X2小ノイズ補助要約: 非保護の中間記録を要約済み。"
+                )
+
+                with (
+                    mock.patch.object(
+                        agent_turn_overflow,
+                        "recover_from_overflow",
+                        wraps=agent_turn_overflow.recover_from_overflow,
+                    ) as recover_spy,
+                    mock.patch.object(eng, "compress", new=observe_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    recover_calls = recover_spy.call_count
+                    stock_compress_calls = stock_compress_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            verdict_action = getattr(verdict, "action", None)
+            verdict_messages = getattr(verdict, "messages", None)
+            rows_after = len(verdict_messages) if isinstance(verdict_messages, list) else None
+            raw_tokens_after = (
+                selection.count_messages_tokens(verdict_messages)[0]
+                if isinstance(verdict_messages, list) and verdict_messages
+                else None
+            )
+            verdict_result = getattr(verdict, "result", None)
+            result_has_failure_text = False
+            if isinstance(verdict_result, str):
+                result_has_failure_text = bool(verdict_result.strip())
+            elif isinstance(verdict_result, dict):
+                for key in ("final_response", "error", "message", "content"):
+                    val = verdict_result.get(key)
+                    if isinstance(val, str) and val.strip():
+                        result_has_failure_text = True
+                        break
+            elif verdict_result is not None:
+                for key in ("final_response", "error", "message", "content"):
+                    val = getattr(verdict_result, key, None)
+                    if isinstance(val, str) and val.strip():
+                        result_has_failure_text = True
+                        break
+
+            conversation_shrank = bool(
+                isinstance(verdict_messages, list)
+                and verdict_messages
+                and rows_after is not None
+                and raw_tokens_after is not None
+                and agent_turn_context.compression_made_progress(
+                    rows_before,
+                    rows_after,
+                    raw_tokens_before,
+                    raw_tokens_after,
+                )
+            )
+            user_rows_in_verdict = (
+                [
+                    r
+                    for r in verdict_messages
+                    if isinstance(r, dict)
+                    and r.get("role") == "user"
+                    and r.get("content") == _USER_MESSAGE
+                ]
+                if isinstance(verdict_messages, list)
+                else []
+            )
+            current_turn_user_is_tail = bool(
+                isinstance(verdict_messages, list)
+                and verdict_messages
+                and isinstance(verdict_messages[-1], dict)
+                and verdict_messages[-1].get("role") == "user"
+                and verdict_messages[-1].get("content") == _USER_MESSAGE
+            )
+
+            telemetry = {
+                "scope": "dispatcher_x2_small_noise_host_visible_progress_gate",
+                "used_host_classifier": used_host_classifier,
+                "recover_calls": recover_calls,
+                "action": verdict_action,
+                "rows_before": rows_before,
+                "rows_after": rows_after,
+                "raw_tokens_before": raw_tokens_before,
+                "raw_tokens_after": raw_tokens_after,
+                "precompile_tokens": precompile.tokens,
+                "precompile_rows": len(precompile.rows),
+                "aux_calls": len(aux_calls),
+                "stock_compress_calls": stock_compress_calls,
+                "result_has_failure_text": result_has_failure_text,
+                "conversation_shrank": conversation_shrank,
+            }
+            print(
+                "hcc_detector_x2_small_noise="
+                + json.dumps(telemetry, sort_keys=True, default=str),
+                flush=True,
+            )
+
+            self.assertEqual(
+                recover_calls,
+                1,
+                "gate:x2_small_noise_recover_from_overflow_invoked_once",
+            )
+            self.assertEqual(
+                stock_compress_calls,
+                0,
+                "gate:x2_small_noise_stock_compress_zero",
+            )
+            self.assertNotEqual(
+                verdict_action,
+                "return",
+                "gate:x2_verdict_action_not_return",
+            )
+            self.assertFalse(
+                result_has_failure_text,
+                "gate:x2_verdict_result_no_failure_text",
+            )
+            self.assertIsInstance(
+                verdict_messages,
+                list,
+                "gate:x2_small_noise_verdict_messages_list",
+            )
+            assert isinstance(verdict_messages, list)
+            self.assertTrue(
+                verdict_messages,
+                "gate:x2_small_noise_verdict_messages_nonempty",
+            )
+            self.assertTrue(
+                conversation_shrank,
+                "gate:x2_conversation_shrank",
+            )
+            self.assertEqual(
+                len(aux_calls),
+                1,
+                "gate:x2_small_noise_aux_called_once",
+            )
+            self.assertEqual(
+                aux_calls[0]["task"],
+                "compression",
+                "gate:x2_small_noise_aux_task_compression",
+            )
+            self.assertIn(
+                "[HCC COMPACTED SUMMARY]",
+                _flatten_rows(verdict_messages),
+                "gate:x2_small_noise_summary_marker_present",
+            )
+            self.assertEqual(
+                len(user_rows_in_verdict),
+                1,
+                "gate:x2_small_noise_current_turn_user_row_present_once",
+            )
+            self.assertTrue(
+                current_turn_user_is_tail,
+                "gate:x2_small_noise_current_turn_user_row_is_tail",
+            )
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted_stripped),
+                "gate:x2_small_noise_originals_count_preserved",
+            )
+            self.assertEqual(
+                _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                frozen_persisted_stripped,
+                "gate:x2_small_noise_originals_retrievable_via_include_compacted",
+            )
+            self.assertEqual(
+                _canonical_conversation_rows(reopened_active),
+                _canonical_conversation_rows(verdict_messages),
+                "gate:x2_small_noise_db_active_matches_committed",
+            )
+
+    def test_detector_x3_row_id_bearing_in_place_commit(self) -> None:
+        """Persisted _row_id-bearing history (include_row_ids=True) under automatic turn-start over-window in-place commit preserves originals, exact default view count, no duplicates/missing rows, and current-turn user row."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "bz_detector_x3_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            outcome: Any = None
+            raised_preflight_timeout = False
+            preflight_calls = 0
+            engine_compress_calls = 0
+            stock_compress_calls = 0
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler", "gate:x3_compiler_loaded")
+                self.assertIsNotNone(eng._stock, "gate:x3_stock_delegate_bound")
+                self.assertGreaterEqual(eng.context_length, 64000, "gate:x3_context_length_ge_64000")
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+
+                persisted_history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:x3_session_db_roundtrip_count",
+                )
+                self.assertTrue(
+                    all("_row_id" in r for r in persisted_history),
+                    "gate:x3_persisted_rows_carry_row_id",
+                )
+                frozen_persisted_with_ids = copy.deepcopy(persisted_history)
+                frozen_persisted_stripped = _strip_row_id(frozen_persisted_with_ids)
+                self.assertIn(
+                    _REMOVABLE_SENTINEL,
+                    _flatten_rows(frozen_persisted_stripped),
+                    "gate:x3_persisted_contains_removable_sentinel",
+                )
+                self._assert_valid_tool_pairs(
+                    frozen_persisted_stripped,
+                    required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+                )
+
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                current_turn_user_idx = len(turn_messages) - 1
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                self.assertGreater(
+                    raw_tokens,
+                    eng.context_length,
+                    "gate:x3_raw_exceeds_context_length",
+                )
+                self.assertTrue(
+                    eng.should_compress_preflight(turn_messages),
+                    "gate:x3_preflight_triggered",
+                )
+                self.assertTrue(
+                    eng.has_content_to_compress(turn_messages),
+                    "gate:x3_has_content_to_compress",
+                )
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                compression_in_place_detected, compression_in_place_source = (
+                    _detect_compression_in_place(agent, eng)
+                )
+
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(eng, "compress", wraps=eng.compress) as compress_spy,
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_messages,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=_SYSTEM_PROMPT,
+                            conversation_history=persisted_history,
+                            current_turn_user_idx=current_turn_user_idx,
+                            user_message=_USER_MESSAGE,
+                            effective_task_id="bz_detector_x3_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_preflight_timeout = True
+
+                    preflight_calls = preflight_spy.call_count
+                    engine_compress_calls = compress_spy.call_count
+                    stock_compress_calls = stock_compress_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_active_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+                reopened_full_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                    include_row_ids=True,
+                )
+            finally:
+                reopened_db.close()
+
+            committed_rows = (
+                copy.deepcopy(outcome.messages)
+                if outcome is not None and isinstance(getattr(outcome, "messages", None), list)
+                else []
+            )
+            committed_rows_with_row_id = sum(1 for r in committed_rows if "_row_id" in r)
+            include_compacted_strips_row_id = not any("_row_id" in r for r in reopened_full)
+            default_view_strips_row_id = not any("_row_id" in r for r in reopened_active)
+
+            originals_prefix = reopened_full[: len(frozen_persisted_stripped)]
+            originals_stripped_identical = (
+                len(reopened_full) >= len(frozen_persisted_stripped)
+                and _strip_row_id(originals_prefix) == frozen_persisted_stripped
+            )
+            originals_with_ids_identical = (
+                len(reopened_full_with_ids) >= len(frozen_persisted_with_ids)
+                and reopened_full_with_ids[: len(frozen_persisted_with_ids)]
+                == frozen_persisted_with_ids
+            )
+
+            active_ids = [r.get("_row_id") for r in reopened_active_with_ids if "_row_id" in r]
+            full_ids = [r.get("_row_id") for r in reopened_full_with_ids if "_row_id" in r]
+            user_rows_in_active = [
+                r
+                for r in reopened_active
+                if r.get("role") == "user" and r.get("content") == _USER_MESSAGE
+            ]
+            current_turn_user_is_tail = bool(
+                reopened_active
+                and reopened_active[-1].get("role") == "user"
+                and reopened_active[-1].get("content") == _USER_MESSAGE
+            )
+            default_view_matches_committed = bool(committed_rows) and (
+                _canonical_conversation_rows(reopened_active)
+                == _canonical_conversation_rows(committed_rows)
+            )
+            removable_in_active = _REMOVABLE_SENTINEL in _flatten_rows(reopened_active)
+
+            if compression_in_place_detected is not None:
+                compression_in_place_effective = compression_in_place_detected
+            else:
+                compression_in_place_effective = bool(
+                    agent.session_id == session_id
+                    and len(reopened_full) > len(reopened_active)
+                )
+                compression_in_place_source = "observed_in_place_behavior"
+
+            telemetry = {
+                "scope": "dispatcher_x3_row_id_in_place_gate",
+                "context_length": eng.context_length,
+                "threshold_tokens": eng.threshold_tokens,
+                "effective_budget": effective_budget,
+                "raw_tokens": raw_tokens,
+                "compression_in_place": compression_in_place_effective,
+                "compression_in_place_source": compression_in_place_source,
+                "preflight_calls": preflight_calls,
+                "engine_compress_calls": engine_compress_calls,
+                "stock_compress_calls": stock_compress_calls,
+                "raised_preflight_timeout": raised_preflight_timeout,
+                "outcome_present": outcome is not None,
+                "outcome_blocked": bool(getattr(outcome, "blocked", False)) if outcome is not None else None,
+                "session_id_unchanged": agent.session_id == session_id,
+                "persisted_rows": len(frozen_persisted_stripped),
+                "committed_rows": len(committed_rows),
+                "committed_rows_with_row_id": committed_rows_with_row_id,
+                "active_rows": len(reopened_active),
+                "reopened_full_rows": len(reopened_full),
+                "include_compacted_strips_row_id": include_compacted_strips_row_id,
+                "default_view_strips_row_id": default_view_strips_row_id,
+                "originals_stripped_identical": originals_stripped_identical,
+                "originals_with_ids_identical": originals_with_ids_identical,
+                "active_row_ids_unique": len(active_ids) == len(set(active_ids)),
+                "full_row_ids_unique": len(full_ids) == len(set(full_ids)),
+                "default_view_matches_committed": default_view_matches_committed,
+                "removable_in_active": removable_in_active,
+                "current_turn_user_rows_in_active": len(user_rows_in_active),
+                "current_turn_user_is_tail": current_turn_user_is_tail,
+                "compression_count": eng.compression_count,
+            }
+            print("hcc_detector_x3=" + json.dumps(telemetry, sort_keys=True), flush=True)
+
+            # Gate assertions.
+            self.assertFalse(
+                raised_preflight_timeout,
+                "gate:x3_no_preflight_compression_timed_out",
+            )
+            self.assertEqual(
+                stock_compress_calls,
+                0,
+                "gate:x3_stock_compress_zero",
+            )
+            self.assertIsNotNone(outcome, "gate:x3_outcome_present")
+            assert outcome is not None
+            self.assertFalse(outcome.blocked, "gate:x3_outcome_not_blocked")
+            self.assertEqual(agent.session_id, session_id, "gate:x3_session_id_unchanged")
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted_stripped),
+                "gate:x3_originals_count_preserved",
+            )
+            if include_compacted_strips_row_id:
+                self.assertEqual(
+                    reopened_full[: len(frozen_persisted_stripped)],
+                    frozen_persisted_stripped,
+                    "gate:x3_originals_byte_identical_public_api_strips_row_id",
+                )
+            else:
+                self.assertEqual(
+                    reopened_full[: len(frozen_persisted_with_ids)],
+                    frozen_persisted_with_ids,
+                    "gate:x3_originals_byte_identical_public_api_keeps_row_id",
+                )
+            self.assertEqual(
+                _strip_row_id(reopened_full_with_ids[: len(frozen_persisted_stripped)]),
+                frozen_persisted_stripped,
+                "gate:x3_originals_with_row_ids_content_byte_identical",
+            )
+            self.assertEqual(
+                len(reopened_active),
+                len(committed_rows),
+                "gate:x3_default_view_count_equals_committed_count",
+            )
+            self.assertLessEqual(
+                len(reopened_full),
+                len(frozen_persisted_stripped) + len(committed_rows),
+                "gate:x3_no_duplicate_persisted_rows_total",
+            )
+            self.assertEqual(
+                len(active_ids),
+                len(set(active_ids)),
+                "gate:x3_active_row_ids_unique",
+            )
+            self.assertEqual(
+                len(full_ids),
+                len(set(full_ids)),
+                "gate:x3_full_row_ids_unique",
+            )
+            self.assertEqual(
+                _canonical_conversation_rows(reopened_active),
+                _canonical_conversation_rows(committed_rows),
+                "gate:x3_default_view_matches_committed_rows",
+            )
+            self.assertNotIn(
+                _REMOVABLE_SENTINEL,
+                _flatten_rows(reopened_active),
+                "gate:x3_default_view_removable_excluded",
+            )
+            self._assert_valid_tool_pairs(
+                reopened_active,
+                required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+            )
+            self.assertEqual(
+                len(user_rows_in_active),
+                1,
+                "gate:x3_current_turn_user_row_persisted_once",
+            )
+            self.assertTrue(
+                current_turn_user_is_tail,
+                "gate:x3_current_turn_user_row_is_tail",
+            )
+
+    def test_engine_compress_over_window_full_request_overhead_boundary(self) -> None:
+        """Full-request overhead boundary: compiled + overhead == context_length commits fit rows (stock 0); +1 over delegates to stock with compiled candidate (identity rule applied)."""
+        import engine as hcc_engine
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            _require_isolated_offline_host_env()
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(
+                self.hermes_home,
+                self.work_cwd,
+                session_id="cd_x1_overhead_boundary_1",
+            )
+            eng = agent.context_compressor
+            self.assertEqual(eng.name, "hermes-context-compiler")
+            self.assertIsNotNone(eng._stock)
+            self.assertGreaterEqual(eng.context_length, 64000)
+            effective_budget = min(eng.threshold_tokens, eng.context_length)
+            self.assertLess(effective_budget, eng.context_length)
+
+            protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+            protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+            preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+            tail_turns = max(12, protect_first + protect_last + 6)
+
+            seed_rows = self._size_seed_history_for_automatic_trigger(
+                eng,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+            turn_messages = copy.deepcopy(seed_rows) + [
+                {"role": "user", "content": _USER_MESSAGE}
+            ]
+            frozen_turn = copy.deepcopy(turn_messages)
+
+            input_tokens, _ = selection.count_messages_tokens(turn_messages)
+            pre_compile = selection.compile_for_budget(
+                turn_messages,
+                window=effective_budget,
+                allow_restart_hint=False,
+            )
+            self.assertEqual(pre_compile.status, "fit_changed")
+            self.assertIsNotNone(pre_compile.rows)
+            assert pre_compile.rows is not None
+            compiled_rows = copy.deepcopy(pre_compile.rows)
+            expected_compiled = hcc_engine._apply_persistence_identity_rule(
+                frozen_turn,
+                compiled_rows,
+            )
+            compiled_tokens = pre_compile.tokens
+            self.assertLessEqual(compiled_tokens, effective_budget)
+            self.assertLess(compiled_tokens, input_tokens)
+
+            overhead_at_boundary = eng.context_length - compiled_tokens
+            self.assertGreater(overhead_at_boundary, 0)
+            req_at_boundary = input_tokens + overhead_at_boundary
+            self.assertGreater(req_at_boundary, eng.context_length)
+
+            # Exact boundary: compiled + overhead == context_length -> commits fit rows, stock 0.
+            with mock.patch.object(
+                eng._stock,
+                "compress",
+                wraps=eng._stock.compress,
+            ) as stock_fit_spy:
+                res_fit = eng.compress(
+                    turn_messages,
+                    current_tokens=req_at_boundary,
+                    force=False,
+                )
+                self.assertIsNot(res_fit, turn_messages)
+                self.assertEqual(turn_messages, frozen_turn)
+                self.assertEqual(res_fit, expected_compiled)
+                self.assertEqual(stock_fit_spy.call_count, 0)
+                self.assertIsNone(eng._deferred_compaction_budget)
+                self.assertEqual(eng.compression_count, 0)
+
+            # +1 over boundary: compiled + overhead == context_length + 1 -> aux called once on non-protected oldest compiled rows (stock 0), commits summary + protected fitting budget.
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            aux_calls, stub_aux = _make_aux_llm_stub(
+                "境界超過要約: 非保護の古い履歴を要約済み。"
+            )
+            with (
+                mock.patch.object(
+                    eng._stock,
+                    "compress",
+                    wraps=eng._stock.compress,
+                ) as stock_over_spy,
+                mock.patch.object(
+                    agent_auxiliary_client,
+                    "call_llm",
+                    side_effect=stub_aux,
+                ),
+            ):
+                res_over = eng.compress(
+                    turn_messages,
+                    current_tokens=req_at_boundary + 1,
+                    force=False,
+                )
+                self.assertEqual(stock_over_spy.call_count, 0)
+                self.assertEqual(len(aux_calls), 1)
+                self.assertEqual(aux_calls[0]["task"], "compression")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn(_REMOVABLE_SENTINEL, aux_flat)
+                self.assertNotIn("AGENTS_ORIGINAL_RULE_MARKER", aux_flat)
+                self.assertNotIn(_PROTECTED_SPEC, aux_flat)
+                self.assertNotIn(_REVOCATION_TEXT, aux_flat)
+                self.assertNotIn(_FAILURE_EVIDENCE, aux_flat)
+                self.assertEqual(turn_messages, frozen_turn)
+                self.assertIsNone(eng._deferred_compaction_budget)
+                self.assertIsNot(res_over, turn_messages)
+                self.assertNotEqual(res_over, compiled_rows)
+                self.assertIn("[HCC COMPACTED SUMMARY]", _flatten_rows(res_over))
+                res_over_tokens, _ = selection.count_messages_tokens(res_over)
+                self.assertLessEqual(
+                    res_over_tokens + overhead_at_boundary + 1,
+                    eng.context_length,
+                )
+                self.assertEqual(res_over[-1].get("content"), _USER_MESSAGE)
+
+    def test_automatic_turn_start_over_window_commit_engages_and_clears_anti_thrash_latch(
+        self,
+    ) -> None:
+        """Dispatcher-level anti-thrash latch on automatic turn-start over-window fixture: host sets engine anti-thrash latch on commit and update_from_response clears it."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cd_b1_bj_over_window_latch_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+                self.assertIs(eng.awaiting_real_usage_after_compression, False)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                frozen_turn_messages = copy.deepcopy(turn_messages)
+
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                rough_tokens = _estimate_rough_tokens(turn_messages)
+                self.assertFalse(eng.should_defer_preflight_to_real_usage(raw_tokens))
+                self.assertFalse(eng.should_defer_preflight_to_real_usage(rough_tokens))
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                with mock.patch.object(
+                    eng._stock,
+                    "compress",
+                    wraps=eng._stock.compress,
+                ) as stock_compress_spy:
+                    outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn_messages,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=len(turn_messages) - 1,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="cd_b1_bj_over_window_task_1",
+                    )
+                    self.assertFalse(outcome.blocked)
+                    self.assertEqual(stock_compress_spy.call_count, 0)
+
+                threshold = eng._effective_preflight_threshold()
+                self.assertGreater(threshold, 1)
+                self.assertIs(eng.awaiting_real_usage_after_compression, True)
+                self.assertTrue(eng.should_defer_preflight_to_real_usage(threshold + 1))
+                self.assertFalse(eng.should_defer_preflight_to_real_usage(threshold - 1))
+                self.assertFalse(eng.should_compress_preflight(frozen_turn_messages))
+
+                eng.update_from_response(
+                    {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
+                )
+                self.assertIs(eng.awaiting_real_usage_after_compression, False)
+                self.assertFalse(eng.should_defer_preflight_to_real_usage(threshold + 1))
+                self.assertTrue(eng.should_compress_preflight(frozen_turn_messages))
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+    def test_b1_latched_preflight_deferral_through_pinned_dispatcher(self) -> None:
+        """Pinned run_turn_start_compaction while latched defers without AttributeError, resumes after update_from_response({}), and tracks last_real_prompt_tokens."""
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cl_b1_latched_deferral_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                turn1 = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "B1遅延確認要約: 非保護の履歴を要約済み。"
+                )
+
+                # Turn 1: automatic turn-start over-window compiled commit; host engages anti-thrash latch.
+                _admit_agent_turn(agent, admission_ts=time.time())
+                with (
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_t1_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    outcome1 = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn1,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=len(turn1) - 1,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="cl_b1_latched_deferral_t1",
+                    )
+                    stock_t1_calls = stock_t1_spy.call_count
+
+                self.assertEqual(stock_t1_calls, 0, "gate:l1_turn1_stock_zero")
+                self.assertTrue(outcome1.compressed, "gate:l1_turn1_compressed")
+                self.assertFalse(outcome1.blocked, "gate:l1_turn1_not_blocked")
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:l1_turn1_latch_engaged",
+                )
+
+                # Turn 2: over-threshold transcript before any provider usage (unanchored).
+                user2 = "診断: 次の確認事項は？"
+                pad_rows: list[dict[str, Any]] = [
+                    {"role": "assistant", "content": "了解。Bの調査を続けます。"}
+                ]
+                for i in range(16):
+                    pad_rows.append(
+                        {
+                            "role": "user",
+                            "content": f"b1 pad request {i:02d} "
+                            + ("pad_request_word " * 700),
+                        }
+                    )
+                    pad_rows.append(
+                        {
+                            "role": "assistant",
+                            "content": f"b1 pad reply {i:02d} "
+                            + ("pad_reply_word " * 700),
+                        }
+                    )
+                turn2 = (
+                    copy.deepcopy(outcome1.messages)
+                    + pad_rows
+                    + [{"role": "user", "content": user2}]
+                )
+                _admit_agent_turn(agent, admission_ts=time.time())
+                turn2_estimate = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn2,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertGreaterEqual(
+                    turn2_estimate,
+                    eng.threshold_tokens,
+                    "gate:l1_turn2_estimate_ge_threshold",
+                )
+                self.assertFalse(
+                    bool(getattr(agent, "_request_pressure_anchored", False)),
+                    "gate:l1_turn2_unanchored",
+                )
+
+                turn2_compress_calls: list[dict[str, Any]] = []
+                observe_t2 = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    turn2_compress_calls,
+                )
+                with (
+                    mock.patch.object(eng, "compress", new=observe_t2),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_t2_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    outcome2 = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=copy.deepcopy(turn2),
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=outcome1.conversation_history,
+                        current_turn_user_idx=len(turn2) - 1,
+                        user_message=user2,
+                        effective_task_id="cl_b1_latched_deferral_t2",
+                    )
+                    stock_t2_calls = stock_t2_spy.call_count
+
+                self.assertEqual(
+                    len(turn2_compress_calls),
+                    0,
+                    "gate:l1_latched_turn2_compress_zero",
+                )
+                self.assertEqual(stock_t2_calls, 0, "gate:l1_latched_turn2_stock_zero")
+                self.assertIs(
+                    outcome2.compressed,
+                    False,
+                    "gate:l1_latched_turn2_not_compressed",
+                )
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:l1_latched_turn2_latch_retained",
+                )
+
+                # Clear latch with empty usage; Turn 3 must resume calling engine.compress.
+                eng.update_from_response({})
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    False,
+                    "gate:l1_empty_usage_clears_latch",
+                )
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                turn3_compress_calls: list[dict[str, Any]] = []
+                observe_t3 = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    turn3_compress_calls,
+                )
+                with (
+                    mock.patch.object(eng, "compress", new=observe_t3),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_t3_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    outcome3 = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=copy.deepcopy(turn2),
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=outcome1.conversation_history,
+                        current_turn_user_idx=len(turn2) - 1,
+                        user_message=user2,
+                        effective_task_id="cl_b1_latched_deferral_t3",
+                    )
+                    stock_t3_calls = stock_t3_spy.call_count
+
+                self.assertGreaterEqual(
+                    len(turn3_compress_calls),
+                    1,
+                    "gate:l1_turn3_after_empty_usage_calls_compress",
+                )
+                self.assertEqual(stock_t3_calls, 0, "gate:l1_turn3_stock_zero")
+                self.assertTrue(outcome3.compressed, "gate:l1_turn3_compressed")
+                self.assertLess(
+                    agent_turn_context._preflight_request_tokens(
+                        agent,
+                        outcome3.messages,
+                        outcome3.active_system_prompt or _SYSTEM_PROMPT,
+                    ),
+                    turn2_estimate,
+                    "gate:l1_turn3_committed_progress",
+                )
+
+                # Real usage update populates last_real_prompt_tokens and clears latch.
+                eng.update_from_response(
+                    {"prompt_tokens": 2345, "completion_tokens": 111, "total_tokens": 2456}
+                )
+                self.assertEqual(
+                    eng.last_real_prompt_tokens,
+                    2345,
+                    "gate:l1_last_real_prompt_tokens_equals_real_usage",
+                )
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    False,
+                    "gate:l1_real_usage_clears_latch",
+                )
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+    def test_b1_manual_commit_then_large_paste_turn_start_deferral(self) -> None:
+        """Real compress_now commit with compression.enabled=true followed by large-paste turn start defers cleanly without AttributeError."""
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cl_b1_manual_then_turn_start_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+
+                seed_rows = self._build_manual_in_window_seed_history(
+                    eng,
+                    extra_tail_turns=[
+                        {"role": "user", "content": "L1_MANUAL_TAIL: 次に何をする？"},
+                        {"role": "assistant", "content": "Bの時計固定テストを確認します。"},
+                    ],
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "手動要約: 非保護の履歴を要約済み。"
+                )
+                manual_request = agent_manual_comp.parse_compress_args("")
+                prev_session_id = agent.session_id
+
+                with (
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as manual_stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=history,
+                        request=manual_request,
+                        task_id=session_id,
+                    )
+                    installed = _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_session_id,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    manual_stock_calls = manual_stock_spy.call_count
+
+                self.assertEqual(manual_stock_calls, 0, "gate:l1_manual_stock_zero")
+                self.assertEqual(
+                    manual_result.status,
+                    "compressed",
+                    "gate:l1_manual_status_compressed",
+                )
+                self.assertIsNotNone(installed, "gate:l1_manual_installed_nonnull")
+                assert installed is not None
+                self.assertEqual(len(aux_calls), 1, "gate:l1_manual_aux_once")
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:l1_manual_latch_engaged",
+                )
+
+                # Next turn before any provider response: large paste pushes rough estimate >= threshold.
+                big_user = "L1_BIG_PASTE " + ("paste_word " * 21000)
+                turn = copy.deepcopy(installed) + [{"role": "user", "content": big_user}]
+                _admit_agent_turn(agent, admission_ts=time.time())
+                estimate = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertGreaterEqual(
+                    estimate,
+                    eng.threshold_tokens,
+                    "gate:l1_manual_next_turn_estimate_ge_threshold",
+                )
+                self.assertFalse(
+                    bool(getattr(agent, "_request_pressure_anchored", False)),
+                    "gate:l1_manual_next_turn_unanchored",
+                )
+
+                turn_compress_calls: list[dict[str, Any]] = []
+                observe_turn = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    turn_compress_calls,
+                )
+                with (
+                    mock.patch.object(eng, "compress", new=observe_turn),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as turn_stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=installed,
+                        current_turn_user_idx=len(turn) - 1,
+                        user_message=big_user,
+                        effective_task_id="cl_b1_manual_then_turn_start_turn",
+                    )
+                    turn_stock_calls = turn_stock_spy.call_count
+
+                self.assertEqual(
+                    len(turn_compress_calls),
+                    0,
+                    "gate:l1_manual_next_turn_compress_zero",
+                )
+                self.assertEqual(
+                    turn_stock_calls,
+                    0,
+                    "gate:l1_manual_next_turn_stock_zero",
+                )
+                self.assertIs(
+                    outcome.compressed,
+                    False,
+                    "gate:l1_manual_next_turn_not_compressed",
+                )
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:l1_manual_next_turn_latch_retained",
+                )
+
+                # Real usage update populates last_real_prompt_tokens and clears latch.
+                eng.update_from_response(
+                    {"prompt_tokens": 4321, "completion_tokens": 55, "total_tokens": 4376}
+                )
+                self.assertEqual(
+                    eng.last_real_prompt_tokens,
+                    4321,
+                    "gate:l1_manual_last_real_prompt_tokens_equals_real_usage",
+                )
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    False,
+                    "gate:l1_manual_real_usage_clears_latch",
+                )
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+    def _build_true_overflow_seed_history(
+        self,
+        *,
+        removable_repeats: int,
+        preamble_turns: int,
+        tail_turns: int,
+        retained_turns: int,
+        retained_words_per_turn: int,
+    ) -> list[dict[str, Any]]:
+        """Build persisted history whose protected middle user turns overflow effective_budget while head/tail stay short for stock."""
+        rows = _build_x1_seed_history(
+            removable_repeats=removable_repeats,
+            preamble_turns=preamble_turns,
+            tail_turns=0,
+            retained_turns=retained_turns,
+            retained_words_per_turn=retained_words_per_turn,
+        )
+        for i in range(max(0, tail_turns)):
+            rows.append({"role": "user", "content": f"確認メモ {i:02d}: 調査を続けて。"})
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"中間確認ステップ {i:02d}: 認証セッションの関連箇所を確認中。",
+                }
+            )
+        return rows
+
+    def _size_true_overflow_seed_history(
+        self,
+        eng: Any,
+        *,
+        preamble_turns: int,
+        tail_turns: int,
+    ) -> list[dict[str, Any]]:
+        """Calibrate over-window history where compile_for_budget returns overflow (candidate still > effective_budget)."""
+        import selection
+
+        effective_budget = min(eng.threshold_tokens, eng.context_length)
+        user_row = {"role": "user", "content": _USER_MESSAGE}
+        retained_turns = 16
+        target_compiled = effective_budget + min(
+            4000,
+            max(1500, (eng.context_length - effective_budget) // 4),
+        )
+
+        probe_low = selection.compile_for_budget(
+            self._build_true_overflow_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=10,
+            )
+            + [user_row],
+            window=1,
+            allow_restart_hint=False,
+        )
+        probe_high = selection.compile_for_budget(
+            self._build_true_overflow_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=110,
+            )
+            + [user_row],
+            window=1,
+            allow_restart_hint=False,
+        )
+        delta_100 = probe_high.tokens - probe_low.tokens
+        self.assertGreater(delta_100, 0, "gate:true_overflow_retained_delta_positive")
+
+        retained_words = max(
+            10,
+            10 + ((target_compiled - probe_low.tokens) * 100) // delta_100 + 20,
+        )
+        max_compiled = max(target_compiled + 4000, eng.context_length - 2000)
+        for _ in range(6):
+            cand_probe = (
+                self._build_true_overflow_seed_history(
+                    removable_repeats=1,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                    retained_turns=retained_turns,
+                    retained_words_per_turn=retained_words,
+                )
+                + [user_row]
+            )
+            res = selection.compile_for_budget(
+                cand_probe,
+                window=effective_budget,
+                allow_restart_hint=False,
+            )
+            if (
+                res.status == "overflow"
+                and res.candidate is not None
+                and effective_budget < res.tokens <= max_compiled
+            ):
+                break
+            if res.tokens > max_compiled:
+                retained_words = max(
+                    1,
+                    int(retained_words * target_compiled / max(1, res.tokens)),
+                )
+            else:
+                step = max(20, ((target_compiled - res.tokens) * 100) // delta_100 + 10)
+                retained_words += step
+
+        rem_low = (
+            self._build_true_overflow_seed_history(
+                removable_repeats=1,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            + [user_row]
+        )
+        rem_high = (
+            self._build_true_overflow_seed_history(
+                removable_repeats=11,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            + [user_row]
+        )
+        rem_tok_low, _ = selection.count_messages_tokens(rem_low)
+        rem_tok_high, _ = selection.count_messages_tokens(rem_high)
+        delta_10_rem = rem_tok_high - rem_tok_low
+        self.assertGreater(delta_10_rem, 0, "gate:true_overflow_removable_delta_positive")
+
+        target_raw = max(eng.context_length + 8000, int(eng.context_length * 1.15))
+        removable_repeats = max(50, ((target_raw - rem_tok_low) * 10) // delta_10_rem + 16)
+        seed_rows: list[dict[str, Any]] = []
+        for _ in range(5):
+            seed_rows = self._build_true_overflow_seed_history(
+                removable_repeats=removable_repeats,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+                retained_turns=retained_turns,
+                retained_words_per_turn=retained_words,
+            )
+            turn_probe = seed_rows + [user_row]
+            raw_tok, _ = selection.count_messages_tokens(turn_probe)
+            rough_tok = _estimate_rough_tokens(turn_probe)
+            if (
+                raw_tok > eng.context_length
+                and eng.should_compress_preflight(turn_probe)
+                and eng.has_content_to_compress(turn_probe)
+                and not eng.should_defer_preflight_to_real_usage(raw_tok)
+                and not eng.should_defer_preflight_to_real_usage(rough_tok)
+            ):
+                break
+            removable_repeats = int(removable_repeats * 1.4) + 64
+        return seed_rows
+
+    def _make_stock_calibration_engine(self, eng: Any) -> Any:
+        import selection
+
+        effective_budget = min(eng.threshold_tokens, eng.context_length)
+        return types.SimpleNamespace(
+            context_length=eng.context_length,
+            threshold_tokens=eng.threshold_tokens,
+            should_compress_preflight=(
+                eng.should_compress_preflight
+                if callable(getattr(eng, "should_compress_preflight", None))
+                else (
+                    lambda msgs: selection.count_messages_tokens(msgs)[0]
+                    >= effective_budget
+                )
+            ),
+            has_content_to_compress=(
+                eng.has_content_to_compress
+                if callable(getattr(eng, "has_content_to_compress", None))
+                else (lambda _msgs: True)
+            ),
+            should_defer_preflight_to_real_usage=(
+                eng.should_defer_preflight_to_real_usage
+                if callable(getattr(eng, "should_defer_preflight_to_real_usage", None))
+                else (lambda _tok: False)
+            ),
+        )
+
+    def _assert_persistence_identity_rule_applied(
+        self,
+        input_rows: list[dict[str, Any]],
+        candidate_rows: list[dict[str, Any]],
+        *,
+        gate_name: str,
+        require_modified: bool = False,
+    ) -> None:
+        """Assert rows keeping persistence identity are byte-identical to input; modified/synthesized rows carry none."""
+        input_by_uid: dict[Any, dict[str, Any]] = {}
+        input_by_row_id: dict[Any, dict[str, Any]] = {}
+        input_content_keys: set[str] = set()
+        for row in input_rows:
+            uid = row.get("message_uid")
+            if uid is not None:
+                input_by_uid[uid] = row
+            rid = row.get("_row_id")
+            if rid is not None:
+                input_by_row_id[rid] = row
+            input_content_keys.add(_row_content_key(row))
+
+        modified_count = 0
+        identity_kept_count = 0
+        for row in candidate_rows:
+            has_identity = any(k in row for k in _PERSISTENCE_IDENTITY_KEYS)
+            is_modified = _row_content_key(row) not in input_content_keys
+            if is_modified:
+                modified_count += 1
+                for key in _PERSISTENCE_IDENTITY_KEYS:
+                    self.assertNotIn(key, row, f"{gate_name}:modified_row_has_{key}")
+            if has_identity:
+                identity_kept_count += 1
+                uid = row.get("message_uid")
+                rid = row.get("_row_id")
+                if uid is not None:
+                    self.assertIn(uid, input_by_uid, f"{gate_name}:uid_matches_input")
+                    self.assertEqual(
+                        row,
+                        input_by_uid[uid],
+                        f"{gate_name}:uid_row_byte_identical",
+                    )
+                if rid is not None:
+                    self.assertIn(rid, input_by_row_id, f"{gate_name}:row_id_matches_input")
+                    self.assertEqual(
+                        row,
+                        input_by_row_id[rid],
+                        f"{gate_name}:row_id_byte_identical",
+                    )
+                if uid is None and rid is None:
+                    self.assertIn(row, input_rows, f"{gate_name}:identity_row_byte_identical")
+        if require_modified:
+            self.assertGreaterEqual(modified_count, 1, f"{gate_name}:has_modified_row")
+        if input_by_uid or input_by_row_id:
+            self.assertGreaterEqual(
+                identity_kept_count,
+                1,
+                f"{gate_name}:unchanged_rows_keep_identity",
+            )
+
+    def _assert_originals_ordered_subsequence(
+        self,
+        originals: list[dict[str, Any]],
+        full_view: list[dict[str, Any]],
+        committed_rows: list[dict[str, Any]],
+        *,
+        gate_name: str,
+    ) -> None:
+        """Assert O matches F as an order-preserving exact-dict subsequence and every unmatched row in F matches a distinct non-original committed row."""
+        matched_f_indices: set[int] = set()
+        f_cursor = 0
+        for o_idx, o_row in enumerate(originals):
+            found_idx: int | None = None
+            while f_cursor < len(full_view):
+                if full_view[f_cursor] == o_row:
+                    found_idx = f_cursor
+                    f_cursor += 1
+                    break
+                f_cursor += 1
+            if found_idx is None:
+                self.fail(
+                    f"{gate_name}: original row {o_idx} not found in order with exact dict equality"
+                )
+            matched_f_indices.add(found_idx)
+
+        orig_cmp = [
+            {k: v for k, v in r.items() if k not in ("_row_id", "_db_persisted")}
+            for r in originals
+        ]
+        non_original_committed_canon: list[dict[str, Any]] = []
+        for c_row in committed_rows:
+            c_cmp = {
+                k: v for k, v in c_row.items() if k not in ("_row_id", "_db_persisted")
+            }
+            if any(c_cmp == o_row for o_row in orig_cmp):
+                continue
+            non_original_committed_canon.append(_canonical_conversation_rows([c_row])[0])
+
+        unmatched_f_rows = [
+            row for idx, row in enumerate(full_view) if idx not in matched_f_indices
+        ]
+        unmatched_f_canon = _canonical_conversation_rows(unmatched_f_rows)
+
+        remaining_committed = list(non_original_committed_canon)
+        seen_unmatched: list[dict[str, Any]] = []
+        for f_canon in unmatched_f_canon:
+            if any(f_canon == prev for prev in seen_unmatched):
+                self.fail(
+                    f"{gate_name}: duplicate unmatched row in include_compacted view"
+                )
+            seen_unmatched.append(f_canon)
+            match_pos: int | None = None
+            for idx, c_canon in enumerate(remaining_committed):
+                if c_canon == f_canon:
+                    match_pos = idx
+                    break
+            if match_pos is None:
+                self.fail(
+                    f"{gate_name}: unmatched row in include_compacted view is foreign or duplicated"
+                )
+            remaining_committed.pop(match_pos)
+
+    def _assert_originals_baseline_differential(
+        self,
+        *,
+        orig_rows: list[dict[str, Any]],
+        baseline: dict[str, Any],
+        candidate: dict[str, Any],
+        gate_name: str,
+        compiler_modified_indices: set[int] | None = None,
+    ) -> None:
+        """Assert baseline-differential original preservation predicate on identical fixture."""
+        base_classes = baseline["classes"]
+        cand_classes = candidate["classes"]
+        self.assertEqual(
+            len(cand_classes),
+            len(base_classes),
+            f"{gate_name}:fixture_length_mismatch",
+        )
+        base_changed = set(baseline["changed_uid_idx"])
+        cand_changed = set(candidate["changed_uid_idx"])
+        mod_set = compiler_modified_indices or set()
+
+        worse_than_compacted: list[int] = []
+        rewound_lost: list[int] = []
+        missing_in_candidate: list[int] = []
+        for idx, (b_cls, c_cls) in enumerate(zip(base_classes, cand_classes)):
+            if b_cls in ("active", "compaction_archived") and c_cls not in (
+                "active",
+                "compaction_archived",
+            ):
+                worse_than_compacted.append(idx)
+            if b_cls == "rewound" and c_cls not in (
+                "active",
+                "compaction_archived",
+                "rewound",
+            ):
+                rewound_lost.append(idx)
+            if c_cls == "missing":
+                missing_in_candidate.append(idx)
+        extra_changed_uid = sorted(cand_changed - base_changed)
+
+        if (
+            worse_than_compacted
+            or rewound_lost
+            or missing_in_candidate
+            or extra_changed_uid
+        ):
+            per_row_diff = [
+                {
+                    "orig_index": idx,
+                    "role": orig_rows[idx].get("role") if idx < len(orig_rows) else None,
+                    "baseline_class": b_cls,
+                    "candidate_class": c_cls,
+                    "compiler_modified": idx in mod_set,
+                }
+                for idx, (b_cls, c_cls) in enumerate(zip(base_classes, cand_classes))
+                if b_cls != c_cls or idx in mod_set or c_cls == "missing"
+            ]
+            diag = {
+                "worse_than_compacted": worse_than_compacted,
+                "rewound_lost": rewound_lost,
+                "missing_in_candidate": missing_in_candidate,
+                "extra_changed_uid": extra_changed_uid,
+                "baseline_row_class_counts": baseline.get("row_class_counts"),
+                "candidate_row_class_counts": candidate.get("row_class_counts"),
+                "baseline_changed_uid_idx": sorted(base_changed),
+                "candidate_changed_uid_idx": sorted(cand_changed),
+                "per_row_diff": per_row_diff,
+            }
+            self.fail(f"{gate_name} diff={json.dumps(diag, sort_keys=True)}")
+
+    def _run_stock_only_baseline(
+        self,
+        *,
+        seed_rows: list[dict[str, Any]],
+        system_message: str,
+        session_id: str,
+        task_id: str,
+        build_active_system_prompt: bool,
+        include_row_ids: bool,
+        context_length: int = 64000,
+        observe_overhead_marker: str | None = None,
+        gate_prefix: str = "baseline_stock",
+        compacted_gate: str | None = None,
+    ) -> dict[str, Any]:
+        """Run isolated stock-only (context.engine: compressor) baseline on an identical seed and return {classes, changed_uid_idx, ...}."""
+        baseline_root = pathlib.Path(
+            tempfile.mkdtemp(prefix=f"hcc_{gate_prefix}_", dir=str(self.root))
+        )
+        baseline_home = baseline_root / "hermes_home"
+        baseline_cwd = baseline_root / "fixture_cwd"
+        baseline_home.mkdir(mode=0o700, exist_ok=True)
+        baseline_cwd.mkdir(mode=0o700, exist_ok=True)
+        prev_cwd = os.getcwd()
+
+        try:
+            with mock.patch.dict(
+                os.environ,
+                _isolated_roots_env(baseline_root, baseline_home),
+            ):
+                hermes_src = _require_isolated_offline_host_env()
+                import hermes_state
+                from agent import context_engine as agent_context_engine
+                from agent import turn_context as agent_turn_context
+                from agent import turn_context_compaction as agent_turn_context_compaction
+
+                _assert_hermes_module_identity(hermes_state, hermes_src)
+                _assert_hermes_module_identity(agent_context_engine, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+                _write_config(
+                    baseline_home,
+                    (
+                        "context:\n"
+                        "  engine: compressor\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=context_length,
+                )
+
+                db_path = baseline_home / "state.db"
+                db = hermes_state.SessionDB(db_path)
+                db_closed = False
+                outcome: Any = None
+                raised_preflight_timeout = False
+                host_preflight_calls: list[dict[str, Any]] = []
+                preflight_calls = 0
+                stock_compress_calls = 0
+                anchor_prompt_tokens: int | None = None
+                last_prompt_tokens_anchor: int | None = None
+                frozen_persisted: list[dict[str, Any]] = []
+                frozen_persisted_with_ids: list[dict[str, Any]] = []
+                try:
+                    db.create_session(session_id, "cli")
+                    agent = _build_isolated_agent(
+                        baseline_home,
+                        baseline_cwd,
+                        session_db=db,
+                        session_id=session_id,
+                    )
+                    eng = agent.context_compressor
+                    self.assertEqual(
+                        eng.name,
+                        "compressor",
+                        f"gate:{gate_prefix}_engine_loaded",
+                    )
+                    self.assertGreaterEqual(
+                        eng.context_length,
+                        context_length,
+                        f"gate:{gate_prefix}_ctx_len",
+                    )
+
+                    anchor_prompt_tokens = int(eng.threshold_tokens) + 1000
+                    eng.update_from_response(
+                        {
+                            "prompt_tokens": anchor_prompt_tokens,
+                            "completion_tokens": 10,
+                            "total_tokens": anchor_prompt_tokens + 10,
+                        }
+                    )
+                    last_prompt_tokens_anchor = int(
+                        getattr(eng, "last_prompt_tokens", 0) or 0
+                    )
+
+                    _persist_seed_history(db, session_id, seed_rows)
+                    persisted_history = db.get_messages_as_conversation(
+                        session_id,
+                        include_row_ids=include_row_ids,
+                    )
+                    frozen_persisted = copy.deepcopy(
+                        db.get_messages_as_conversation(session_id)
+                    )
+                    frozen_persisted_with_ids = copy.deepcopy(
+                        db.get_messages_as_conversation(
+                            session_id,
+                            include_row_ids=True,
+                        )
+                    )
+                    turn_messages = copy.deepcopy(persisted_history) + [
+                        {"role": "user", "content": _USER_MESSAGE}
+                    ]
+                    current_turn_user_idx = len(turn_messages) - 1
+
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    active_system_prompt = (
+                        agent._build_system_prompt(system_message)
+                        if build_active_system_prompt
+                        else system_message
+                    )
+                    if observe_overhead_marker is not None:
+                        self.assertIn(
+                            observe_overhead_marker,
+                            system_message,
+                            f"gate:{gate_prefix}_marker_in_system_message",
+                        )
+                        self.assertIn(
+                            observe_overhead_marker,
+                            active_system_prompt,
+                            f"gate:{gate_prefix}_marker_in_active_system_prompt",
+                        )
+
+                    orig_preflight_request_tokens = (
+                        agent_turn_context._preflight_request_tokens
+                    )
+                    preflight_sig = inspect.signature(orig_preflight_request_tokens)
+                    preflight_param_names = list(preflight_sig.parameters.keys())
+
+                    def _observe_preflight_request_tokens(
+                        *args: Any, **kwargs: Any
+                    ) -> Any:
+                        sys_prompt_val: Any = None
+                        try:
+                            bound = preflight_sig.bind(*args, **kwargs)
+                            bound.apply_defaults()
+                            if len(preflight_param_names) >= 3:
+                                sys_prompt_val = bound.arguments.get(
+                                    preflight_param_names[2]
+                                )
+                        except Exception:
+                            if len(args) >= 3:
+                                sys_prompt_val = args[2]
+                            else:
+                                for key in (
+                                    "active_system_prompt",
+                                    "system_prompt",
+                                    "system_message",
+                                ):
+                                    if key in kwargs:
+                                        sys_prompt_val = kwargs[key]
+                                        break
+                        sys_prompt_str = (
+                            sys_prompt_val if isinstance(sys_prompt_val, str) else ""
+                        )
+                        tokens = orig_preflight_request_tokens(*args, **kwargs)
+                        host_preflight_calls.append(
+                            {
+                                "sys_len": len(sys_prompt_str),
+                                "marker_seen": (
+                                    observe_overhead_marker in sys_prompt_str
+                                    if observe_overhead_marker is not None
+                                    else True
+                                ),
+                                "tokens": tokens,
+                            }
+                        )
+                        return tokens
+
+                    with (
+                        mock.patch.object(
+                            agent_turn_context_compaction,
+                            "_preflight_compression",
+                            wraps=agent_turn_context_compaction._preflight_compression,
+                        ) as preflight_spy,
+                        mock.patch.object(
+                            agent_turn_context,
+                            "_preflight_request_tokens",
+                            new=_observe_preflight_request_tokens,
+                        ),
+                        mock.patch.object(
+                            eng,
+                            "compress",
+                            wraps=eng.compress,
+                        ) as stock_compress_spy,
+                    ):
+                        try:
+                            outcome = (
+                                agent_turn_context_compaction.run_turn_start_compaction(
+                                    agent,
+                                    messages=turn_messages,
+                                    system_message=system_message,
+                                    active_system_prompt=active_system_prompt,
+                                    conversation_history=persisted_history,
+                                    current_turn_user_idx=current_turn_user_idx,
+                                    user_message=_USER_MESSAGE,
+                                    effective_task_id=task_id,
+                                )
+                            )
+                        except agent_turn_context.PreflightCompressionTimedOut:
+                            raised_preflight_timeout = True
+
+                        preflight_calls = preflight_spy.call_count
+                        stock_compress_calls = stock_compress_spy.call_count
+
+                    db.close()
+                    db_closed = True
+                finally:
+                    if not db_closed:
+                        db.close()
+
+                reopened_db = hermes_state.SessionDB(db_path)
+                try:
+                    reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                    reopened_active_with_ids = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_row_ids=True,
+                    )
+                    reopened_full = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                    )
+                    reopened_full_with_ids = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                        include_row_ids=True,
+                    )
+                    reopened_inactive_with_ids = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_inactive=True,
+                        include_row_ids=True,
+                    )
+                finally:
+                    reopened_db.close()
+
+                classified = _classify_originals_by_content(
+                    frozen_persisted_with_ids,
+                    reopened_active=reopened_active_with_ids,
+                    reopened_full=reopened_full_with_ids,
+                    reopened_inactive=reopened_inactive_with_ids,
+                )
+
+                originals_byte_identical = (
+                    len(reopened_full) >= len(frozen_persisted)
+                    and reopened_full[: len(frozen_persisted)] == frozen_persisted
+                )
+                host_committed = bool(
+                    len(reopened_full) > len(reopened_active)
+                    or len(reopened_inactive_with_ids) > len(reopened_active_with_ids)
+                    or reopened_active != frozen_persisted
+                    or agent.session_id != session_id
+                )
+                host_first_estimate = (
+                    host_preflight_calls[0]["tokens"] if host_preflight_calls else None
+                )
+                host_marker_seen_all = bool(host_preflight_calls) and all(
+                    c["marker_seen"] for c in host_preflight_calls
+                )
+                if compacted_gate is not None:
+                    self.assertTrue(
+                        eng.compression_count >= 1 or host_committed,
+                        compacted_gate,
+                    )
+
+                return {
+                    "classes": classified["classes"],
+                    "changed_uid_idx": classified["changed_uid_idx"],
+                    "row_class_counts": classified["row_class_counts"],
+                    "original_row_classes": classified["original_row_classes"],
+                    "changed_uid_details": classified["changed_uid_details"],
+                    "engine_name": eng.name,
+                    "context_length": eng.context_length,
+                    "threshold_tokens": eng.threshold_tokens,
+                    "anchor_prompt_tokens": anchor_prompt_tokens,
+                    "last_prompt_tokens_anchor": last_prompt_tokens_anchor,
+                    "host_first_estimate": host_first_estimate,
+                    "host_marker_seen_all": host_marker_seen_all,
+                    "host_preflight_call_count": len(host_preflight_calls),
+                    "preflight_calls": preflight_calls,
+                    "stock_compress_calls": stock_compress_calls,
+                    "raised_preflight_timeout": raised_preflight_timeout,
+                    "outcome_present": outcome is not None,
+                    "outcome_blocked": (
+                        bool(getattr(outcome, "blocked", False))
+                        if outcome is not None
+                        else None
+                    ),
+                    "persisted_rows": len(frozen_persisted),
+                    "active_rows": len(reopened_active),
+                    "full_rows": len(reopened_full),
+                    "inactive_rows": len(reopened_inactive_with_ids),
+                    "host_committed": host_committed,
+                    "originals_byte_identical": originals_byte_identical,
+                    "session_id_unchanged": agent.session_id == session_id,
+                    "compression_count": eng.compression_count,
+                }
+        finally:
+            os.chdir(prev_cwd)
+            try:
+                from hermes_cli import config as hcfg
+
+                hcfg.ConfigStore.active().invalidate()
+            except Exception:
+                pass
+
+    def test_baseline_stock_x1_large_overhead_observe(self) -> None:
+        """Stock baseline (observe only beyond compacted precondition): same large-system-overhead scenario with stock engine only (context.engine: compressor, no compiler), anchored with real usage so stock compacts."""
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import turn_context as agent_turn_context
+
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: compressor\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            cal_agent = _build_isolated_agent(
+                self.hermes_home,
+                self.work_cwd,
+                session_id="cf_baseline_stock_x1_cal_1",
+            )
+            cal_raw_eng = cal_agent.context_compressor
+            self.assertEqual(cal_raw_eng.name, "compressor", "gate:baseline_stock_x1_engine_loaded")
+            self.assertGreaterEqual(cal_raw_eng.context_length, 64000, "gate:baseline_stock_x1_ctx_len")
+            anchor_prompt_tokens = int(cal_raw_eng.threshold_tokens) + 1000
+            cal_raw_eng.update_from_response(
+                {
+                    "prompt_tokens": anchor_prompt_tokens,
+                    "completion_tokens": 10,
+                    "total_tokens": anchor_prompt_tokens + 10,
+                }
+            )
+            protect_first = int(getattr(cal_raw_eng, "protect_first_n", 3) or 3)
+            protect_last = int(getattr(cal_raw_eng, "protect_last_n", 6) or 6)
+            preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+            tail_turns = max(12, protect_first + protect_last + 6)
+            cal_eng = self._make_stock_calibration_engine(cal_raw_eng)
+            seed_rows, system_message, _, _cal = self._size_x1_seed_history_and_overhead(
+                cal_eng,
+                cal_agent,
+                agent_turn_context._preflight_request_tokens,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+
+            baseline = self._run_stock_only_baseline(
+                seed_rows=seed_rows,
+                system_message=system_message,
+                session_id="cf_baseline_stock_x1_session_1",
+                task_id="cf_baseline_stock_x1_task_1",
+                build_active_system_prompt=True,
+                include_row_ids=False,
+                context_length=64000,
+                observe_overhead_marker=_X1_SYSTEM_OVERHEAD_MARKER,
+                gate_prefix="baseline_stock_x1",
+                compacted_gate=None,
+            )
+
+            telemetry = {
+                "scope": "baseline_stock_x1_observe_only",
+                "engine_name": baseline["engine_name"],
+                "context_length": baseline["context_length"],
+                "threshold_tokens": baseline["threshold_tokens"],
+                "anchor_prompt_tokens": baseline["anchor_prompt_tokens"],
+                "last_prompt_tokens_anchor": baseline["last_prompt_tokens_anchor"],
+                "host_first_estimate": baseline["host_first_estimate"],
+                "host_marker_seen_all": baseline["host_marker_seen_all"],
+                "host_preflight_call_count": baseline["host_preflight_call_count"],
+                "preflight_calls": baseline["preflight_calls"],
+                "stock_compress_calls": baseline["stock_compress_calls"],
+                "raised_preflight_timeout": baseline["raised_preflight_timeout"],
+                "outcome_present": baseline["outcome_present"],
+                "outcome_blocked": baseline["outcome_blocked"],
+                "persisted_rows": baseline["persisted_rows"],
+                "active_rows": baseline["active_rows"],
+                "full_rows": baseline["full_rows"],
+                "inactive_rows": baseline["inactive_rows"],
+                "host_committed": baseline["host_committed"],
+                "originals_byte_identical": baseline["originals_byte_identical"],
+                "classes": baseline["classes"],
+                "row_class_counts": baseline["row_class_counts"],
+                "original_row_classes": baseline["original_row_classes"],
+                "any_original_content_changed_under_uid": bool(baseline["changed_uid_idx"]),
+                "changed_content_same_message_uid_count": len(baseline["changed_uid_details"]),
+                "changed_content_same_message_uid_orig_indices": baseline["changed_uid_idx"],
+                "changed_uid_idx": baseline["changed_uid_idx"],
+                "changed_content_same_message_uid_details": baseline["changed_uid_details"],
+                "session_id_unchanged": baseline["session_id_unchanged"],
+                "compression_count": baseline["compression_count"],
+            }
+            print("hcc_baseline_stock_x1=" + json.dumps(telemetry, sort_keys=True), flush=True)
+
+            # Observe-only preconditions: assert only that the scenario ran, host saw the overhead
+            # marker, and stock actually compacted (compression_count >= 1 or a host commit).
+            self.assertGreater(
+                baseline["host_preflight_call_count"],
+                0,
+                "gate:baseline_stock_x1_host_preflight_ran",
+            )
+            self.assertTrue(
+                baseline["host_marker_seen_all"],
+                "gate:baseline_stock_x1_host_saw_overhead_marker",
+            )
+            self.assertGreaterEqual(
+                baseline["preflight_calls"],
+                1,
+                "gate:baseline_stock_x1_preflight_invoked",
+            )
+            self.assertTrue(
+                baseline["compression_count"] >= 1 or baseline["host_committed"],
+                "gate:baseline_stock_x1_compacted",
+            )
+
+    def test_baseline_stock_true_overflow_observe(self) -> None:
+        """Stock true-overflow baseline (observe only beyond compacted precondition): identical true-overflow fixture with stock engine only (context.engine: compressor, no compiler), anchored with real usage so stock compacts."""
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            _require_isolated_offline_host_env()
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: compressor\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            cal_agent = _build_isolated_agent(
+                self.hermes_home,
+                self.work_cwd,
+                session_id="ch_baseline_stock_true_overflow_cal_1",
+            )
+            cal_raw_eng = cal_agent.context_compressor
+            self.assertEqual(
+                cal_raw_eng.name,
+                "compressor",
+                "gate:baseline_true_overflow_engine_loaded",
+            )
+            self.assertGreaterEqual(
+                cal_raw_eng.context_length,
+                64000,
+                "gate:baseline_true_overflow_ctx_len",
+            )
+            anchor_prompt_tokens = int(cal_raw_eng.threshold_tokens) + 1000
+            cal_raw_eng.update_from_response(
+                {
+                    "prompt_tokens": anchor_prompt_tokens,
+                    "completion_tokens": 10,
+                    "total_tokens": anchor_prompt_tokens + 10,
+                }
+            )
+            protect_first = int(getattr(cal_raw_eng, "protect_first_n", 3) or 3)
+            protect_last = int(getattr(cal_raw_eng, "protect_last_n", 6) or 6)
+            preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+            tail_turns = max(12, protect_first + protect_last + 6)
+            cal_eng = self._make_stock_calibration_engine(cal_raw_eng)
+            seed_rows = self._size_true_overflow_seed_history(
+                cal_eng,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+
+            baseline = self._run_stock_only_baseline(
+                seed_rows=seed_rows,
+                system_message=_SYSTEM_PROMPT,
+                session_id="ch_baseline_stock_true_overflow_session_1",
+                task_id="ch_baseline_stock_true_overflow_task_1",
+                build_active_system_prompt=False,
+                include_row_ids=True,
+                context_length=64000,
+                observe_overhead_marker=None,
+                gate_prefix="baseline_true_overflow",
+                compacted_gate=None,
+            )
+
+            telemetry = {
+                "scope": "baseline_stock_true_overflow_observe_only",
+                "engine_name": baseline["engine_name"],
+                "context_length": baseline["context_length"],
+                "threshold_tokens": baseline["threshold_tokens"],
+                "anchor_prompt_tokens": baseline["anchor_prompt_tokens"],
+                "last_prompt_tokens_anchor": baseline["last_prompt_tokens_anchor"],
+                "host_first_estimate": baseline["host_first_estimate"],
+                "host_preflight_call_count": baseline["host_preflight_call_count"],
+                "preflight_calls": baseline["preflight_calls"],
+                "stock_compress_calls": baseline["stock_compress_calls"],
+                "raised_preflight_timeout": baseline["raised_preflight_timeout"],
+                "outcome_present": baseline["outcome_present"],
+                "outcome_blocked": baseline["outcome_blocked"],
+                "persisted_rows": baseline["persisted_rows"],
+                "active_rows": baseline["active_rows"],
+                "full_rows": baseline["full_rows"],
+                "inactive_rows": baseline["inactive_rows"],
+                "host_committed": baseline["host_committed"],
+                "originals_byte_identical": baseline["originals_byte_identical"],
+                "classes": baseline["classes"],
+                "row_class_counts": baseline["row_class_counts"],
+                "original_row_classes": baseline["original_row_classes"],
+                "any_original_content_changed_under_uid": bool(baseline["changed_uid_idx"]),
+                "changed_content_same_message_uid_count": len(baseline["changed_uid_details"]),
+                "changed_content_same_message_uid_orig_indices": baseline["changed_uid_idx"],
+                "changed_uid_idx": baseline["changed_uid_idx"],
+                "changed_content_same_message_uid_details": baseline["changed_uid_details"],
+                "session_id_unchanged": baseline["session_id_unchanged"],
+                "compression_count": baseline["compression_count"],
+            }
+            print(
+                "hcc_baseline_stock_true_overflow="
+                + json.dumps(telemetry, sort_keys=True),
+                flush=True,
+            )
+
+            self.assertGreaterEqual(
+                baseline["preflight_calls"],
+                1,
+                "gate:baseline_true_overflow_preflight_invoked",
+            )
+            self.assertTrue(
+                baseline["compression_count"] >= 1 or baseline["host_committed"],
+                "gate:baseline_true_overflow_compacted",
+            )
+
+    def test_true_overflow_stock_leg_preserves_originals_and_identity(self) -> None:
+        """True-overflow gate: compile_for_budget overflow on persisted over-window history summarizes non-protected oldest compiled rows via aux (stock 0) and preserves byte-identical originals via include_compacted, clean default view, and single current-turn user row."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cf_true_overflow_stock_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            outcome: Any = None
+            raised_preflight_timeout = False
+            preflight_calls = 0
+            compress_calls: list[dict[str, Any]] = []
+            stock_candidates: list[list[dict[str, Any]]] = []
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(
+                    eng.name,
+                    "hermes-context-compiler",
+                    "gate:true_overflow_compiler_loaded",
+                )
+                self.assertIsNotNone(eng._stock, "gate:true_overflow_stock_delegate_bound")
+                self.assertGreaterEqual(
+                    eng.context_length,
+                    64000,
+                    "gate:true_overflow_context_length_ge_64000",
+                )
+                effective_budget = min(eng.threshold_tokens, eng.context_length)
+                self.assertLess(
+                    effective_budget,
+                    eng.context_length,
+                    "gate:true_overflow_effective_budget_below_context_length",
+                )
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_true_overflow_seed_history(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                self.assertEqual(
+                    len(persisted_history),
+                    len(seed_rows),
+                    "gate:true_overflow_session_db_roundtrip_count",
+                )
+                self.assertTrue(
+                    all("_row_id" in r for r in persisted_history),
+                    "gate:true_overflow_persisted_rows_carry_row_id",
+                )
+                frozen_persisted_with_ids = copy.deepcopy(persisted_history)
+                frozen_persisted_stripped = _strip_row_id(frozen_persisted_with_ids)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                frozen_turn_messages = copy.deepcopy(turn_messages)
+                current_turn_user_idx = len(turn_messages) - 1
+
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                pre_compile = selection.compile_for_budget(
+                    turn_messages,
+                    window=effective_budget,
+                    allow_restart_hint=False,
+                )
+                self.assertGreater(
+                    raw_tokens,
+                    eng.context_length,
+                    "gate:true_overflow_precondition_raw_over_window",
+                )
+                self.assertEqual(
+                    pre_compile.status,
+                    "overflow",
+                    "gate:true_overflow_precondition_compile_overflow",
+                )
+                self.assertIsNotNone(
+                    pre_compile.candidate,
+                    "gate:true_overflow_precondition_candidate_present",
+                )
+                self.assertGreater(
+                    pre_compile.tokens,
+                    effective_budget,
+                    "gate:true_overflow_precondition_candidate_exceeds_budget",
+                )
+                self.assertLess(
+                    pre_compile.tokens,
+                    raw_tokens,
+                    "gate:true_overflow_precondition_candidate_smaller_than_raw",
+                )
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                observe_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    compress_calls,
+                )
+                orig_stock_compress = eng._stock.compress
+                stock_sig = inspect.signature(orig_stock_compress)
+
+                def _observe_stock_compress(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                    bound = stock_sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    msgs = bound.arguments.get("messages")
+                    if isinstance(msgs, list):
+                        stock_candidates.append(copy.deepcopy(msgs))
+                    return orig_stock_compress(*args, **kwargs)
+
+                _observe_stock_compress.__signature__ = stock_sig  # type: ignore[attr-defined]
+                _observe_stock_compress.__wrapped__ = orig_stock_compress  # type: ignore[attr-defined]
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "真の超過要約: 非保護の中間監査記録を要約済み。src/auth/session.py の調査を継続。"
+                )
+
+                with (
+                    mock.patch.object(
+                        agent_turn_context_compaction,
+                        "_preflight_compression",
+                        wraps=agent_turn_context_compaction._preflight_compression,
+                    ) as preflight_spy,
+                    mock.patch.object(eng, "compress", new=observe_compress),
+                    mock.patch.object(eng._stock, "compress", new=_observe_stock_compress),
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_messages,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=_SYSTEM_PROMPT,
+                            conversation_history=persisted_history,
+                            current_turn_user_idx=current_turn_user_idx,
+                            user_message=_USER_MESSAGE,
+                            effective_task_id="cf_true_overflow_stock_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_preflight_timeout = True
+
+                    preflight_calls = preflight_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_active_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+                reopened_full_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                    include_row_ids=True,
+                )
+                reopened_inactive = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_inactive=True,
+                )
+                reopened_inactive_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_inactive=True,
+                    include_row_ids=True,
+                )
+            finally:
+                reopened_db.close()
+
+            assert pre_compile.candidate is not None
+            committed_rows = (
+                copy.deepcopy(outcome.messages)
+                if outcome is not None and isinstance(getattr(outcome, "messages", None), list)
+                else []
+            )
+            include_compacted_strips_row_id = not any("_row_id" in r for r in reopened_full)
+            active_row_ids = [
+                r.get("_row_id") for r in reopened_active_with_ids if "_row_id" in r
+            ]
+            full_row_ids = [
+                r.get("_row_id") for r in reopened_full_with_ids if "_row_id" in r
+            ]
+            active_uids = [
+                r.get("message_uid")
+                for r in reopened_active
+                if r.get("message_uid") is not None
+            ]
+            full_uids = [
+                r.get("message_uid")
+                for r in reopened_full
+                if r.get("message_uid") is not None
+            ]
+            user_rows_in_active = [
+                r
+                for r in reopened_active
+                if r.get("role") == "user" and r.get("content") == _USER_MESSAGE
+            ]
+            current_turn_user_is_tail = bool(
+                reopened_active
+                and reopened_active[-1].get("role") == "user"
+                and reopened_active[-1].get("content") == _USER_MESSAGE
+            )
+
+            telemetry = {
+                "scope": "dispatcher_true_overflow_aux_gate",
+                "preflight_calls": preflight_calls,
+                "engine_compress_calls": len(compress_calls),
+                "stock_compress_calls": len(stock_candidates),
+                "aux_calls": len(aux_calls),
+                "raised_preflight_timeout": raised_preflight_timeout,
+                "outcome_present": outcome is not None,
+                "outcome_blocked": (
+                    bool(getattr(outcome, "blocked", False)) if outcome is not None else None
+                ),
+                "persisted_rows": len(frozen_persisted_stripped),
+                "committed_rows": len(committed_rows),
+                "active_rows": len(reopened_active),
+                "full_rows": len(reopened_full),
+                "inactive_rows": len(reopened_inactive),
+                "active_row_ids_unique": len(active_row_ids) == len(set(active_row_ids)),
+                "full_row_ids_unique": len(full_row_ids) == len(set(full_row_ids)),
+                "active_uids_unique": len(active_uids) == len(set(active_uids)),
+                "full_uids_unique": len(full_uids) == len(set(full_uids)),
+                "current_turn_user_rows_in_active": len(user_rows_in_active),
+                "current_turn_user_is_tail": current_turn_user_is_tail,
+            }
+            print("hcc_true_overflow_aux=" + json.dumps(telemetry, sort_keys=True), flush=True)
+
+            self.assertFalse(
+                raised_preflight_timeout,
+                "gate:true_overflow_aux_no_preflight_timeout",
+            )
+            self.assertIsNotNone(outcome, "gate:true_overflow_aux_outcome_present")
+            assert outcome is not None
+            self.assertFalse(outcome.blocked, "gate:true_overflow_aux_outcome_not_blocked")
+            self.assertEqual(preflight_calls, 1, "gate:true_overflow_aux_preflight_once")
+            self.assertEqual(
+                len(stock_candidates),
+                0,
+                "gate:true_overflow_stock_compress_zero",
+            )
+            self.assertEqual(
+                len(aux_calls),
+                1,
+                "gate:true_overflow_aux_called_once",
+            )
+            self.assertEqual(
+                aux_calls[0]["task"],
+                "compression",
+                "gate:true_overflow_aux_task_compression",
+            )
+            aux_flat = _flatten_rows(aux_calls[0]["messages"])
+            self.assertIn("session_audit_note_00", aux_flat, "gate:true_overflow_aux_has_non_protected")
+            for forbidden in (
+                _REMOVABLE_SENTINEL,
+                "AGENTS_ORIGINAL_RULE_MARKER",
+                _PROTECTED_SPEC,
+                _REVOCATION_TEXT,
+                _FAILURE_EVIDENCE,
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    aux_flat,
+                    f"gate:true_overflow_aux_excludes_{forbidden}",
+                )
+            committed_flat = _flatten_rows(committed_rows)
+            self.assertIn(
+                "[HCC COMPACTED SUMMARY]",
+                committed_flat,
+                "gate:true_overflow_summary_marker_present",
+            )
+            self.assertNotIn(
+                _REMOVABLE_SENTINEL,
+                committed_flat,
+                "gate:true_overflow_removable_excluded",
+            )
+            for required in (
+                _PROTECTED_SPEC,
+                _REVOCATION_TEXT,
+                _FAILURE_EVIDENCE,
+                _AGENTS_RULE,
+                _USER_MESSAGE,
+            ):
+                self.assertIn(
+                    required,
+                    committed_flat,
+                    f"gate:true_overflow_protected_kept_{required[:16]}",
+                )
+            self._assert_valid_tool_pairs(
+                committed_rows,
+                required_call_ids=_REQUIRED_TOOL_CALL_IDS,
+            )
+            self.assertEqual(
+                persisted_history,
+                frozen_persisted_with_ids,
+                "gate:true_overflow_aux_conversation_history_unmutated",
+            )
+            self.assertGreaterEqual(
+                len(reopened_full),
+                len(frozen_persisted_stripped),
+                "gate:true_overflow_aux_originals_count_preserved",
+            )
+            if include_compacted_strips_row_id:
+                self._assert_originals_ordered_subsequence(
+                    frozen_persisted_stripped,
+                    reopened_full,
+                    committed_rows,
+                    gate_name="gate:true_overflow_aux_originals_byte_identical_ordered",
+                )
+            else:
+                self._assert_originals_ordered_subsequence(
+                    frozen_persisted_with_ids,
+                    reopened_full,
+                    committed_rows,
+                    gate_name="gate:true_overflow_aux_originals_byte_identical_with_row_id_ordered",
+                )
+            self._assert_originals_ordered_subsequence(
+                frozen_persisted_stripped,
+                _strip_row_id(reopened_full_with_ids),
+                committed_rows,
+                gate_name="gate:true_overflow_aux_originals_with_row_ids_byte_identical_ordered",
+            )
+            self.assertEqual(
+                len(reopened_active),
+                len(committed_rows),
+                "gate:true_overflow_aux_default_view_count_matches_committed",
+            )
+            self.assertEqual(
+                _canonical_conversation_rows(reopened_active),
+                _canonical_conversation_rows(committed_rows),
+                "gate:true_overflow_aux_default_view_matches_committed",
+            )
+            self.assertEqual(
+                len(active_row_ids),
+                len(set(active_row_ids)),
+                "gate:true_overflow_aux_active_row_ids_unique",
+            )
+            self.assertEqual(
+                len(full_row_ids),
+                len(set(full_row_ids)),
+                "gate:true_overflow_aux_full_row_ids_unique",
+            )
+            self.assertEqual(
+                len(active_uids),
+                len(set(active_uids)),
+                "gate:true_overflow_aux_active_uids_unique",
+            )
+            self.assertEqual(
+                len(full_uids),
+                len(set(full_uids)),
+                "gate:true_overflow_aux_full_uids_unique",
+            )
+            self.assertEqual(
+                len(user_rows_in_active),
+                1,
+                "gate:true_overflow_aux_current_turn_user_persisted_once",
+            )
+            self.assertTrue(
+                current_turn_user_is_tail,
+                "gate:true_overflow_aux_current_turn_user_is_tail",
+            )
+
+    def test_compiled_commit_persistence_identity_rule_on_bj_over_window(self) -> None:
+        """Persistence identity gate: on automatic turn-start over-window compiled-commit path, rows keeping message_uid/_db_persisted/_row_id are byte-identical to input and modified rows carry none of those keys."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cf_compiled_commit_identity_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            captured_compress: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+            stock_compress_calls = 0
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(
+                    eng.name,
+                    "hermes-context-compiler",
+                    "gate:compiled_commit_identity_compiler_loaded",
+                )
+                self.assertIsNotNone(eng._stock, "gate:compiled_commit_identity_stock_bound")
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                frozen_persisted_with_ids = copy.deepcopy(persisted_history)
+                frozen_persisted_stripped = _strip_row_id(frozen_persisted_with_ids)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                current_turn_user_idx = len(turn_messages) - 1
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                orig_compress = eng.compress
+                orig_sig = inspect.signature(orig_compress)
+
+                def _capture_compress(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                    bound = orig_sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    in_msgs = bound.arguments.get("messages")
+                    in_snap = copy.deepcopy(in_msgs) if isinstance(in_msgs, list) else []
+                    res = orig_compress(*args, **kwargs)
+                    out_snap = copy.deepcopy(res) if isinstance(res, list) else []
+                    self.assertEqual(
+                        in_msgs,
+                        in_snap,
+                        "gate:compiled_commit_identity_input_unmutated",
+                    )
+                    captured_compress.append((in_snap, out_snap))
+                    return res
+
+                _capture_compress.__signature__ = orig_sig  # type: ignore[attr-defined]
+                _capture_compress.__wrapped__ = orig_compress  # type: ignore[attr-defined]
+
+                with (
+                    mock.patch.object(eng, "compress", new=_capture_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_compress_spy,
+                ):
+                    outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn_messages,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=current_turn_user_idx,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="cf_compiled_commit_identity_task_1",
+                    )
+                    stock_compress_calls = stock_compress_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            self.assertEqual(
+                stock_compress_calls,
+                0,
+                "gate:compiled_commit_identity_stock_skipped",
+            )
+            self.assertFalse(outcome.blocked, "gate:compiled_commit_identity_not_blocked")
+            self.assertEqual(
+                len(captured_compress),
+                1,
+                "gate:compiled_commit_identity_compress_called_once",
+            )
+            input_rows, returned_rows = captured_compress[0]
+            self.assertTrue(returned_rows, "gate:compiled_commit_identity_returned_nonempty")
+
+            identity_keys = ("message_uid", "_db_persisted", "_row_id")
+            input_by_uid: dict[Any, dict[str, Any]] = {}
+            input_canonical_set: set[str] = set()
+            for row in input_rows:
+                uid = row.get("message_uid")
+                if uid is not None:
+                    input_by_uid[uid] = row
+                stripped = {k: v for k, v in row.items() if k not in identity_keys}
+                input_canonical_set.add(
+                    json.dumps(stripped, sort_keys=True, ensure_ascii=False, default=str)
+                )
+            self.assertGreater(
+                len(input_by_uid),
+                0,
+                "gate:compiled_commit_identity_input_has_message_uid",
+            )
+
+            orig_verbose_rows = [
+                r
+                for r in input_rows
+                if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+            ]
+            self.assertEqual(
+                len(orig_verbose_rows),
+                1,
+                "gate:compiled_commit_identity_orig_verbose_present",
+            )
+            orig_verbose_uid = orig_verbose_rows[0].get("message_uid")
+            orig_verbose_row_id = orig_verbose_rows[0].get("_row_id")
+            self.assertIsNotNone(
+                orig_verbose_uid,
+                "gate:compiled_commit_identity_orig_verbose_has_uid",
+            )
+
+            modified_count = 0
+            identity_kept_count = 0
+            for out_row in returned_rows:
+                has_identity = any(k in out_row for k in identity_keys)
+                stripped_out = {k: v for k, v in out_row.items() if k not in identity_keys}
+                out_canon = json.dumps(
+                    stripped_out, sort_keys=True, ensure_ascii=False, default=str
+                )
+                is_modified = out_canon not in input_canonical_set
+                if is_modified:
+                    modified_count += 1
+                    for key in identity_keys:
+                        self.assertNotIn(
+                            key,
+                            out_row,
+                            f"gate:compiled_commit_modified_row_stripped_{key}",
+                        )
+                if has_identity:
+                    identity_kept_count += 1
+                    self.assertIn(
+                        "message_uid",
+                        out_row,
+                        "gate:compiled_commit_identity_row_has_message_uid",
+                    )
+                    uid = out_row["message_uid"]
+                    self.assertIn(
+                        uid,
+                        input_by_uid,
+                        "gate:compiled_commit_identity_uid_matches_input",
+                    )
+                    self.assertEqual(
+                        out_row,
+                        input_by_uid[uid],
+                        "gate:compiled_commit_identity_row_byte_identical_to_input",
+                    )
+
+            self.assertGreaterEqual(
+                modified_count,
+                1,
+                "gate:compiled_commit_at_least_one_modified_row",
+            )
+            self.assertGreaterEqual(
+                identity_kept_count,
+                1,
+                "gate:compiled_commit_unchanged_rows_keep_identity",
+            )
+            out_verbose_rows = [
+                r
+                for r in returned_rows
+                if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+            ]
+            self.assertEqual(
+                len(out_verbose_rows),
+                1,
+                "gate:compiled_commit_verbose_row_present",
+            )
+            self.assertNotEqual(
+                out_verbose_rows[0].get("content"),
+                orig_verbose_rows[0].get("content"),
+                "gate:compiled_commit_verbose_row_modified",
+            )
+            for key in identity_keys:
+                self.assertNotIn(
+                    key,
+                    out_verbose_rows[0],
+                    f"gate:compiled_commit_verbose_row_no_{key}",
+                )
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_active_with_ids = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            self.assertEqual(
+                _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                frozen_persisted_stripped,
+                "gate:compiled_commit_db_originals_byte_identical",
+            )
+            active_verbose_rows = [
+                r
+                for r in reopened_active_with_ids
+                if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+            ]
+            self.assertEqual(
+                len(active_verbose_rows),
+                1,
+                "gate:compiled_commit_db_active_verbose_present",
+            )
+            self.assertNotEqual(
+                active_verbose_rows[0].get("message_uid"),
+                orig_verbose_uid,
+                "gate:compiled_commit_db_modified_row_new_uid",
+            )
+            if orig_verbose_row_id is not None:
+                self.assertNotEqual(
+                    active_verbose_rows[0].get("_row_id"),
+                    orig_verbose_row_id,
+                    "gate:compiled_commit_db_modified_row_new_row_id",
+                )
+            active_uids = [
+                r.get("message_uid")
+                for r in reopened_active
+                if r.get("message_uid") is not None
+            ]
+            self.assertEqual(
+                len(active_uids),
+                len(set(active_uids)),
+                "gate:compiled_commit_db_active_uids_unique",
+            )
+            user_rows_in_active = [
+                r
+                for r in reopened_active
+                if r.get("role") == "user" and r.get("content") == _USER_MESSAGE
+            ]
+            self.assertEqual(
+                len(user_rows_in_active),
+                1,
+                "gate:compiled_commit_db_current_turn_user_once",
+            )
+            self.assertEqual(
+                reopened_active[-1].get("content"),
+                _USER_MESSAGE,
+                "gate:compiled_commit_db_current_turn_user_tail",
+            )
+
+    def test_engine_compress_bypass_cooldown_commit_fallback_and_stock_signature(
+        self,
+    ) -> None:
+        """Provider-overflow recovery: bypass_cooldown=True commits compiled rows with identity rule or falls back with compiled/identity-ruled input."""
+        import engine as hcc_engine
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            _require_isolated_offline_host_env()
+            from agent import turn_context as agent_turn_context
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(
+                self.hermes_home,
+                self.work_cwd,
+                session_id="cf_bypass_cooldown_unit_1",
+            )
+            eng = agent.context_compressor
+            self.assertEqual(eng.name, "hermes-context-compiler")
+            self.assertIsNotNone(eng._stock)
+            effective_budget = min(eng.threshold_tokens, eng.context_length)
+
+            protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+            protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+            preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+            tail_turns = max(12, protect_first + protect_last + 6)
+
+            seed_rows = self._size_seed_history_for_in_window_trigger(
+                eng,
+                agent,
+                agent_turn_context._preflight_request_tokens,
+                preamble_turns=preamble_turns,
+                tail_turns=tail_turns,
+            )
+            persisted_rows: list[dict[str, Any]] = []
+            for idx, row in enumerate(seed_rows, start=1):
+                item = copy.deepcopy(row)
+                item["message_uid"] = f"cf_uid_{idx:04d}"
+                item["_db_persisted"] = True
+                item["_row_id"] = idx
+                persisted_rows.append(item)
+            turn_messages = persisted_rows + [{"role": "user", "content": _USER_MESSAGE}]
+            frozen_turn = copy.deepcopy(turn_messages)
+
+            raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+            self.assertGreater(raw_tokens, effective_budget)
+            self.assertLessEqual(raw_tokens, eng.context_length)
+
+            # Without bypass_cooldown: in-window still defers (returns same list, stock 0).
+            with mock.patch.object(
+                eng._stock,
+                "compress",
+                wraps=eng._stock.compress,
+            ) as stock_defer_spy:
+                deferred = eng.compress(
+                    turn_messages,
+                    current_tokens=eng.context_length,
+                    force=False,
+                )
+                self.assertIs(deferred, turn_messages)
+                self.assertEqual(stock_defer_spy.call_count, 0)
+
+            # With bypass_cooldown=True: in-window shrinkable fit_changed commits compiled rows with identity rule.
+            with mock.patch.object(
+                eng._stock,
+                "compress",
+                wraps=eng._stock.compress,
+            ) as stock_commit_spy:
+                committed = eng.compress(
+                    turn_messages,
+                    current_tokens=raw_tokens,
+                    force=False,
+                    bypass_cooldown=True,
+                )
+                self.assertIsNot(committed, turn_messages)
+                self.assertEqual(turn_messages, frozen_turn)
+                self.assertEqual(stock_commit_spy.call_count, 0)
+
+            committed_tokens, _ = selection.count_messages_tokens(committed)
+            self.assertLess(committed_tokens, raw_tokens)
+            identity_keys = ("message_uid", "_db_persisted", "_row_id")
+            input_by_uid = {
+                r["message_uid"]: r for r in frozen_turn if "message_uid" in r
+            }
+            for row in committed:
+                if any(k in row for k in identity_keys):
+                    self.assertIn("message_uid", row)
+                    self.assertEqual(row, input_by_uid[row["message_uid"]])
+            verbose_committed = [
+                r
+                for r in committed
+                if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+            ]
+            self.assertEqual(len(verbose_committed), 1)
+            for key in identity_keys:
+                self.assertNotIn(key, verbose_committed[0])
+
+            # Already-compiled rows (fit_unchanged) + bypass_cooldown=True -> summarizes non-protected oldest compiled rows via aux (stock 0), never calls stock.
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            already_compiled: list[dict[str, Any]] = []
+            for idx, row in enumerate(committed, start=100):
+                item = copy.deepcopy(row)
+                item["message_uid"] = f"cf_uid2_{idx:04d}"
+                item["_db_persisted"] = True
+                item["_row_id"] = idx
+                already_compiled.append(item)
+            frozen_already = copy.deepcopy(already_compiled)
+            pre_second = selection.compile_for_budget(
+                already_compiled,
+                window=effective_budget,
+                allow_restart_hint=False,
+            )
+            self.assertEqual(pre_second.status, "fit_unchanged")
+            self.assertIsNotNone(pre_second.candidate)
+
+            aux_calls_unchanged, stub_aux_unchanged = _make_aux_llm_stub(
+                "X2補助要約: 既にコンパイル済みの非保護履歴を要約済み。"
+            )
+            with (
+                mock.patch.object(
+                    eng._stock,
+                    "compress",
+                    wraps=eng._stock.compress,
+                ) as stock_unchanged_spy,
+                mock.patch.object(
+                    agent_auxiliary_client,
+                    "call_llm",
+                    side_effect=stub_aux_unchanged,
+                ),
+            ):
+                res_unchanged = eng.compress(
+                    already_compiled,
+                    current_tokens=committed_tokens,
+                    force=True,
+                    bypass_cooldown=True,
+                )
+            self.assertEqual(stock_unchanged_spy.call_count, 0)
+            self.assertEqual(len(aux_calls_unchanged), 1)
+            self.assertEqual(aux_calls_unchanged[0]["task"], "compression")
+            self.assertEqual(already_compiled, frozen_already)
+            self.assertIsNot(res_unchanged, already_compiled)
+            self.assertIn("[HCC COMPACTED SUMMARY]", _flatten_rows(res_unchanged))
+            res_unchanged_tok, _ = selection.count_messages_tokens(res_unchanged)
+            self.assertLess(res_unchanged_tok, committed_tokens)
+            self._assert_persistence_identity_rule_applied(
+                frozen_already,
+                res_unchanged,
+                gate_name="gate:x2_bypass_fallback_unchanged_identity_rule",
+                require_modified=True,
+            )
+
+            # Modifiable rows (fit_changed) whose compiled + overhead > context_length + bypass_cooldown=True ->
+            # summarizes non-protected oldest compiled rows via aux (stock 0), never forwards raw removable sentinel.
+            pre_fit = selection.compile_for_budget(
+                frozen_turn,
+                window=effective_budget,
+                allow_restart_hint=False,
+            )
+            self.assertEqual(pre_fit.status, "fit_changed")
+            self.assertIsNotNone(pre_fit.rows)
+            fit_fallback_overhead = eng.context_length - pre_fit.tokens + 1
+            self.assertGreater(fit_fallback_overhead, 0)
+            aux_calls_fit_fb, stub_aux_fit_fb = _make_aux_llm_stub(
+                "X2オーバーヘッド要約: 非保護の古い履歴を要約済み。"
+            )
+            with (
+                mock.patch.object(
+                    eng._stock,
+                    "compress",
+                    wraps=eng._stock.compress,
+                ) as stock_fit_fb_spy,
+                mock.patch.object(
+                    agent_auxiliary_client,
+                    "call_llm",
+                    side_effect=stub_aux_fit_fb,
+                ),
+            ):
+                res_fit_fallback = eng.compress(
+                    turn_messages,
+                    current_tokens=raw_tokens + fit_fallback_overhead,
+                    force=True,
+                    bypass_cooldown=True,
+                )
+            self.assertEqual(stock_fit_fb_spy.call_count, 0)
+            self.assertEqual(len(aux_calls_fit_fb), 1)
+            self.assertEqual(aux_calls_fit_fb[0]["task"], "compression")
+            aux_fb_flat = _flatten_rows(aux_calls_fit_fb[0]["messages"])
+            self.assertNotIn(_REMOVABLE_SENTINEL, aux_fb_flat)
+            self.assertNotIn("AGENTS_ORIGINAL_RULE_MARKER", aux_fb_flat)
+            self.assertEqual(turn_messages, frozen_turn)
+            self.assertIsNot(res_fit_fallback, turn_messages)
+            self.assertIn("[HCC COMPACTED SUMMARY]", _flatten_rows(res_fit_fallback))
+            res_fb_tok, _ = selection.count_messages_tokens(res_fit_fallback)
+            self.assertLessEqual(res_fb_tok + fit_fallback_overhead, eng.context_length)
+            self._assert_persistence_identity_rule_applied(
+                frozen_turn,
+                res_fit_fallback,
+                gate_name="gate:x2_bypass_fallback_fit_changed_identity_rule",
+                require_modified=True,
+            )
+
+    def test_aux_failure_over_window_cannot_fit_triggers_host_fail_closed_without_data_loss(
+        self,
+    ) -> None:
+        """Item 4 host fail-closed gate: when aux fails and protected rows alone exceed budget, stock is never called, host stops via PreflightCompressionTimedOut, and SessionDB stays intact."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cj_aux_fail_cannot_fit_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+
+                # Build an unshrinkable history where protected head row alone exceeds context_length.
+                huge_protected_block = (
+                    f"{_PROTECTED_SPEC} mandatory auth invariant clause.\n"
+                    * ((eng.context_length // 8) + 2000)
+                )
+                seed_rows = [
+                    {
+                        "role": "user",
+                        "content": (
+                            "実装と公開を許可。対象は src/auth/session.py。\n"
+                            + huge_protected_block
+                        ),
+                    },
+                    {"role": "assistant", "content": "方針を確認した。"},
+                    {"role": "user", "content": _REVOCATION_TEXT},
+                ]
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                frozen_persisted = copy.deepcopy(persisted_history)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+                raw_tokens, _ = selection.count_messages_tokens(turn_messages)
+                self.assertGreater(raw_tokens, eng.context_length)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, fail_aux = _make_failing_aux_llm_stub()
+                raised_timeout = False
+                with (
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=fail_aux,
+                    ),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_messages,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=_SYSTEM_PROMPT,
+                            conversation_history=persisted_history,
+                            current_turn_user_idx=len(turn_messages) - 1,
+                            user_message=_USER_MESSAGE,
+                            effective_task_id="cj_aux_fail_cannot_fit_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                        outcome = None
+                    stock_calls = stock_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            self.assertEqual(stock_calls, 0, "gate:aux_fail_cannot_fit_stock_zero")
+            self.assertTrue(
+                raised_timeout or (outcome is not None and bool(getattr(outcome, "blocked", False))),
+                "gate:aux_fail_cannot_fit_explicit_stop",
+            )
+            self.assertIsNotNone(eng.last_compaction_error, "gate:aux_fail_error_recorded")
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            self.assertEqual(reopened_active, frozen_persisted, "gate:aux_fail_no_data_loss_active")
+            self.assertEqual(reopened_full, frozen_persisted, "gate:aux_fail_no_data_loss_full")
+
+    def _build_manual_in_window_seed_history(
+        self,
+        eng: Any,
+        *,
+        extra_tail_turns: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build an in-window multi-turn conversation with removable noise, AGENTS, FAIL B, and non-protected middle turns."""
+        protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+        protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+        middle_turns = max(16, protect_first + protect_last + 8)
+        rows = _build_x1_seed_history(
+            removable_repeats=25,
+            preamble_turns=2,
+            tail_turns=0,
+            retained_turns=middle_turns,
+            retained_words_per_turn=14,
+        )
+        for i in range(max(4, protect_last)):
+            rows.append({"role": "user", "content": f"直近確認 {i:02d}: 調査継続。"})
+            rows.append({"role": "assistant", "content": f"直近応答 {i:02d}: 確認中。"})
+        if extra_tail_turns:
+            rows.extend(copy.deepcopy(extra_tail_turns))
+        return rows
+
+    def test_manual_compress_now_within_window_focus_topic_and_compression_disabled(
+        self,
+    ) -> None:
+        """Real agent.conversation_compression_manual.compress_now commits within window (with compression.enabled true and false), honors focus_topic, stock 0, aux only on non-protected rows, originals retrievable via include_compacted, tail intact."""
+        import selection
+
+        for comp_enabled in (True, False):
+            with (
+                self.subTest(compression_enabled=comp_enabled),
+                mock.patch.dict(os.environ, self._isolated_env()),
+            ):
+                hermes_src = _require_isolated_offline_host_env()
+                import hermes_state
+                from agent import auxiliary_client as agent_auxiliary_client
+                from agent import context_engine as agent_context_engine
+                from agent import conversation_compression as agent_conv_comp
+                from agent import conversation_compression_manual as agent_manual_comp
+
+                _assert_hermes_module_identity(hermes_state, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_context_engine, hermes_src)
+                _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+                _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+                _write_config(
+                    self.hermes_home,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        f"  enabled: {'true' if comp_enabled else 'false'}\n"
+                    ),
+                    context_length=64000,
+                )
+
+                db_path = self.hermes_home / "state.db"
+                session_id = f"ck_manual_compress_session_{comp_enabled}"
+                db = hermes_state.SessionDB(db_path)
+                db_closed = False
+                compress_calls: list[dict[str, Any]] = []
+                focus_marker = "auth_clock_skew_focus_77"
+                tail_marker = "MANUAL_CURRENT_TAIL_MARKER_88"
+                try:
+                    db.create_session(session_id, "cli")
+                    agent = _build_isolated_agent(
+                        self.hermes_home,
+                        self.work_cwd,
+                        session_db=db,
+                        session_id=session_id,
+                    )
+                    eng = agent.context_compressor
+                    self.assertEqual(eng.name, "hermes-context-compiler")
+                    self.assertIsNotNone(eng._stock)
+
+                    seed_rows = self._build_manual_in_window_seed_history(
+                        eng,
+                        extra_tail_turns=[
+                            {"role": "user", "content": f"{tail_marker}: 次に何をする？"},
+                            {"role": "assistant", "content": "Bの時計固定テストを確認します。"},
+                        ],
+                    )
+                    _persist_seed_history(db, session_id, seed_rows)
+                    persisted_history = db.get_messages_as_conversation(
+                        session_id,
+                        include_row_ids=True,
+                    )
+                    frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                    raw_tokens, _ = selection.count_messages_tokens(persisted_history)
+                    effective_budget = min(eng.threshold_tokens, eng.context_length)
+                    self.assertLess(
+                        raw_tokens,
+                        effective_budget,
+                        "gate:manual_precondition_within_window",
+                    )
+
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    observe_compress = _make_signature_preserving_compress_observer(
+                        eng.compress,
+                        compress_calls,
+                    )
+                    aux_calls, stub_aux = _make_aux_llm_stub(
+                        f"手動要約 ({focus_marker}): 認証セッションの中間記録を要約済み。"
+                    )
+                    manual_request = agent_manual_comp.parse_compress_args(focus_marker)
+                    prev_session_id = agent.session_id
+
+                    with (
+                        mock.patch.object(eng, "compress", new=observe_compress),
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as stock_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        manual_result = _invoke_compress_now(
+                            agent_manual_comp.compress_now,
+                            agent=agent,
+                            conversation_history=persisted_history,
+                            request=manual_request,
+                            task_id=session_id,
+                        )
+                        _apply_manual_compress_result(
+                            agent=agent,
+                            result=manual_result,
+                            prev_session_id=prev_session_id,
+                            conv_comp_mod=agent_conv_comp,
+                        )
+                        stock_calls = stock_spy.call_count
+
+                    db.close()
+                    db_closed = True
+                finally:
+                    if not db_closed:
+                        db.close()
+
+                self.assertEqual(stock_calls, 0, "gate:manual_stock_compress_zero")
+                self.assertEqual(
+                    manual_result.status,
+                    "compressed",
+                    "gate:manual_status_compressed",
+                )
+                self.assertIsInstance(
+                    manual_result.after_messages,
+                    list,
+                    "gate:manual_after_messages_list",
+                )
+                self.assertEqual(len(compress_calls), 1, "gate:manual_engine_compress_once")
+                self.assertTrue(compress_calls[0]["force"], "gate:manual_engine_compress_forced")
+                self.assertTrue(
+                    compress_calls[0]["returned_new_list"],
+                    "gate:manual_returned_new_list",
+                )
+                self.assertEqual(len(aux_calls), 1, "gate:manual_aux_called_once")
+                self.assertEqual(aux_calls[0]["task"], "compression", "gate:manual_aux_task")
+
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertIn(focus_marker, aux_flat, "gate:manual_focus_topic_in_aux_prompt")
+                self.assertIn("session_audit_note_00", aux_flat, "gate:manual_aux_has_non_protected")
+                for forbidden in (
+                    _REMOVABLE_SENTINEL,
+                    "AGENTS_ORIGINAL_RULE_MARKER",
+                    _PROTECTED_SPEC,
+                    _REVOCATION_TEXT,
+                    _FAILURE_EVIDENCE,
+                    tail_marker,
+                ):
+                    self.assertNotIn(
+                        forbidden,
+                        aux_flat,
+                        f"gate:manual_aux_excludes_{forbidden}",
+                    )
+
+                reopened_db = hermes_state.SessionDB(db_path)
+                try:
+                    reopened_full = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                    )
+                finally:
+                    reopened_db.close()
+
+                effective_out = manual_result.after_messages
+                out_tokens, _ = selection.count_messages_tokens(effective_out)
+                self.assertLess(out_tokens, raw_tokens, "gate:manual_fewer_tokens")
+                self.assertIn(
+                    "[HCC COMPACTED SUMMARY]",
+                    _flatten_rows(effective_out),
+                    "gate:manual_summary_marker_present",
+                )
+                self.assertIn(tail_marker, _flatten_rows(effective_out), "gate:manual_tail_intact")
+                self.assertEqual(
+                    _canonical_conversation_rows(effective_out[-2:]),
+                    _canonical_conversation_rows(frozen_persisted_stripped[-2:]),
+                    "gate:manual_current_tail_rows_verbatim",
+                )
+                self.assertEqual(
+                    _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                    frozen_persisted_stripped,
+                    "gate:manual_originals_retrievable_via_include_compacted",
+                )
+
+    def test_manual_compress_now_here_n_keeps_verbatim_tail_and_passes_only_head(
+        self,
+    ) -> None:
+        """Real compress_now with 'here 2' keeps the host's verbatim tail unmodified and passes only head to engine.compress."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "ck_manual_here_n_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            captured_engine_inputs: list[list[dict[str, Any]]] = []
+            captured_engine_forces: list[bool] = []
+            verbatim_tail_turns = [
+                {"role": "user", "content": "VERBATIM_TAIL_TURN_1_USER: 直前ターン1の質問。"},
+                {"role": "assistant", "content": "VERBATIM_TAIL_TURN_1_ASST: 直前ターン1の応答。"},
+                {"role": "user", "content": "VERBATIM_TAIL_TURN_2_USER: 最終ターン2の質問。"},
+                {"role": "assistant", "content": "VERBATIM_TAIL_TURN_2_ASST: 最終ターン2の応答。"},
+            ]
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                seed_rows = self._build_manual_in_window_seed_history(
+                    eng,
+                    extra_tail_turns=verbatim_tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                raw_tokens, _ = selection.count_messages_tokens(persisted_history)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+
+                orig_compress = eng.compress
+                orig_sig = inspect.signature(orig_compress)
+
+                def _capture_head_compress(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                    bound = orig_sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    in_msgs = bound.arguments.get("messages")
+                    captured_engine_inputs.append(copy.deepcopy(in_msgs))
+                    captured_engine_forces.append(bool(bound.arguments.get("force", False)))
+                    return orig_compress(*args, **kwargs)
+
+                _capture_head_compress.__signature__ = orig_sig  # type: ignore[attr-defined]
+                _capture_head_compress.__wrapped__ = orig_compress  # type: ignore[attr-defined]
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "here N ヘッド要約: 先頭側の非保護中間記録を要約済み。"
+                )
+                manual_request = agent_manual_comp.parse_compress_args("here 2")
+                prev_session_id = agent.session_id
+
+                with (
+                    mock.patch.object(eng, "compress", new=_capture_head_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=persisted_history,
+                        request=manual_request,
+                        task_id=session_id,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_session_id,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            self.assertEqual(stock_calls, 0, "gate:here_n_stock_compress_zero")
+            self.assertEqual(
+                manual_result.status,
+                "compressed",
+                "gate:here_n_status_compressed",
+            )
+            self.assertIsInstance(
+                manual_result.after_messages,
+                list,
+                "gate:here_n_after_messages_list",
+            )
+            self.assertEqual(len(captured_engine_inputs), 1, "gate:here_n_engine_compress_once")
+            self.assertTrue(captured_engine_forces[0], "gate:here_n_engine_compress_forced")
+            self.assertEqual(len(aux_calls), 1, "gate:here_n_aux_called_once")
+
+            head_received = captured_engine_inputs[0]
+            self.assertLess(
+                len(head_received),
+                len(frozen_persisted_stripped),
+                "gate:here_n_engine_received_only_head",
+            )
+            tail_split_len = len(frozen_persisted_stripped) - len(head_received)
+            self.assertGreaterEqual(tail_split_len, 2, "gate:here_n_tail_at_least_two_rows")
+            expected_verbatim_tail = frozen_persisted_stripped[len(head_received) :]
+
+            head_flat = _flatten_rows(head_received)
+            self.assertNotIn("VERBATIM_TAIL_TURN_2_USER", head_flat, "gate:here_n_tail_excluded_from_head_u2")
+            self.assertNotIn("VERBATIM_TAIL_TURN_2_ASST", head_flat, "gate:here_n_tail_excluded_from_head_a2")
+            aux_flat = _flatten_rows(aux_calls[0]["messages"])
+            self.assertNotIn("VERBATIM_TAIL_TURN_2_USER", aux_flat, "gate:here_n_tail_excluded_from_aux")
+            self.assertNotIn(_REMOVABLE_SENTINEL, aux_flat, "gate:here_n_aux_excludes_removable")
+            self.assertNotIn("AGENTS_ORIGINAL_RULE_MARKER", aux_flat, "gate:here_n_aux_excludes_guidance")
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            effective_out = manual_result.after_messages
+            out_tokens, _ = selection.count_messages_tokens(effective_out)
+            self.assertLess(out_tokens, raw_tokens, "gate:here_n_fewer_tokens")
+            self.assertIn("[HCC COMPACTED SUMMARY]", _flatten_rows(effective_out))
+            self.assertEqual(
+                _canonical_conversation_rows(effective_out[-tail_split_len:]),
+                _canonical_conversation_rows(expected_verbatim_tail),
+                "gate:here_n_verbatim_tail_preserved_in_output",
+            )
+            self.assertEqual(
+                _canonical_conversation_rows(reopened_active[-tail_split_len:]),
+                _canonical_conversation_rows(expected_verbatim_tail),
+                "gate:here_n_verbatim_tail_preserved_in_db",
+            )
+            self._assert_originals_ordered_subsequence(
+                frozen_persisted_stripped,
+                _strip_row_id(reopened_full),
+                manual_result.after_messages,
+                gate_name="gate:here_n_originals_retrievable_via_include_compacted_ordered",
+            )
+
+    def test_manual_compress_now_aux_failure_mechanical_reduction_no_stock(self) -> None:
+        """Real compress_now within window with aux RuntimeError falls back to mechanical reduction with stock 0 and preserves originals & tail."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "ck_manual_aux_fail_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            tail_marker = "MANUAL_AUX_FAIL_TAIL_99"
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                seed_rows = self._build_manual_in_window_seed_history(
+                    eng,
+                    extra_tail_turns=[
+                        {"role": "user", "content": f"{tail_marker}: 次に何をする？"},
+                        {"role": "assistant", "content": "Bの調査を進めます。"},
+                    ],
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(
+                    session_id,
+                    include_row_ids=True,
+                )
+                frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                raw_tokens, _ = selection.count_messages_tokens(persisted_history)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, fail_aux = _make_failing_aux_llm_stub()
+                manual_request = agent_manual_comp.parse_compress_args("")
+                prev_session_id = agent.session_id
+
+                with (
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=fail_aux,
+                    ),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=persisted_history,
+                        request=manual_request,
+                        task_id=session_id,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_session_id,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            self.assertEqual(stock_calls, 0, "gate:manual_aux_fail_stock_zero")
+            self.assertEqual(
+                manual_result.status,
+                "compressed",
+                "gate:manual_aux_fail_status_compressed",
+            )
+            self.assertIsInstance(
+                manual_result.after_messages,
+                list,
+                "gate:manual_aux_fail_after_messages_list",
+            )
+            self.assertEqual(len(aux_calls), 1, "gate:manual_aux_fail_aux_attempted_once")
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+
+            effective_out = manual_result.after_messages
+            out_tokens, _ = selection.count_messages_tokens(effective_out)
+            self.assertLess(out_tokens, raw_tokens, "gate:manual_aux_fail_mechanical_reduction")
+            self.assertNotIn("[HCC COMPACTED SUMMARY]", _flatten_rows(effective_out))
+            self.assertNotIn(_REMOVABLE_SENTINEL, _flatten_rows(effective_out))
+            self.assertIn(tail_marker, _flatten_rows(effective_out))
+            self.assertIn(_REVOCATION_TEXT, _flatten_rows(effective_out))
+            self.assertIn(_FAILURE_EVIDENCE, _flatten_rows(effective_out))
+            self.assertEqual(
+                _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                frozen_persisted_stripped,
+                "gate:manual_aux_fail_originals_retrievable",
+            )
+
+    def test_m3_x1_large_current_turn_fits_window_not_threshold(self) -> None:
+        """Automatic over-window fallback with large current turn: overhead ~1.5k, current turn ~57k, window 64k, threshold 54.4k commits window-fitting aux result, proceeds through run_preflight_gate to stub provider call, and defers cleanly on next latched turn."""
+        import selection
+
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+            from agent import turn_preflight_gate as agent_turn_preflight_gate
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+            _assert_hermes_module_identity(agent_turn_preflight_gate, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cm_m3_o1_large_turn_session_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = _build_x1_seed_history(
+                    removable_repeats=200,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                    retained_turns=12,
+                    retained_words_per_turn=150,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                frozen_persisted = copy.deepcopy(persisted_history)
+                large_user_text = "DIAG_LARGE_PASTE " + ("paste_word " * 20700)
+                turn_messages = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": large_user_text}
+                ]
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                active_system_prompt = agent._build_system_prompt(_SYSTEM_PROMPT)
+                msg_tokens, _ = selection.count_messages_tokens(turn_messages)
+                pre_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    turn_messages,
+                    active_system_prompt,
+                )
+                overhead_tokens = max(0, pre_request_tokens - msg_tokens)
+                user_only_tokens, _ = selection.count_messages_tokens(
+                    [{"role": "user", "content": large_user_text}]
+                )
+                self.assertGreater(
+                    pre_request_tokens,
+                    eng.context_length,
+                    "gate:m3_o1_precondition_over_window",
+                )
+                self.assertGreater(
+                    user_only_tokens + overhead_tokens,
+                    eng.threshold_tokens,
+                    "gate:m3_o1_precondition_current_turn_exceeds_threshold",
+                )
+                self.assertLessEqual(
+                    user_only_tokens + overhead_tokens,
+                    eng.context_length,
+                    "gate:m3_o1_precondition_current_turn_fits_window",
+                )
+
+                stub_summary_text = "M3 O1 要約: 非保護の中間記録を要約済み。"
+                aux_calls, stub_aux = _make_aux_llm_stub(stub_summary_text)
+                preflight_compress_calls: list[dict[str, Any]] = []
+                observe_preflight_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    preflight_compress_calls,
+                )
+                raised_timeout = False
+                outcome: Any = None
+                with (
+                    mock.patch.object(eng, "compress", new=observe_preflight_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_messages,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=active_system_prompt,
+                            conversation_history=persisted_history,
+                            current_turn_user_idx=len(turn_messages) - 1,
+                            user_message=large_user_text,
+                            effective_task_id="cm_m3_o1_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                    stock_calls = stock_spy.call_count
+
+                self.assertFalse(raised_timeout, "gate:m3_o1_no_hard_stop_timeout")
+                self.assertIsNotNone(outcome, "gate:m3_o1_outcome_present")
+                assert outcome is not None
+                self.assertEqual(stock_calls, 0, "gate:m3_o1_stock_zero")
+                passes_run = len(preflight_compress_calls)
+                max_preflight_passes = max(
+                    1,
+                    int(getattr(agent, "max_compression_attempts", 3) or 3),
+                )
+                self.assertEqual(
+                    len(aux_calls),
+                    passes_run,
+                    "gate:m3_o1_aux_calls_equal_host_passes",
+                )
+                self.assertLessEqual(
+                    passes_run,
+                    max_preflight_passes,
+                    "gate:m3_o1_aux_calls_equal_host_passes",
+                )
+                summary_rows = [
+                    r
+                    for r in outcome.messages
+                    if isinstance(r.get("content"), str)
+                    and "[HCC COMPACTED SUMMARY]" in r["content"]
+                ]
+                self.assertEqual(
+                    len(summary_rows),
+                    1,
+                    "gate:m3_o1_single_summary_row_from_stub_aux",
+                )
+                summary_row_text = str(summary_rows[0].get("content", ""))
+                self.assertIn(
+                    stub_summary_text,
+                    summary_row_text,
+                    "gate:m3_o1_single_summary_row_from_stub_aux",
+                )
+                self.assertEqual(
+                    summary_row_text.count(stub_summary_text),
+                    1,
+                    "gate:m3_o1_single_summary_row_from_stub_aux",
+                )
+                self.assertEqual(
+                    summary_row_text.count("[HCC COMPACTED SUMMARY]"),
+                    1,
+                    "gate:m3_o1_single_summary_row_from_stub_aux",
+                )
+                # Pinned host run_turn_start_compaction sets outcome.blocked=True after the
+                # follow-up pass reports insufficient progress; blocked only suppresses further
+                # proactive preflight passes (agent/turn_preflight.py L103-104).
+                self.assertIs(
+                    outcome.blocked,
+                    True,
+                    "gate:m3_o1_host_blocked_after_window_fit",
+                )
+                self.assertTrue(outcome.compressed, "gate:m3_o1_committed")
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:m3_o1_latch_engaged",
+                )
+
+                post_sys = outcome.active_system_prompt or active_system_prompt
+                post_request_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    outcome.messages,
+                    post_sys,
+                )
+                self.assertLessEqual(
+                    post_request_tokens,
+                    eng.context_length,
+                    "gate:m3_o1_post_commit_fits_window",
+                )
+                self.assertGreaterEqual(
+                    post_request_tokens,
+                    eng.threshold_tokens,
+                    "gate:m3_o1_post_commit_ge_threshold",
+                )
+                self.assertLess(
+                    post_request_tokens,
+                    pre_request_tokens,
+                    "gate:m3_o1_post_commit_shorter_than_input",
+                )
+                self.assertEqual(
+                    outcome.messages[-1].get("content"),
+                    large_user_text,
+                    "gate:m3_o1_current_turn_user_tail",
+                )
+
+                # Prove through pinned run_preflight_gate + request assembly that the turn
+                # proceeds to the provider call even with outcome.blocked=True and post >= threshold.
+                gate_compress_calls: list[dict[str, Any]] = []
+                observe_gate_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    gate_compress_calls,
+                )
+                agent._request_pressure_anchored = False
+                with (
+                    mock.patch.object(eng, "compress", new=observe_gate_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as gate_stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    verdict = agent_turn_preflight_gate.run_preflight_gate(
+                        agent,
+                        request_pressure_tokens=post_request_tokens,
+                        _moa_prepared_request=None,
+                        pending_moa_prepared_request=None,
+                        messages=outcome.messages,
+                        system_message=_SYSTEM_PROMPT,
+                        user_message=large_user_text,
+                        active_system_prompt=post_sys,
+                        conversation_history=outcome.conversation_history,
+                        api_call_count=1,
+                        compression_attempts=0,
+                        max_compression_attempts=3,
+                        effective_task_id="cm_m3_o1_preflight_gate",
+                        final_response=None,
+                        failed=False,
+                        _turn_exit_reason=None,
+                        _compression_timeout_exhausted=False,
+                        _preflight_compression_blocked=outcome.blocked,
+                        _provider_overflow_recovery_pending=False,
+                        _last_preflight_pressure=None,
+                    )
+                    gate_stock_calls = gate_stock_spy.call_count
+
+                self.assertEqual(
+                    verdict.action,
+                    "fallthrough",
+                    "gate:m3_o1_preflight_gate_proceeds_to_provider",
+                )
+                self.assertFalse(verdict.failed, "gate:m3_o1_preflight_gate_not_failed")
+                self.assertIsNone(verdict.result, "gate:m3_o1_preflight_gate_no_abort_result")
+                self.assertEqual(
+                    verdict.compression_attempts,
+                    0,
+                    "gate:m3_o1_preflight_gate_no_recompaction",
+                )
+                self.assertEqual(len(gate_compress_calls), 0, "gate:m3_o1_gate_compress_zero")
+                self.assertEqual(gate_stock_calls, 0, "gate:m3_o1_gate_stock_zero")
+
+                transport = _SyntheticChatCompletionsTransport()
+                wire_api, _, _ = _assemble_and_capture_chat_messages(
+                    agent,
+                    verdict.messages,
+                    current_turn_user_idx=len(verdict.messages) - 1,
+                    active_system_prompt=verdict.active_system_prompt or post_sys,
+                    transport=transport,
+                    api_request_id="cm_m3_o1_req_1",
+                    effective_task_id="cm_m3_o1_task_1",
+                    turn_id="cm_m3_o1_turn_1",
+                )
+                self.assertEqual(
+                    len(transport.captured_messages),
+                    1,
+                    "gate:m3_o1_reached_provider_transport",
+                )
+                # Pinned host request assembly/payload build strips trailing whitespace from
+                # user message wire content; compare full equality against rstrip().
+                self.assertEqual(
+                    wire_api[-1].get("content"),
+                    large_user_text.rstrip(),
+                    "gate:m3_o1_wire_carries_current_turn",
+                )
+
+                # Next turn while latch is still set defers cleanly, with no re-compaction loop.
+                next_user = "次の確認事項は？"
+                turn2 = copy.deepcopy(outcome.messages) + [
+                    {"role": "assistant", "content": "了解しました。"},
+                    {"role": "user", "content": next_user},
+                ]
+                _admit_agent_turn(agent, admission_ts=time.time())
+                turn2_compress_calls: list[dict[str, Any]] = []
+                observe_t2 = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    turn2_compress_calls,
+                )
+                with (
+                    mock.patch.object(eng, "compress", new=observe_t2),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as t2_stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    outcome2 = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn2,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=post_sys,
+                        conversation_history=outcome.conversation_history,
+                        current_turn_user_idx=len(turn2) - 1,
+                        user_message=next_user,
+                        effective_task_id="cm_m3_o1_task_2",
+                    )
+                    t2_stock_calls = t2_stock_spy.call_count
+
+                self.assertEqual(
+                    len(turn2_compress_calls),
+                    0,
+                    "gate:m3_o1_next_turn_latched_defers_no_loop",
+                )
+                self.assertEqual(t2_stock_calls, 0, "gate:m3_o1_next_turn_stock_zero")
+                self.assertIs(
+                    outcome2.compressed,
+                    False,
+                    "gate:m3_o1_next_turn_not_compressed",
+                )
+                self.assertIs(
+                    eng.awaiting_real_usage_after_compression,
+                    True,
+                    "gate:m3_o1_next_turn_latch_retained",
+                )
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+            reopened_db = hermes_state.SessionDB(db_path)
+            try:
+                reopened_full = reopened_db.get_messages_as_conversation(
+                    session_id,
+                    include_compacted=True,
+                )
+            finally:
+                reopened_db.close()
+            self.assertEqual(
+                reopened_full[: len(frozen_persisted)],
+                frozen_persisted,
+                "gate:m3_o1_originals_retrievable",
+            )
+
+    def test_m3_x1_direct_commit_between_threshold_and_window(self) -> None:
+        """Compiled rows between threshold and window try aux first (landing < threshold when aux works); with failing aux, window-fitting compiled rows commit, host marks blocked=True, turn proceeds through run_preflight_gate to provider call, and next latched turn defers cleanly."""
+        import selection
+
+        for aux_fail in (False, True):
+            case_label = "aux_fail" if aux_fail else "aux_ok"
+            # Per-subtest HERMES_HOME pattern (source:
+            # tests/test_manual_real_session.py::test_real_session_compress_now_empty_here_2_and_focus_topic):
+            # hermes_state.SessionDB only opens a profile's state.db.
+            variant_hermes_home = self.root / f"hermes_home_{case_label}"
+            with (
+                self.subTest(case=case_label),
+                mock.patch.dict(os.environ, self._isolated_env(variant_hermes_home)),
+            ):
+                variant_hermes_home.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(variant_hermes_home)
+                hermes_src = _require_isolated_offline_host_env()
+                import hermes_state
+                from agent import auxiliary_client as agent_auxiliary_client
+                from agent import context_engine as agent_context_engine
+                from agent import turn_context as agent_turn_context
+                from agent import turn_context_compaction as agent_turn_context_compaction
+                from agent import turn_preflight_gate as agent_turn_preflight_gate
+
+                _assert_hermes_module_identity(hermes_state, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_context_engine, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+                _assert_hermes_module_identity(agent_turn_preflight_gate, hermes_src)
+
+                _write_config(
+                    variant_hermes_home,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+
+                db_path = variant_hermes_home / "state.db"
+                session_id = f"cm_m3_n2_between_{case_label}_1"
+                db = hermes_state.SessionDB(db_path)
+                db_closed = False
+                try:
+                    db.create_session(session_id, "cli")
+                    agent = _build_isolated_agent(
+                        variant_hermes_home,
+                        self.work_cwd,
+                        session_db=db,
+                        session_id=session_id,
+                    )
+                    eng = agent.context_compressor
+                    self.assertEqual(eng.name, "hermes-context-compiler")
+                    self.assertIsNotNone(eng._stock)
+
+                    effective_budget = min(eng.threshold_tokens, eng.context_length)
+                    ctx = eng.context_length
+                    protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                    protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                    preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                    tail_turns = max(12, protect_first + protect_last + 6)
+
+                    seed_rows = _build_x1_seed_history(
+                        removable_repeats=1800,
+                        preamble_turns=preamble_turns,
+                        tail_turns=tail_turns,
+                        retained_turns=12,
+                        retained_words_per_turn=150,
+                    )
+                    _persist_seed_history(db, session_id, seed_rows)
+                    persisted_history = db.get_messages_as_conversation(session_id)
+                    frozen_persisted = copy.deepcopy(persisted_history)
+                    turn_messages = copy.deepcopy(persisted_history) + [
+                        {"role": "user", "content": _USER_MESSAGE}
+                    ]
+
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    msg_tokens, _ = selection.count_messages_tokens(turn_messages)
+                    pre_compile = selection.compile_for_budget(
+                        turn_messages,
+                        window=effective_budget,
+                        allow_restart_hint=False,
+                    )
+                    self.assertEqual(
+                        pre_compile.status,
+                        "fit_changed",
+                        f"gate:m3_n2_{case_label}_precondition_fit_changed",
+                    )
+                    self.assertIsNotNone(pre_compile.rows)
+                    assert pre_compile.rows is not None
+
+                    # Calibrate synthetic system overhead so compiled + overhead lands strictly
+                    # between threshold_tokens and context_length while overhead < threshold_tokens.
+                    lo = ctx - pre_compile.tokens - 3000
+                    hi = ctx - pre_compile.tokens - 500
+
+                    def _measure_overhead(blocks: int) -> tuple[str, str, int]:
+                        sm = _build_synthetic_overhead_system_prompt(_SYSTEM_PROMPT, blocks)
+                        active = agent._build_system_prompt(sm)
+                        ovh = (
+                            agent_turn_context._preflight_request_tokens(
+                                agent,
+                                turn_messages,
+                                active,
+                            )
+                            - msg_tokens
+                        )
+                        return sm, active, ovh
+
+                    _, _, o10 = _measure_overhead(10)
+                    _, _, o110 = _measure_overhead(110)
+                    per_block = max(1.0, (o110 - o10) / 100.0)
+                    target_ovh = (lo + hi) // 2
+                    blocks = max(1, int(10 + (target_ovh - o10) / per_block))
+                    system_message, active_system_prompt, overhead = _measure_overhead(blocks)
+                    for _ in range(12):
+                        if lo <= overhead <= hi:
+                            break
+                        blocks = max(1, int(blocks + (target_ovh - overhead) / per_block))
+                        system_message, active_system_prompt, overhead = _measure_overhead(blocks)
+
+                    self.assertTrue(
+                        lo <= overhead <= hi,
+                        f"gate:m3_n2_{case_label}_overhead_calibrated ({overhead} not in [{lo}, {hi}])",
+                    )
+                    self.assertLess(
+                        overhead,
+                        effective_budget,
+                        f"gate:m3_n2_{case_label}_overhead_below_threshold",
+                    )
+                    self.assertGreaterEqual(
+                        pre_compile.tokens + overhead,
+                        effective_budget,
+                        f"gate:m3_n2_{case_label}_compiled_plus_ovh_ge_threshold",
+                    )
+                    self.assertLessEqual(
+                        pre_compile.tokens + overhead,
+                        ctx,
+                        f"gate:m3_n2_{case_label}_compiled_plus_ovh_le_window",
+                    )
+                    pre_request_tokens = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        turn_messages,
+                        active_system_prompt,
+                    )
+                    self.assertGreater(
+                        pre_request_tokens,
+                        ctx,
+                        f"gate:m3_n2_{case_label}_raw_request_over_window",
+                    )
+
+                    if aux_fail:
+                        aux_calls, stub_aux = _make_failing_aux_llm_stub(
+                            RuntimeError("m3 n2 synthetic aux failure")
+                        )
+                    else:
+                        aux_calls, stub_aux = _make_aux_llm_stub(
+                            "M3 N2 補助要約: 非保護の中間履歴を要約済み。"
+                        )
+
+                    raised_timeout = False
+                    outcome: Any = None
+                    with (
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as stock_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        try:
+                            outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                                agent,
+                                messages=turn_messages,
+                                system_message=system_message,
+                                active_system_prompt=active_system_prompt,
+                                conversation_history=persisted_history,
+                                current_turn_user_idx=len(turn_messages) - 1,
+                                user_message=_USER_MESSAGE,
+                                effective_task_id=f"cm_m3_n2_{case_label}_task_1",
+                            )
+                        except agent_turn_context.PreflightCompressionTimedOut:
+                            raised_timeout = True
+                        stock_calls = stock_spy.call_count
+
+                    self.assertFalse(raised_timeout, f"gate:m3_n2_{case_label}_no_timeout")
+                    self.assertIsNotNone(outcome, f"gate:m3_n2_{case_label}_outcome_present")
+                    assert outcome is not None
+                    self.assertEqual(stock_calls, 0, f"gate:m3_n2_{case_label}_stock_zero")
+                    self.assertEqual(len(aux_calls), 1, f"gate:m3_n2_{case_label}_aux_tried_once")
+                    self.assertTrue(outcome.compressed, f"gate:m3_n2_{case_label}_committed")
+                    self.assertIs(
+                        eng.awaiting_real_usage_after_compression,
+                        True,
+                        f"gate:m3_n2_{case_label}_latch_engaged",
+                    )
+
+                    post_sys = outcome.active_system_prompt or active_system_prompt
+                    post_request_tokens = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        outcome.messages,
+                        post_sys,
+                    )
+                    self.assertLessEqual(
+                        post_request_tokens,
+                        ctx,
+                        f"gate:m3_n2_{case_label}_post_commit_fits_window",
+                    )
+                    self.assertLess(
+                        post_request_tokens,
+                        pre_request_tokens,
+                        f"gate:m3_n2_{case_label}_post_commit_shorter",
+                    )
+                    self.assertNotIn(
+                        _REMOVABLE_SENTINEL,
+                        _flatten_rows(outcome.messages),
+                        f"gate:m3_n2_{case_label}_removable_trimmed",
+                    )
+
+                    if not aux_fail:
+                        self.assertLess(
+                            post_request_tokens,
+                            eng.threshold_tokens,
+                            "gate:m3_n2_aux_ok_lands_below_threshold",
+                        )
+                        self.assertFalse(
+                            outcome.blocked,
+                            "gate:m3_n2_aux_ok_not_blocked",
+                        )
+                        self.assertIn(
+                            "[HCC COMPACTED SUMMARY]",
+                            _flatten_rows(outcome.messages),
+                            "gate:m3_n2_aux_ok_summary_present",
+                        )
+                    else:
+                        self.assertGreaterEqual(
+                            post_request_tokens,
+                            eng.threshold_tokens,
+                            "gate:m3_n2_aux_fail_between_threshold_and_window",
+                        )
+                        self.assertTrue(
+                            outcome.blocked,
+                            "gate:m3_n2_aux_fail_host_marks_blocked",
+                        )
+                        self.assertNotIn(
+                            "[HCC COMPACTED SUMMARY]",
+                            _flatten_rows(outcome.messages),
+                            "gate:m3_n2_aux_fail_compiled_rows_no_summary",
+                        )
+                        self.assertEqual(
+                            len(outcome.messages),
+                            len(pre_compile.rows),
+                            "gate:m3_n2_aux_fail_commits_compiled_rows_no_mechanical_drop",
+                        )
+
+                    # Prove through pinned run_preflight_gate + request assembly that the
+                    # turn proceeds to the provider call.
+                    gate_compress_calls: list[dict[str, Any]] = []
+                    observe_gate = _make_signature_preserving_compress_observer(
+                        eng.compress,
+                        gate_compress_calls,
+                    )
+                    agent._request_pressure_anchored = False
+                    with (
+                        mock.patch.object(eng, "compress", new=observe_gate),
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as gate_stock_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        verdict = agent_turn_preflight_gate.run_preflight_gate(
+                            agent,
+                            request_pressure_tokens=post_request_tokens,
+                            _moa_prepared_request=None,
+                            pending_moa_prepared_request=None,
+                            messages=outcome.messages,
+                            system_message=system_message,
+                            user_message=_USER_MESSAGE,
+                            active_system_prompt=post_sys,
+                            conversation_history=outcome.conversation_history,
+                            api_call_count=1,
+                            compression_attempts=0,
+                            max_compression_attempts=3,
+                            effective_task_id=f"cm_m3_n2_{case_label}_gate",
+                            final_response=None,
+                            failed=False,
+                            _turn_exit_reason=None,
+                            _compression_timeout_exhausted=False,
+                            _preflight_compression_blocked=outcome.blocked,
+                            _provider_overflow_recovery_pending=False,
+                            _last_preflight_pressure=None,
+                        )
+                        gate_stock_calls = gate_stock_spy.call_count
+
+                    self.assertEqual(
+                        verdict.action,
+                        "fallthrough",
+                        f"gate:m3_n2_{case_label}_preflight_gate_proceeds_to_provider",
+                    )
+                    self.assertFalse(
+                        verdict.failed,
+                        f"gate:m3_n2_{case_label}_preflight_gate_not_failed",
+                    )
+                    self.assertEqual(
+                        verdict.compression_attempts,
+                        0,
+                        f"gate:m3_n2_{case_label}_preflight_gate_no_recompaction",
+                    )
+                    self.assertEqual(
+                        len(gate_compress_calls),
+                        0,
+                        f"gate:m3_n2_{case_label}_gate_compress_zero",
+                    )
+                    self.assertEqual(
+                        gate_stock_calls,
+                        0,
+                        f"gate:m3_n2_{case_label}_gate_stock_zero",
+                    )
+
+                    transport = _SyntheticChatCompletionsTransport()
+                    _assemble_and_capture_chat_messages(
+                        agent,
+                        verdict.messages,
+                        current_turn_user_idx=len(verdict.messages) - 1,
+                        active_system_prompt=verdict.active_system_prompt or post_sys,
+                        transport=transport,
+                        api_request_id=f"cm_m3_n2_{case_label}_req_1",
+                        effective_task_id=f"cm_m3_n2_{case_label}_task_1",
+                        turn_id=f"cm_m3_n2_{case_label}_turn_1",
+                    )
+                    self.assertEqual(
+                        len(transport.captured_messages),
+                        1,
+                        f"gate:m3_n2_{case_label}_reached_provider_transport",
+                    )
+
+                    # Next turn while latched defers cleanly, with no re-compaction loop.
+                    next_user = "M3_N2_NEXT_TURN " + ("followup_pad " * 4000)
+                    turn2 = copy.deepcopy(outcome.messages) + [
+                        {"role": "assistant", "content": "了解しました。"},
+                        {"role": "user", "content": next_user},
+                    ]
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    turn2_est = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        turn2,
+                        post_sys,
+                    )
+                    self.assertGreaterEqual(
+                        turn2_est,
+                        eng.threshold_tokens,
+                        f"gate:m3_n2_{case_label}_next_turn_ge_threshold",
+                    )
+                    turn2_compress_calls: list[dict[str, Any]] = []
+                    observe_t2 = _make_signature_preserving_compress_observer(
+                        eng.compress,
+                        turn2_compress_calls,
+                    )
+                    with (
+                        mock.patch.object(eng, "compress", new=observe_t2),
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as t2_stock_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        outcome2 = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn2,
+                            system_message=system_message,
+                            active_system_prompt=post_sys,
+                            conversation_history=outcome.conversation_history,
+                            current_turn_user_idx=len(turn2) - 1,
+                            user_message=next_user,
+                            effective_task_id=f"cm_m3_n2_{case_label}_task_2",
+                        )
+                        t2_stock_calls = t2_stock_spy.call_count
+
+                    self.assertEqual(
+                        len(turn2_compress_calls),
+                        0,
+                        f"gate:m3_n2_{case_label}_next_turn_latched_defers",
+                    )
+                    self.assertEqual(t2_stock_calls, 0, f"gate:m3_n2_{case_label}_next_turn_stock_zero")
+                    self.assertIs(
+                        outcome2.compressed,
+                        False,
+                        f"gate:m3_n2_{case_label}_next_turn_not_compressed",
+                    )
+                    self.assertIs(
+                        eng.awaiting_real_usage_after_compression,
+                        True,
+                        f"gate:m3_n2_{case_label}_next_turn_latch_retained",
+                    )
+
+                    db.close()
+                    db_closed = True
+                finally:
+                    if not db_closed:
+                        db.close()
+
+                reopened_db = hermes_state.SessionDB(db_path)
+                try:
+                    reopened_full = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                    )
+                finally:
+                    reopened_db.close()
+                self.assertEqual(
+                    reopened_full[: len(frozen_persisted)],
+                    frozen_persisted,
+                    f"gate:m3_n2_{case_label}_originals_retrievable",
+                )
+
+    def test_cm_r1_x2_reasoning_host_rough_progress_through_recover_from_overflow(
+        self,
+    ) -> None:
+        """Provider-overflow (bypass_cooldown=True) progress check must measure host-rough tokens so reasoning-heavy transcripts with >=10% engine cut but <5% host cut fall through to aux instead of compression_exhausted; plain ~12.6% cut still takes direct commit with aux 0."""
+        import selection
+
+        cases = (
+            ("reasoning_ratio_2p2_cut_10p7pct", 20000, 135, 85, True),
+            ("plain_cut_12p6pct_control", 50000, 400, 0, False),
+        )
+        for case_label, target_tokens, removable_repeats, reasoning_words, expect_aux in cases:
+            # Per-subtest HERMES_HOME pattern (source:
+            # tests/test_manual_real_session.py::test_real_session_compress_now_empty_here_2_and_focus_topic):
+            # hermes_state.SessionDB only opens a profile's state.db.
+            variant_hermes_home = self.root / f"hermes_home_{case_label}"
+            with (
+                self.subTest(case=case_label),
+                mock.patch.dict(os.environ, self._isolated_env(variant_hermes_home)),
+            ):
+                variant_hermes_home.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(variant_hermes_home)
+                hermes_src = _require_isolated_offline_host_env()
+                import hermes_state
+                from agent import auxiliary_client as agent_auxiliary_client
+                from agent import context_engine as agent_context_engine
+                from agent import error_classifier as agent_error_classifier
+                from agent import model_metadata as agent_model_metadata
+                from agent import turn_context as agent_turn_context
+                from agent import turn_overflow as agent_turn_overflow
+                from agent import turn_retry_state as agent_turn_retry_state
+
+                _assert_hermes_module_identity(hermes_state, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_context_engine, hermes_src)
+                _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context, hermes_src)
+                _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+                _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+                _write_config(
+                    variant_hermes_home,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+
+                db_path = variant_hermes_home / "state.db"
+                session_id = f"cm_r1_x2_{case_label}_1"
+                db = hermes_state.SessionDB(db_path)
+                db_closed = False
+                try:
+                    db.create_session(session_id, "cli")
+                    agent = _build_isolated_agent(
+                        variant_hermes_home,
+                        self.work_cwd,
+                        session_db=db,
+                        session_id=session_id,
+                    )
+                    eng = agent.context_compressor
+                    self.assertEqual(eng.name, "hermes-context-compiler")
+                    self.assertIsNotNone(eng._stock)
+
+                    effective_budget = min(eng.threshold_tokens, eng.context_length)
+                    protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                    protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                    preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                    tail_turns = max(12, protect_first + protect_last + 6)
+                    user_row = {"role": "user", "content": _USER_MESSAGE}
+
+                    def _build(words: int) -> list[dict[str, Any]]:
+                        return _build_x1_seed_history(
+                            removable_repeats=removable_repeats,
+                            preamble_turns=preamble_turns,
+                            tail_turns=tail_turns,
+                            retained_turns=24,
+                            retained_words_per_turn=words,
+                        )
+
+                    t_lo = selection.count_messages_tokens(_build(10) + [user_row])[0]
+                    t_hi = selection.count_messages_tokens(_build(110) + [user_row])[0]
+                    per_word = max(0.001, (t_hi - t_lo) / 100.0)
+                    words = max(1, int(round(10 + (target_tokens - t_lo) / per_word)))
+                    seed_rows = _build(words)
+
+                    reasoning_rows = 0
+                    if reasoning_words:
+                        for idx, row in enumerate(seed_rows):
+                            if row.get("role") == "assistant" and not row.get("tool_calls"):
+                                row["reasoning_content"] = (
+                                    f"推論メモ {idx:03d}: "
+                                    + ("reasoning_step_word " * reasoning_words)
+                                )
+                                reasoning_rows += 1
+
+                    append_params = inspect.signature(db.append_message).parameters
+                    for row in seed_rows:
+                        role = str(row["role"])
+                        content = str(row.get("content", ""))
+                        extra: dict[str, Any] = {}
+                        if "reasoning_content" in row and "reasoning_content" in append_params:
+                            extra["reasoning_content"] = row["reasoning_content"]
+                        if role == "tool":
+                            db.append_message(
+                                session_id,
+                                role,
+                                content,
+                                tool_name=row.get("name"),
+                                tool_call_id=row.get("tool_call_id"),
+                                **extra,
+                            )
+                        elif role == "assistant" and row.get("tool_calls"):
+                            db.append_message(
+                                session_id,
+                                role,
+                                content,
+                                tool_calls=row["tool_calls"],
+                                **extra,
+                            )
+                        else:
+                            db.append_message(session_id, role, content, **extra)
+
+                    persisted_history = db.get_messages_as_conversation(session_id)
+                    self.assertEqual(
+                        len(persisted_history),
+                        len(seed_rows),
+                        f"gate:cm_r1_{case_label}_db_roundtrip_count",
+                    )
+                    if reasoning_words:
+                        persisted_reasoning = sum(
+                            1 for r in persisted_history if r.get("reasoning_content")
+                        )
+                        if persisted_reasoning < reasoning_rows:
+                            for live, src in zip(persisted_history, seed_rows):
+                                if "reasoning_content" in src and not live.get("reasoning_content"):
+                                    live["reasoning_content"] = src["reasoning_content"]
+
+                    frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                    turn_messages = copy.deepcopy(persisted_history) + [dict(user_row)]
+                    rows_before = len(turn_messages)
+                    raw_tokens_before, _ = selection.count_messages_tokens(turn_messages)
+                    host_tokens_before = agent_model_metadata.estimate_messages_tokens_rough(
+                        turn_messages
+                    )
+
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    approx_tokens_before = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        turn_messages,
+                        _SYSTEM_PROMPT,
+                    )
+                    self.assertLessEqual(
+                        approx_tokens_before,
+                        eng.context_length,
+                        f"gate:cm_r1_{case_label}_approx_within_window",
+                    )
+
+                    precompile = selection.compile_for_budget(
+                        turn_messages,
+                        window=effective_budget,
+                        allow_restart_hint=False,
+                    )
+                    self.assertEqual(
+                        precompile.status,
+                        "fit_changed",
+                        f"gate:cm_r1_{case_label}_precompile_fit_changed",
+                    )
+                    self.assertIsNotNone(precompile.rows)
+                    assert precompile.rows is not None
+                    self.assertEqual(
+                        len(precompile.rows),
+                        rows_before,
+                        f"gate:cm_r1_{case_label}_precompile_same_row_count",
+                    )
+                    host_compiled = agent_model_metadata.estimate_messages_tokens_rough(
+                        precompile.rows
+                    )
+                    self.assertLessEqual(
+                        precompile.tokens * 100,
+                        raw_tokens_before * 90,
+                        f"gate:cm_r1_{case_label}_precondition_engine_cut_ge_10pct",
+                    )
+                    if expect_aux:
+                        self.assertGreaterEqual(
+                            host_compiled * 100,
+                            host_tokens_before * 95,
+                            "gate:cm_r1_precondition_host_cut_lt_5pct",
+                        )
+                    else:
+                        self.assertLessEqual(
+                            host_compiled * 100,
+                            host_tokens_before * 90,
+                            "gate:cm_r1_control_precondition_host_cut_ge_10pct",
+                        )
+
+                    transport = _SyntheticChatCompletionsTransport()
+                    _, assembled, _ = _assemble_and_capture_chat_messages(
+                        agent,
+                        turn_messages,
+                        current_turn_user_idx=len(turn_messages) - 1,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        transport=transport,
+                        api_request_id=f"cm_r1_{case_label}_req_1",
+                        effective_task_id=f"cm_r1_{case_label}_task_1",
+                        turn_id=f"cm_r1_{case_label}_turn_1",
+                    )
+                    api_messages = copy.deepcopy(assembled.api_messages)
+
+                    error_msg = (
+                        f"This model's maximum context length is {eng.context_length} tokens. "
+                        f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                    )
+                    api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                    classified, used_host_classifier = _classify_overflow_error(
+                        agent_error_classifier,
+                        api_error,
+                        status_code=400,
+                    )
+                    self.assertTrue(
+                        used_host_classifier,
+                        f"gate:cm_r1_{case_label}_used_host_classifier",
+                    )
+                    retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+
+                    pos_args, kw_args = self._bind_recover_from_overflow_args(
+                        agent_turn_overflow.recover_from_overflow,
+                        {
+                            "agent": agent,
+                            "api_error": api_error,
+                            "classified": classified,
+                            "_retry": retry_state,
+                            "retry": retry_state,
+                            "status_code": 400,
+                            "error_msg": error_msg,
+                            "wrapped_output_cap_budget": None,
+                            "messages": turn_messages,
+                            "api_messages": api_messages,
+                            "system_message": _SYSTEM_PROMPT,
+                            "active_system_prompt": _SYSTEM_PROMPT,
+                            "conversation_history": persisted_history,
+                            "approx_tokens": approx_tokens_before,
+                            "compression_attempts": 0,
+                            "max_compression_attempts": 3,
+                            "api_call_count": 1,
+                            "effective_task_id": f"cm_r1_{case_label}_task_1",
+                        },
+                        gate_prefix=f"cm_r1_{case_label}",
+                    )
+                    if "wrapped_output_cap_budget" in kw_args:
+                        kw_args["wrapped_output_cap_budget"] = None
+
+                    aux_calls, stub_aux = _make_aux_llm_stub(
+                        "CM-R1 X2補助要約: 推論付き非保護履歴を要約済み。"
+                    )
+                    with (
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as stock_compress_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                        stock_compress_calls = stock_compress_spy.call_count
+
+                    db.close()
+                    db_closed = True
+                finally:
+                    if not db_closed:
+                        db.close()
+
+                verdict_action = getattr(verdict, "action", None)
+                verdict_messages = getattr(verdict, "messages", None)
+                verdict_result = getattr(verdict, "result", None)
+                result_has_failure_text = False
+                if isinstance(verdict_result, str):
+                    result_has_failure_text = bool(verdict_result.strip())
+                elif isinstance(verdict_result, dict):
+                    for key in ("final_response", "error", "message", "content"):
+                        val = verdict_result.get(key)
+                        if isinstance(val, str) and val.strip():
+                            result_has_failure_text = True
+                            break
+                elif verdict_result is not None:
+                    for key in ("final_response", "error", "message", "content"):
+                        val = getattr(verdict_result, key, None)
+                        if isinstance(val, str) and val.strip():
+                            result_has_failure_text = True
+                            break
+
+                self.assertEqual(
+                    stock_compress_calls,
+                    0,
+                    f"gate:cm_r1_{case_label}_stock_zero",
+                )
+                self.assertNotEqual(
+                    verdict_action,
+                    "return",
+                    "gate:x2_verdict_action_not_return",
+                )
+                self.assertFalse(
+                    result_has_failure_text,
+                    "gate:x2_verdict_result_no_failure_text",
+                )
+                self.assertIsInstance(verdict_messages, list)
+                assert isinstance(verdict_messages, list)
+                host_tokens_after = agent_model_metadata.estimate_messages_tokens_rough(
+                    verdict_messages
+                )
+                conversation_shrank_host = bool(
+                    len(verdict_messages) < rows_before
+                    or (host_tokens_after > 0 and host_tokens_after < host_tokens_before * 0.95)
+                )
+                self.assertTrue(
+                    conversation_shrank_host,
+                    "gate:x2_conversation_shrank",
+                )
+                if expect_aux:
+                    self.assertEqual(len(aux_calls), 1, "gate:cm_r1_aux_called_once")
+                    self.assertIn(
+                        "[HCC COMPACTED SUMMARY]",
+                        _flatten_rows(verdict_messages),
+                        "gate:cm_r1_summary_marker_present",
+                    )
+                else:
+                    self.assertEqual(len(aux_calls), 0, "gate:cm_r1_control_direct_commit_aux_zero")
+                    self.assertEqual(
+                        len(verdict_messages),
+                        rows_before,
+                        "gate:cm_r1_control_direct_commit_same_rows",
+                    )
+
+                reopened_db = hermes_state.SessionDB(db_path)
+                try:
+                    reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                    reopened_full = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                    )
+                finally:
+                    reopened_db.close()
+
+                self.assertEqual(
+                    _canonical_conversation_rows(reopened_active),
+                    _canonical_conversation_rows(verdict_messages),
+                    f"gate:cm_r1_{case_label}_db_active_matches_committed",
+                )
+                self.assertEqual(
+                    _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                    frozen_persisted_stripped,
+                    f"gate:cm_r1_{case_label}_originals_retrievable",
+                )
+
+    def test_cm_n1_stale_real_prompt_tokens_cleared_on_commit_no_spurious_preflight(
+        self,
+    ) -> None:
+        """Real reading 60,000 -> commit -> usage-less response -> last_real_prompt_tokens is 0 and pinned run_preflight_gate runs NO pre-API compaction pass."""
+        with mock.patch.dict(os.environ, self._isolated_env()):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import context_engine as agent_context_engine
+            from agent import conversation_loop as agent_conversation_loop
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+            from agent import turn_preflight_gate as agent_turn_preflight_gate
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_context_engine, hermes_src)
+            _assert_hermes_module_identity(agent_conversation_loop, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+            _assert_hermes_module_identity(agent_turn_preflight_gate, hermes_src)
+
+            _write_config(
+                self.hermes_home,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            db_path = self.hermes_home / "state.db"
+            session_id = "cm_n1_stale_real_after_commit_1"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    self.hermes_home,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                self.assertEqual(eng.name, "hermes-context-compiler")
+                self.assertIsNotNone(eng._stock)
+
+                protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                tail_turns = max(12, protect_first + protect_last + 6)
+
+                seed_rows = self._size_seed_history_for_automatic_trigger(
+                    eng,
+                    preamble_turns=preamble_turns,
+                    tail_turns=tail_turns,
+                )
+                _persist_seed_history(db, session_id, seed_rows)
+                persisted_history = db.get_messages_as_conversation(session_id)
+                turn1 = copy.deepcopy(persisted_history) + [
+                    {"role": "user", "content": _USER_MESSAGE}
+                ]
+
+                # Pre-compaction real reading 60,000 (>= threshold 54,400).
+                eng.update_from_response(
+                    {"prompt_tokens": 60000, "completion_tokens": 100, "total_tokens": 60100}
+                )
+                self.assertEqual(
+                    eng.last_real_prompt_tokens,
+                    60000,
+                    "gate:cm_n1_precondition_real_60000",
+                )
+
+                aux_calls, stub_aux = _make_aux_llm_stub("CM-N1 補助要約。")
+                _admit_agent_turn(agent, admission_ts=time.time())
+                with mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux):
+                    out1 = agent_turn_context_compaction.run_turn_start_compaction(
+                        agent,
+                        messages=turn1,
+                        system_message=_SYSTEM_PROMPT,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        conversation_history=persisted_history,
+                        current_turn_user_idx=len(turn1) - 1,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="cm_n1_t1",
+                    )
+
+                self.assertTrue(out1.compressed, "gate:cm_n1_turn1_committed")
+                self.assertEqual(
+                    eng.last_real_prompt_tokens,
+                    0,
+                    "gate:cm_n1_zeroed_after_commit_session_end",
+                )
+
+                # Usage-less response clears latch; last_real_prompt_tokens must stay 0.
+                if bool(getattr(eng, "awaiting_real_usage_after_compression", False)):
+                    eng.update_from_response({})
+                self.assertEqual(
+                    eng.last_real_prompt_tokens,
+                    0,
+                    "gate:cm_n1_stays_zero_after_usage_less_response",
+                )
+
+                sys_prompt = out1.active_system_prompt or _SYSTEM_PROMPT
+                rough = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    out1.messages,
+                    sys_prompt,
+                )
+                self.assertLess(rough, eng.threshold_tokens, "gate:cm_n1_post_commit_rough_below_threshold")
+                floored = agent_conversation_loop._pressure_with_real_floor(eng, rough)
+                self.assertEqual(
+                    floored,
+                    rough,
+                    "gate:cm_n1_pressure_floor_not_inflated_by_stale_60000",
+                )
+
+                gate_compress_calls: list[dict[str, Any]] = []
+                observe_compress = _make_signature_preserving_compress_observer(
+                    eng.compress,
+                    gate_compress_calls,
+                )
+                _admit_agent_turn(agent, admission_ts=time.time())
+                agent._request_pressure_anchored = False
+                before_rows = out1.messages
+                with (
+                    mock.patch.object(eng, "compress", new=observe_compress),
+                    mock.patch.object(
+                        eng._stock,
+                        "compress",
+                        wraps=eng._stock.compress,
+                    ) as gate_stock_spy,
+                    mock.patch.object(
+                        agent_auxiliary_client,
+                        "call_llm",
+                        side_effect=stub_aux,
+                    ),
+                ):
+                    verdict = agent_turn_preflight_gate.run_preflight_gate(
+                        agent,
+                        request_pressure_tokens=floored,
+                        _moa_prepared_request=None,
+                        pending_moa_prepared_request=None,
+                        messages=before_rows,
+                        system_message=_SYSTEM_PROMPT,
+                        user_message=_USER_MESSAGE,
+                        active_system_prompt=sys_prompt,
+                        conversation_history=out1.conversation_history,
+                        api_call_count=1,
+                        compression_attempts=0,
+                        max_compression_attempts=3,
+                        effective_task_id="cm_n1_midturn",
+                        final_response=None,
+                        failed=False,
+                        _turn_exit_reason=None,
+                        _compression_timeout_exhausted=False,
+                        _preflight_compression_blocked=False,
+                        _provider_overflow_recovery_pending=False,
+                        _last_preflight_pressure=None,
+                    )
+                    gate_stock_calls = gate_stock_spy.call_count
+
+                self.assertEqual(
+                    verdict.action,
+                    "fallthrough",
+                    "gate:cm_n1_preflight_gate_no_compaction_action",
+                )
+                self.assertEqual(
+                    verdict.compression_attempts,
+                    0,
+                    "gate:cm_n1_preflight_gate_zero_attempts",
+                )
+                self.assertEqual(
+                    len(gate_compress_calls),
+                    0,
+                    "gate:cm_n1_preflight_gate_compress_zero",
+                )
+                self.assertEqual(gate_stock_calls, 0, "gate:cm_n1_preflight_gate_stock_zero")
+                self.assertIs(verdict.messages, before_rows, "gate:cm_n1_messages_untouched")
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+    @staticmethod
+    def _persist_and_reattach_opaque_rows(
+        db: Any,
+        session_id: str,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist synthetic rows into SessionDB and reattach live in-memory provider replay fields."""
+        import selection
+
+        for row in rows:
+            role = str(row["role"])
+            raw_content = row.get("content", "")
+            plain_content = (
+                raw_content
+                if isinstance(raw_content, str)
+                else selection._extract_plain_text(row)
+            )
+            if role == "tool":
+                db.append_message(
+                    session_id,
+                    role,
+                    plain_content,
+                    tool_name=row.get("name"),
+                    tool_call_id=row.get("tool_call_id"),
+                )
+            elif role == "assistant" and row.get("tool_calls"):
+                db.append_message(
+                    session_id,
+                    role,
+                    plain_content,
+                    tool_calls=row["tool_calls"],
+                )
+            else:
+                db.append_message(session_id, role, plain_content)
+
+        persisted = db.get_messages_as_conversation(session_id, include_row_ids=True)
+        live_rows = copy.deepcopy(persisted)
+        for live_row, src_row in zip(live_rows, rows):
+            if isinstance(src_row.get("content"), list):
+                live_row["content"] = copy.deepcopy(src_row["content"])
+            for key in (
+                "codex_reasoning_items",
+                "reasoning_details",
+                "encrypted_content",
+                "anthropic_content_blocks",
+            ):
+                if key in src_row:
+                    live_row[key] = copy.deepcopy(src_row[key])
+        return live_rows
+
+    @staticmethod
+    def _build_anthropic_signed_thinking_session(
+        *,
+        bulky_words: int,
+        include_current_chain: bool,
+    ) -> list[dict[str, Any]]:
+        """Build a >=40-row Anthropic signed-thinking session with thinking+signature, redacted_thinking, and tool pairs."""
+        rows: list[dict[str, Any]] = []
+        for i in range(18):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"ANTHROPIC_OLD_USER_{i:02d}: review module note {i:02d}.",
+                }
+            )
+            if 2 <= i <= 13:
+                text_body = (
+                    f"ANTHROPIC_OLD_ASST_{i:02d} 理由: 設計案の比較記録 "
+                    + (f"anthropic_turn_{i:02d}_detail " * bulky_words)
+                )
+            else:
+                text_body = (
+                    f"ANTHROPIC_OLD_ASST_{i:02d}: neutral status update "
+                    + (f"anthropic_neutral_{i:02d}_detail " * max(8, bulky_words // 10))
+                )
+            parts: list[dict[str, Any]] = [
+                {
+                    "type": "thinking",
+                    "thinking": f"ANTHROPIC_OLD_THINKING_TEXT_{i:02d} internal deliberation.",
+                    "signature": f"sig_opaque_old_turn_{i:02d}_payload",
+                },
+            ]
+            if i % 3 == 0:
+                parts.append(
+                    {
+                        "type": "redacted_thinking",
+                        "data": f"redacted_opaque_old_turn_{i:02d}_payload",
+                    }
+                )
+            parts.append({"type": "text", "text": text_body})
+            asst_row: dict[str, Any] = {"role": "assistant", "content": parts}
+            if i in (3, 6, 9, 12, 15, 17):
+                call_id = f"toolu_old_{i:02d}"
+                target_path = "src/service.py" if i == 3 else f"src/mod_{i:02d}.py"
+                asst_row["tool_calls"] = [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": target_path}),
+                        },
+                    }
+                ]
+                rows.append(asst_row)
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "read_file",
+                        "content": f"FILE {target_path} exit=0\nCURRENT_SERVICE_OK\n",
+                    }
+                )
+            else:
+                rows.append(asst_row)
+
+        rows.append(
+            {
+                "role": "user",
+                "content": "ANTHROPIC_CURRENT_TURN_USER: finalize the current check.",
+            }
+        )
+        if include_current_chain:
+            rows.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": "Current turn step 1 deliberation.",
+                                "signature": "sig_opaque_current_turn_step_1",
+                            },
+                            {
+                                "type": "redacted_thinking",
+                                "data": "redacted_opaque_current_turn_step_1",
+                            },
+                            {
+                                "type": "text",
+                                "text": "ANTHROPIC_CURRENT_STEP_1: reading src/service.py.",
+                            },
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": "toolu_cur_anth_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/service.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "toolu_cur_anth_1",
+                        "name": "read_file",
+                        "content": "FILE src/service.py exit=0\nCURRENT_SERVICE_OK\n",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": "Current turn step 2 deliberation.",
+                                "signature": "sig_opaque_current_turn_step_2",
+                            },
+                            {
+                                "type": "text",
+                                "text": "ANTHROPIC_CURRENT_STEP_2: verification ready.",
+                            },
+                        ],
+                    },
+                ]
+            )
+        return rows
+
+    @staticmethod
+    def _build_codex_encrypted_reasoning_session(
+        *,
+        bulky_words: int,
+        include_current_chain: bool,
+    ) -> list[dict[str, Any]]:
+        """Build a >=40-row Codex-encrypted reasoning session with codex_reasoning_items and tool calls."""
+        rows: list[dict[str, Any]] = []
+        for i in range(18):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"CODEX_OLD_USER_{i:02d}: review module note {i:02d}.",
+                }
+            )
+            if 2 <= i <= 13:
+                text_body = (
+                    f"CODEX_OLD_ASST_{i:02d} 理由: 設計案の比較記録 "
+                    + (f"codex_turn_{i:02d}_detail " * bulky_words)
+                )
+            else:
+                text_body = (
+                    f"CODEX_OLD_ASST_{i:02d}: neutral status update "
+                    + (f"codex_neutral_{i:02d}_detail " * max(8, bulky_words // 10))
+                )
+            asst_row: dict[str, Any] = {
+                "role": "assistant",
+                "content": text_body,
+                "codex_reasoning_items": [
+                    {
+                        "type": "reasoning",
+                        "id": f"rs_old_turn_{i:02d}",
+                        "encrypted_content": f"enc_codex_old_turn_{i:02d}_ciphertext",
+                        "summary": [{"type": "summary_text", "text": f"step {i:02d} summary"}],
+                        "_issuer_kind": "codex_backend",
+                        "_issuer_model": "gpt-5.4",
+                        "_codex_output_index": 0,
+                    }
+                ],
+            }
+            if i == 4:
+                # Non-compaction row-level encrypted_content is reasoning, not a checkpoint.
+                asst_row["encrypted_content"] = "enc_row_level_old_reasoning_04"
+            if i in (3, 6, 9, 12, 15, 17):
+                call_id = f"call_codex_old_{i:02d}"
+                target_path = "src/service.py" if i == 3 else f"src/mod_{i:02d}.py"
+                asst_row["tool_calls"] = [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": target_path}),
+                        },
+                    }
+                ]
+                rows.append(asst_row)
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "read_file",
+                        "content": f"FILE {target_path} exit=0\nCURRENT_SERVICE_OK\n",
+                    }
+                )
+            else:
+                rows.append(asst_row)
+
+        rows.append(
+            {
+                "role": "user",
+                "content": "CODEX_CURRENT_TURN_USER: finalize the current check.",
+            }
+        )
+        if include_current_chain:
+            rows.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": "CODEX_CURRENT_STEP_1: reading src/service.py.",
+                        "codex_reasoning_items": [
+                            {
+                                "type": "reasoning",
+                                "id": "rs_cur_step_1",
+                                "encrypted_content": "enc_codex_current_turn_step_1",
+                                "summary": [
+                                    {"type": "summary_text", "text": "current step 1"}
+                                ],
+                                "_issuer_kind": "codex_backend",
+                                "_issuer_model": "gpt-5.4",
+                                "_codex_output_index": 0,
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": "call_cur_codex_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/service.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_cur_codex_1",
+                        "name": "read_file",
+                        "content": "FILE src/service.py exit=0\nCURRENT_SERVICE_OK\n",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "CODEX_CURRENT_STEP_2: verification ready.",
+                        "codex_reasoning_items": [
+                            {
+                                "type": "reasoning",
+                                "id": "rs_cur_step_2",
+                                "encrypted_content": "enc_codex_current_turn_step_2",
+                                "summary": [
+                                    {"type": "summary_text", "text": "current step 2"}
+                                ],
+                                "_issuer_kind": "codex_backend",
+                                "_issuer_model": "gpt-5.4",
+                                "_codex_output_index": 0,
+                            }
+                        ],
+                    },
+                ]
+            )
+        return rows
+
+    def test_anthropic_signed_thinking_session_compacts_all_legs_and_preserves_current_turn(
+        self,
+    ) -> None:
+        """Anthropic signed-thinking session (>=40 rows) compacts on automatic over-window, first-attempt recovery, and manual legs with zero stock calls, no hard stop, no opaque leak to aux, and byte-identical current-turn thinking/signature/redacted blocks."""
+        import selection
+
+        over_turn_start = self._build_anthropic_signed_thinking_session(
+            bulky_words=1150,
+            include_current_chain=False,
+        )
+        over_midturn = self._build_anthropic_signed_thinking_session(
+            bulky_words=1150,
+            include_current_chain=True,
+        )
+        manual_rows = self._build_anthropic_signed_thinking_session(
+            bulky_words=80,
+            include_current_chain=True,
+        )
+        self.assertGreaterEqual(len(over_turn_start), 40, "gate:anthropic_turn_start_ge_40_rows")
+        self.assertGreaterEqual(len(over_midturn), 40, "gate:anthropic_midturn_ge_40_rows")
+        self.assertGreaterEqual(len(manual_rows), 40, "gate:anthropic_manual_ge_40_rows")
+
+        expected_cur_step1_content = copy.deepcopy(over_midturn[-3]["content"])
+        expected_cur_step2_content = copy.deepcopy(over_midturn[-1]["content"])
+        expected_tail_asst_content = copy.deepcopy(over_turn_start[-3]["content"])
+
+        def _assert_anthropic_current_turn_wire_intact(
+            rows_out: list[dict[str, Any]],
+            conv_fn: Any,
+            *,
+            gate_prefix: str,
+            check_full_chain: bool,
+        ) -> None:
+            _sys, wire_msgs = conv_fn(
+                rows_out,
+                base_url="https://api.anthropic.com",
+                model="claude-sonnet-4-5",
+            )
+            asst_wire_blocks = [
+                blk
+                for m in wire_msgs
+                if m.get("role") == "assistant" and isinstance(m.get("content"), list)
+                for blk in m["content"]
+                if isinstance(blk, dict)
+            ]
+            if check_full_chain:
+                step1_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and r.get("content") == expected_cur_step1_content
+                ]
+                step2_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and r.get("content") == expected_cur_step2_content
+                ]
+                self.assertEqual(
+                    len(step1_rows),
+                    1,
+                    f"gate:{gate_prefix}_cur_step1_content_byte_identical",
+                )
+                self.assertEqual(
+                    len(step2_rows),
+                    1,
+                    f"gate:{gate_prefix}_cur_step2_content_byte_identical",
+                )
+                for expected_blk in (
+                    expected_cur_step1_content[0],
+                    expected_cur_step1_content[1],
+                    expected_cur_step2_content[0],
+                ):
+                    self.assertIn(
+                        expected_blk,
+                        asst_wire_blocks,
+                        f"gate:{gate_prefix}_wire_preserves_signed_block",
+                    )
+            else:
+                expected_tail_block = expected_tail_asst_content[0]
+                tail_signature = expected_tail_block["signature"]
+                tail_text_blocks = [
+                    blk
+                    for blk in expected_tail_asst_content
+                    if isinstance(blk, dict) and blk.get("type") == "text"
+                ]
+                tail_text_strings = [
+                    blk["text"]
+                    for blk in tail_text_blocks
+                    if isinstance(blk.get("text"), str)
+                ]
+                surviving_tail_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and (
+                        (
+                            isinstance(r.get("content"), list)
+                            and any(blk in r["content"] for blk in tail_text_blocks)
+                        )
+                        or (
+                            isinstance(r.get("content"), str)
+                            and r["content"] in tail_text_strings
+                        )
+                    )
+                ]
+                if not surviving_tail_rows:
+                    self.assertNotIn(
+                        expected_tail_block,
+                        asst_wire_blocks,
+                        f"gate:{gate_prefix}_tail_row_compacted_whole",
+                    )
+                else:
+                    self.assertEqual(
+                        len(surviving_tail_rows),
+                        1,
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+                    self.assertEqual(
+                        surviving_tail_rows[0].get("content"),
+                        expected_tail_asst_content,
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+                    self.assertIn(
+                        expected_tail_block,
+                        asst_wire_blocks,
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+
+                def _contains_sig(val: Any) -> bool:
+                    if isinstance(val, str):
+                        return tail_signature in val
+                    if isinstance(val, dict):
+                        return any(_contains_sig(v) for v in val.values())
+                    if isinstance(val, (list, tuple)):
+                        return any(_contains_sig(v) for v in val)
+                    return False
+
+                for row in rows_out:
+                    row_content = row.get("content")
+                    row_text_blocks = (
+                        [
+                            blk
+                            for blk in row_content
+                            if isinstance(blk, dict) and blk.get("type") == "text"
+                        ]
+                        if isinstance(row_content, list)
+                        else []
+                    )
+                    if (
+                        row.get("role") == "assistant"
+                        and bool(tail_text_blocks)
+                        and row_text_blocks == tail_text_blocks
+                    ):
+                        continue
+                    self.assertFalse(
+                        _contains_sig(row),
+                        f"gate:{gate_prefix}_tail_signature_not_reattached",
+                    )
+
+        # 1. Automatic over-window leg (run_turn_start_compaction + mid-turn compress_context).
+        home_auto = self.root / "hermes_home_anth_auto"
+        with (
+            self.subTest(leg="automatic_over_window"),
+            mock.patch.dict(os.environ, self._isolated_env(home_auto)),
+        ):
+            home_auto.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_auto)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import conversation_compression as agent_conv_comp
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                home_auto,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_auto / "state.db"
+            sid = "anth_auto_over_window_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                seed_live = self._persist_and_reattach_opaque_rows(db, sid, over_turn_start[:-1])
+                turn_msgs = copy.deepcopy(seed_live) + [copy.deepcopy(over_turn_start[-1])]
+                raw_tok = selection.count_messages_tokens(turn_msgs)[0]
+                self.assertGreater(raw_tok, eng.context_length, "gate:anth_auto_precondition_over_window")
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact summary of prior Anthropic turns.")
+                raised_timeout = False
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_msgs,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=_SYSTEM_PROMPT,
+                            conversation_history=seed_live,
+                            current_turn_user_idx=len(turn_msgs) - 1,
+                            user_message=str(turn_msgs[-1]["content"]),
+                            effective_task_id="anth_auto_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                        outcome = None
+                    stock_calls = stock_spy.call_count
+
+                self.assertFalse(raised_timeout, "gate:anth_auto_no_preflight_timeout")
+                self.assertIsNotNone(outcome, "gate:anth_auto_outcome_present")
+                assert outcome is not None
+                self.assertEqual(stock_calls, 0, "gate:anth_auto_stock_zero")
+                self.assertTrue(outcome.compressed, "gate:anth_auto_compressed")
+                self.assertLess(len(outcome.messages), len(turn_msgs), "gate:anth_auto_fewer_rows")
+                out_tok = selection.count_messages_tokens(outcome.messages)[0]
+                self.assertLess(out_tok, raw_tok, "gate:anth_auto_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.context_length, "gate:anth_auto_fits_window")
+                self.assertGreaterEqual(len(aux_calls), 1, "gate:anth_auto_aux_called")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_opaque_old_", aux_flat, "gate:anth_auto_no_signature_to_aux")
+                self.assertNotIn("redacted_opaque_old_", aux_flat, "gate:anth_auto_no_redacted_to_aux")
+                self.assertNotIn("ANTHROPIC_OLD_THINKING_TEXT_", aux_flat, "gate:anth_auto_no_thinking_to_aux")
+                _assert_anthropic_current_turn_wire_intact(
+                    outcome.messages,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    gate_prefix="anth_auto",
+                    check_full_chain=False,
+                )
+
+                # Mid-turn automatic over-window with multi-step current-turn chain and protect_last_n=1.
+                sid_mid = "anth_auto_midturn_1"
+                db.create_session(sid_mid, "cli")
+                agent_mid = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid_mid,
+                )
+                eng_mid = agent_mid.context_compressor
+                eng_mid.protect_last_n = 1
+                if eng_mid._stock is not None:
+                    eng_mid._stock.protect_last_n = 1
+                mid_live = self._persist_and_reattach_opaque_rows(db, sid_mid, over_midturn)
+                mid_raw_tok = selection.count_messages_tokens(mid_live)[0]
+                self.assertGreater(mid_raw_tok, eng_mid.context_length, "gate:anth_mid_precondition_over_window")
+                _admit_agent_turn(agent_mid, admission_ts=time.time())
+                aux_mid, stub_mid = _make_aux_llm_stub("Compact mid-turn Anthropic summary.")
+                with (
+                    mock.patch.object(eng_mid._stock, "compress", wraps=eng_mid._stock.compress) as mid_stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_mid),
+                ):
+                    mid_out, _ = agent_conv_comp.compress_context(
+                        agent_mid,
+                        mid_live,
+                        _SYSTEM_PROMPT,
+                        approx_tokens=mid_raw_tok + 200,
+                        task_id="anth_mid_task_1",
+                        force=False,
+                        bypass_cooldown=False,
+                    )
+                    mid_stock_calls = mid_stock_spy.call_count
+
+                self.assertEqual(mid_stock_calls, 0, "gate:anth_mid_stock_zero")
+                self.assertLess(len(mid_out), len(mid_live), "gate:anth_mid_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(mid_out)[0],
+                    mid_raw_tok,
+                    "gate:anth_mid_fewer_tokens",
+                )
+                self.assertGreaterEqual(len(aux_mid), 1, "gate:anth_mid_aux_called")
+                mid_aux_flat = _flatten_rows(aux_mid[0]["messages"])
+                self.assertNotIn("sig_opaque_", mid_aux_flat, "gate:anth_mid_no_signature_to_aux")
+                self.assertNotIn("redacted_opaque_", mid_aux_flat, "gate:anth_mid_no_redacted_to_aux")
+                _assert_anthropic_current_turn_wire_intact(
+                    mid_out,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    gate_prefix="anth_mid",
+                    check_full_chain=True,
+                )
+                sel_mid = eng_mid.select_context(
+                    mid_out,
+                    conversation_messages=mid_out,
+                    budget_tokens=eng_mid.context_length,
+                )
+                eff_mid = mid_out if sel_mid is None else sel_mid
+                _assert_anthropic_current_turn_wire_intact(
+                    eff_mid,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    gate_prefix="anth_mid_select",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+        # 2. First-attempt provider-overflow recovery leg (bypass_cooldown=True).
+        home_rec = self.root / "hermes_home_anth_recovery"
+        with (
+            self.subTest(leg="first_attempt_recovery"),
+            mock.patch.dict(os.environ, self._isolated_env(home_rec)),
+        ):
+            home_rec.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_rec)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import error_classifier as agent_error_classifier
+            from agent import model_metadata as agent_model_metadata
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                home_rec,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_rec / "state.db"
+            sid = "anth_recovery_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_rec,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_opaque_rows(db, sid, over_midturn)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertTrue(used_host, "gate:anth_rec_used_host_classifier")
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": None,
+                        "messages": live_rows,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": live_rows,
+                        "approx_tokens": approx_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 3,
+                        "api_call_count": 1,
+                        "effective_task_id": "anth_rec_task_1",
+                    },
+                    gate_prefix="anth_rec",
+                )
+                if "wrapped_output_cap_budget" in kw_args:
+                    kw_args["wrapped_output_cap_budget"] = None
+
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact recovery Anthropic summary.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:anth_rec_stock_zero")
+                self.assertEqual(getattr(verdict, "action", None), "break", "gate:anth_rec_break_first_pass")
+                self.assertIsNone(getattr(verdict, "result", None), "gate:anth_rec_no_exhausted_result")
+                verdict_msgs = verdict.messages
+                self.assertLess(len(verdict_msgs), len(live_rows), "gate:anth_rec_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(verdict_msgs)[0],
+                    raw_tok,
+                    "gate:anth_rec_fewer_tokens",
+                )
+                self.assertEqual(len(aux_calls), 1, "gate:anth_rec_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_opaque_", aux_flat, "gate:anth_rec_no_signature_to_aux")
+                self.assertNotIn("redacted_opaque_", aux_flat, "gate:anth_rec_no_redacted_to_aux")
+                _assert_anthropic_current_turn_wire_intact(
+                    verdict_msgs,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    gate_prefix="anth_rec",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+        # 3. Manual /compress leg (force=True, compression.enabled=false).
+        home_man = self.root / "hermes_home_anth_manual"
+        with (
+            self.subTest(leg="manual_compress"),
+            mock.patch.dict(os.environ, self._isolated_env(home_man)),
+        ):
+            home_man.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_man)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                home_man,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_man / "state.db"
+            sid = "anth_manual_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_man,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                eng.protect_first_n = 3
+                eng.protect_last_n = 2
+                if eng._stock is not None:
+                    eng._stock.protect_first_n = 3
+                    eng._stock.protect_last_n = 2
+
+                live_rows = self._persist_and_reattach_opaque_rows(db, sid, manual_rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                asst_before = sum(1 for r in live_rows if r.get("role") == "assistant")
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact manual Anthropic summary.")
+                req = agent_manual_comp.parse_compress_args("")
+                prev_sid = agent.session_id
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=live_rows,
+                        request=req,
+                        task_id=sid,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_sid,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:anth_manual_stock_zero")
+                self.assertEqual(manual_result.status, "compressed", "gate:anth_manual_status_compressed")
+                after_msgs = manual_result.after_messages
+                self.assertLess(len(after_msgs), len(live_rows), "gate:anth_manual_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(after_msgs)[0],
+                    raw_tok,
+                    "gate:anth_manual_fewer_tokens",
+                )
+                asst_after = sum(1 for r in after_msgs if r.get("role") == "assistant")
+                self.assertLess(asst_after, asst_before - 5, "gate:anth_manual_old_assistants_summarized")
+                self.assertEqual(len(aux_calls), 1, "gate:anth_manual_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_opaque_", aux_flat, "gate:anth_manual_no_signature_to_aux")
+                self.assertNotIn("redacted_opaque_", aux_flat, "gate:anth_manual_no_redacted_to_aux")
+                _assert_anthropic_current_turn_wire_intact(
+                    after_msgs,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    gate_prefix="anth_manual",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+    def test_codex_encrypted_reasoning_session_compacts_all_legs_and_preserves_current_turn(
+        self,
+    ) -> None:
+        """Codex-encrypted session (>=40 rows) compacts on automatic over-window, first-attempt recovery, and manual legs with zero stock calls, no hard stop, no opaque leak to aux, and byte-identical current-turn encrypted reasoning items."""
+        import selection
+
+        over_turn_start = self._build_codex_encrypted_reasoning_session(
+            bulky_words=1350,
+            include_current_chain=False,
+        )
+        over_midturn = self._build_codex_encrypted_reasoning_session(
+            bulky_words=1350,
+            include_current_chain=True,
+        )
+        manual_rows = self._build_codex_encrypted_reasoning_session(
+            bulky_words=80,
+            include_current_chain=True,
+        )
+        self.assertGreaterEqual(len(over_turn_start), 40, "gate:codex_turn_start_ge_40_rows")
+        self.assertGreaterEqual(len(over_midturn), 40, "gate:codex_midturn_ge_40_rows")
+        self.assertGreaterEqual(len(manual_rows), 40, "gate:codex_manual_ge_40_rows")
+
+        expected_cur_step1_items = copy.deepcopy(over_midturn[-3]["codex_reasoning_items"])
+        expected_cur_step2_items = copy.deepcopy(over_midturn[-1]["codex_reasoning_items"])
+        expected_tail_items = copy.deepcopy(over_turn_start[-3]["codex_reasoning_items"])
+
+        def _assert_codex_current_turn_wire_intact(
+            rows_out: list[dict[str, Any]],
+            to_responses_fn: Any,
+            *,
+            gate_prefix: str,
+            check_full_chain: bool,
+        ) -> None:
+            wire_items = to_responses_fn(
+                rows_out,
+                current_issuer_kind="codex_backend",
+                current_issuer_model="gpt-5.4",
+                replay_encrypted_reasoning=True,
+            )
+            reasoning_wire = [
+                it
+                for it in wire_items
+                if isinstance(it, dict) and it.get("type") == "reasoning"
+            ]
+            if check_full_chain:
+                step1_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and r.get("codex_reasoning_items") == expected_cur_step1_items
+                ]
+                step2_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and r.get("codex_reasoning_items") == expected_cur_step2_items
+                ]
+                self.assertEqual(
+                    len(step1_rows),
+                    1,
+                    f"gate:{gate_prefix}_cur_step1_items_byte_identical",
+                )
+                self.assertEqual(
+                    len(step2_rows),
+                    1,
+                    f"gate:{gate_prefix}_cur_step2_items_byte_identical",
+                )
+                for expected_blob, expected_summary in (
+                    ("enc_codex_current_turn_step_1", [{"type": "summary_text", "text": "current step 1"}]),
+                    ("enc_codex_current_turn_step_2", [{"type": "summary_text", "text": "current step 2"}]),
+                ):
+                    self.assertIn(
+                        {
+                            "type": "reasoning",
+                            "encrypted_content": expected_blob,
+                            "summary": expected_summary,
+                        },
+                        reasoning_wire,
+                        f"gate:{gate_prefix}_wire_preserves_{expected_blob}",
+                    )
+            else:
+                expected_blob = expected_tail_items[0]["encrypted_content"]
+                expected_tail_content = over_turn_start[-3].get("content")
+                surviving_tail_rows = [
+                    r
+                    for r in rows_out
+                    if r.get("role") == "assistant"
+                    and r.get("content") == expected_tail_content
+                ]
+                if not surviving_tail_rows:
+                    self.assertFalse(
+                        any(it.get("encrypted_content") == expected_blob for it in reasoning_wire),
+                        f"gate:{gate_prefix}_tail_row_compacted_whole",
+                    )
+                else:
+                    self.assertEqual(
+                        len(surviving_tail_rows),
+                        1,
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+                    self.assertEqual(
+                        surviving_tail_rows[0].get("codex_reasoning_items"),
+                        expected_tail_items,
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+                    self.assertTrue(
+                        any(it.get("encrypted_content") == expected_blob for it in reasoning_wire),
+                        f"gate:{gate_prefix}_tail_row_survives_byte_identical",
+                    )
+
+                def _contains_blob(val: Any) -> bool:
+                    if isinstance(val, str):
+                        return expected_blob in val
+                    if isinstance(val, dict):
+                        return any(_contains_blob(v) for v in val.values())
+                    if isinstance(val, (list, tuple)):
+                        return any(_contains_blob(v) for v in val)
+                    return False
+
+                for row in rows_out:
+                    if (
+                        row.get("role") == "assistant"
+                        and expected_tail_content is not None
+                        and row.get("content") == expected_tail_content
+                    ):
+                        continue
+                    self.assertFalse(
+                        _contains_blob(row),
+                        f"gate:{gate_prefix}_tail_blob_not_reattached",
+                    )
+
+        # 1. Automatic over-window leg (run_turn_start_compaction + mid-turn compress_context).
+        home_auto = self.root / "hermes_home_codex_auto"
+        with (
+            self.subTest(leg="automatic_over_window"),
+            mock.patch.dict(os.environ, self._isolated_env(home_auto)),
+        ):
+            home_auto.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_auto)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import conversation_compression as agent_conv_comp
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+
+            _write_config(
+                home_auto,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_auto / "state.db"
+            sid = "codex_auto_over_window_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                seed_live = self._persist_and_reattach_opaque_rows(db, sid, over_turn_start[:-1])
+                turn_msgs = copy.deepcopy(seed_live) + [copy.deepcopy(over_turn_start[-1])]
+                raw_tok = selection.count_messages_tokens(turn_msgs)[0]
+                self.assertGreater(raw_tok, eng.context_length, "gate:codex_auto_precondition_over_window")
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact summary of prior Codex turns.")
+                raised_timeout = False
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    try:
+                        outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            agent,
+                            messages=turn_msgs,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=_SYSTEM_PROMPT,
+                            conversation_history=seed_live,
+                            current_turn_user_idx=len(turn_msgs) - 1,
+                            user_message=str(turn_msgs[-1]["content"]),
+                            effective_task_id="codex_auto_task_1",
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                        outcome = None
+                    stock_calls = stock_spy.call_count
+
+                self.assertFalse(raised_timeout, "gate:codex_auto_no_preflight_timeout")
+                self.assertIsNotNone(outcome, "gate:codex_auto_outcome_present")
+                assert outcome is not None
+                self.assertEqual(stock_calls, 0, "gate:codex_auto_stock_zero")
+                self.assertTrue(outcome.compressed, "gate:codex_auto_compressed")
+                self.assertLess(len(outcome.messages), len(turn_msgs), "gate:codex_auto_fewer_rows")
+                out_tok = selection.count_messages_tokens(outcome.messages)[0]
+                self.assertLess(out_tok, raw_tok, "gate:codex_auto_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.context_length, "gate:codex_auto_fits_window")
+                self.assertGreaterEqual(len(aux_calls), 1, "gate:codex_auto_aux_called")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_codex_old_", aux_flat, "gate:codex_auto_no_encrypted_to_aux")
+                self.assertNotIn("enc_row_level_old_", aux_flat, "gate:codex_auto_no_row_enc_to_aux")
+                _assert_codex_current_turn_wire_intact(
+                    outcome.messages,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    gate_prefix="codex_auto",
+                    check_full_chain=False,
+                )
+
+                # Mid-turn automatic over-window with multi-step current-turn chain and protect_last_n=1.
+                sid_mid = "codex_auto_midturn_1"
+                db.create_session(sid_mid, "cli")
+                agent_mid = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid_mid,
+                )
+                eng_mid = agent_mid.context_compressor
+                eng_mid.protect_last_n = 1
+                if eng_mid._stock is not None:
+                    eng_mid._stock.protect_last_n = 1
+                mid_live = self._persist_and_reattach_opaque_rows(db, sid_mid, over_midturn)
+                mid_raw_tok = selection.count_messages_tokens(mid_live)[0]
+                self.assertGreater(mid_raw_tok, eng_mid.context_length, "gate:codex_mid_precondition_over_window")
+                _admit_agent_turn(agent_mid, admission_ts=time.time())
+                aux_mid, stub_mid = _make_aux_llm_stub("Compact mid-turn Codex summary.")
+                with (
+                    mock.patch.object(eng_mid._stock, "compress", wraps=eng_mid._stock.compress) as mid_stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_mid),
+                ):
+                    mid_out, _ = agent_conv_comp.compress_context(
+                        agent_mid,
+                        mid_live,
+                        _SYSTEM_PROMPT,
+                        approx_tokens=mid_raw_tok + 200,
+                        task_id="codex_mid_task_1",
+                        force=False,
+                        bypass_cooldown=False,
+                    )
+                    mid_stock_calls = mid_stock_spy.call_count
+
+                self.assertEqual(mid_stock_calls, 0, "gate:codex_mid_stock_zero")
+                self.assertLess(len(mid_out), len(mid_live), "gate:codex_mid_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(mid_out)[0],
+                    mid_raw_tok,
+                    "gate:codex_mid_fewer_tokens",
+                )
+                self.assertGreaterEqual(len(aux_mid), 1, "gate:codex_mid_aux_called")
+                mid_aux_flat = _flatten_rows(aux_mid[0]["messages"])
+                self.assertNotIn("enc_codex_", mid_aux_flat, "gate:codex_mid_no_encrypted_to_aux")
+                self.assertNotIn("enc_row_level_", mid_aux_flat, "gate:codex_mid_no_row_enc_to_aux")
+                _assert_codex_current_turn_wire_intact(
+                    mid_out,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    gate_prefix="codex_mid",
+                    check_full_chain=True,
+                )
+                sel_mid = eng_mid.select_context(
+                    mid_out,
+                    conversation_messages=mid_out,
+                    budget_tokens=eng_mid.context_length,
+                )
+                eff_mid = mid_out if sel_mid is None else sel_mid
+                _assert_codex_current_turn_wire_intact(
+                    eff_mid,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    gate_prefix="codex_mid_select",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+        # 2. First-attempt provider-overflow recovery leg (bypass_cooldown=True).
+        home_rec = self.root / "hermes_home_codex_recovery"
+        with (
+            self.subTest(leg="first_attempt_recovery"),
+            mock.patch.dict(os.environ, self._isolated_env(home_rec)),
+        ):
+            home_rec.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_rec)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import error_classifier as agent_error_classifier
+            from agent import model_metadata as agent_model_metadata
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                home_rec,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_rec / "state.db"
+            sid = "codex_recovery_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_rec,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_opaque_rows(db, sid, over_midturn)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertTrue(used_host, "gate:codex_rec_used_host_classifier")
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": None,
+                        "messages": live_rows,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": live_rows,
+                        "approx_tokens": approx_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 3,
+                        "api_call_count": 1,
+                        "effective_task_id": "codex_rec_task_1",
+                    },
+                    gate_prefix="codex_rec",
+                )
+                if "wrapped_output_cap_budget" in kw_args:
+                    kw_args["wrapped_output_cap_budget"] = None
+
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact recovery Codex summary.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:codex_rec_stock_zero")
+                self.assertEqual(getattr(verdict, "action", None), "break", "gate:codex_rec_break_first_pass")
+                self.assertIsNone(getattr(verdict, "result", None), "gate:codex_rec_no_exhausted_result")
+                verdict_msgs = verdict.messages
+                self.assertLess(len(verdict_msgs), len(live_rows), "gate:codex_rec_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(verdict_msgs)[0],
+                    raw_tok,
+                    "gate:codex_rec_fewer_tokens",
+                )
+                self.assertEqual(len(aux_calls), 1, "gate:codex_rec_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_codex_", aux_flat, "gate:codex_rec_no_encrypted_to_aux")
+                self.assertNotIn("enc_row_level_", aux_flat, "gate:codex_rec_no_row_enc_to_aux")
+                _assert_codex_current_turn_wire_intact(
+                    verdict_msgs,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    gate_prefix="codex_rec",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+        # 3. Manual /compress leg (force=True, compression.enabled=false).
+        home_man = self.root / "hermes_home_codex_manual"
+        with (
+            self.subTest(leg="manual_compress"),
+            mock.patch.dict(os.environ, self._isolated_env(home_man)),
+        ):
+            home_man.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_man)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                home_man,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_man / "state.db"
+            sid = "codex_manual_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_man,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                eng.protect_first_n = 3
+                eng.protect_last_n = 2
+                if eng._stock is not None:
+                    eng._stock.protect_first_n = 3
+                    eng._stock.protect_last_n = 2
+
+                live_rows = self._persist_and_reattach_opaque_rows(db, sid, manual_rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                asst_before = sum(1 for r in live_rows if r.get("role") == "assistant")
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact manual Codex summary.")
+                req = agent_manual_comp.parse_compress_args("")
+                prev_sid = agent.session_id
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=live_rows,
+                        request=req,
+                        task_id=sid,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_sid,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:codex_manual_stock_zero")
+                self.assertEqual(manual_result.status, "compressed", "gate:codex_manual_status_compressed")
+                after_msgs = manual_result.after_messages
+                self.assertLess(len(after_msgs), len(live_rows), "gate:codex_manual_fewer_rows")
+                self.assertLess(
+                    selection.count_messages_tokens(after_msgs)[0],
+                    raw_tok,
+                    "gate:codex_manual_fewer_tokens",
+                )
+                asst_after = sum(1 for r in after_msgs if r.get("role") == "assistant")
+                self.assertLess(asst_after, asst_before - 5, "gate:codex_manual_old_assistants_summarized")
+                self.assertEqual(len(aux_calls), 1, "gate:codex_manual_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_codex_", aux_flat, "gate:codex_manual_no_encrypted_to_aux")
+                self.assertNotIn("enc_row_level_", aux_flat, "gate:codex_manual_no_row_enc_to_aux")
+                _assert_codex_current_turn_wire_intact(
+                    after_msgs,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    gate_prefix="codex_manual",
+                    check_full_chain=True,
+                )
+            finally:
+                db.close()
+
+    def test_overflow_recovery_skips_direct_commit_with_live_todo_snapshot(
+        self,
+    ) -> None:
+        """Provider-overflow recovery skips the direct compiled commit when a live todo snapshot exists (large 40-item todo recovers on first pass via aux with no compression_exhausted; 5-short-items control recovers; no-todo control keeps direct commit)."""
+        import selection
+
+        cases = (
+            ("large_live_todo_40_items", 40, 400, True),
+            ("small_live_todo_5_items_control", 5, 60, True),
+            ("no_todo_control", 0, 0, False),
+        )
+        for case_label, todo_items, todo_item_chars, expect_aux in cases:
+            variant_home = self.root / f"hermes_home_todo_{case_label}"
+            with (
+                self.subTest(case=case_label),
+                mock.patch.dict(os.environ, self._isolated_env(variant_home)),
+            ):
+                variant_home.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(variant_home)
+                hermes_src = _require_isolated_offline_host_env()
+                import hermes_state
+                from agent import auxiliary_client as agent_auxiliary_client
+                from agent import context_engine as agent_context_engine
+                from agent import error_classifier as agent_error_classifier
+                from agent import model_metadata as agent_model_metadata
+                from agent import turn_context as agent_turn_context
+                from agent import turn_overflow as agent_turn_overflow
+                from agent import turn_retry_state as agent_turn_retry_state
+
+                _assert_hermes_module_identity(hermes_state, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_context_engine, hermes_src)
+                _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context, hermes_src)
+                _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+                _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+                _write_config(
+                    variant_home,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+
+                db_path = variant_home / "state.db"
+                session_id = f"todo_overflow_recovery_{case_label}_1"
+                db = hermes_state.SessionDB(db_path)
+                db_closed = False
+                try:
+                    db.create_session(session_id, "cli")
+                    agent = _build_isolated_agent(
+                        variant_home,
+                        self.work_cwd,
+                        session_db=db,
+                        session_id=session_id,
+                    )
+                    eng = agent.context_compressor
+                    self.assertEqual(eng.name, "hermes-context-compiler")
+                    self.assertIsNotNone(eng._stock)
+
+                    if todo_items > 0:
+                        body_words = max(1, todo_item_chars // len("todo_detail "))
+                        agent._todo_store.write(
+                            [
+                                {
+                                    "id": f"t{i:02d}",
+                                    "content": f"TODO_ITEM_{i:02d} " + ("todo_detail " * body_words),
+                                    "status": "pending",
+                                }
+                                for i in range(todo_items)
+                            ]
+                        )
+                        snapshot = agent._todo_store.format_for_injection() or ""
+                        self.assertTrue(
+                            bool(snapshot),
+                            f"gate:todo_recovery_{case_label}_snapshot_live",
+                        )
+                        if todo_items == 40:
+                            self.assertGreaterEqual(
+                                len(snapshot),
+                                15000,
+                                "gate:todo_recovery_large_snapshot_ge_15k_chars",
+                            )
+                    else:
+                        self.assertFalse(
+                            bool(agent._todo_store.format_for_injection()),
+                            "gate:todo_recovery_no_todo_snapshot_empty",
+                        )
+
+                    effective_budget = min(eng.threshold_tokens, eng.context_length)
+                    protect_first = int(getattr(eng, "protect_first_n", 3) or 3)
+                    protect_last = int(getattr(eng, "protect_last_n", 6) or 6)
+                    preamble_turns = max(0, (protect_first - 5 + 1) // 2)
+                    tail_turns = max(12, protect_first + protect_last + 6)
+                    user_row = {"role": "user", "content": _USER_MESSAGE}
+
+                    def _build(words: int) -> list[dict[str, Any]]:
+                        return _build_x1_seed_history(
+                            removable_repeats=400,
+                            preamble_turns=preamble_turns,
+                            tail_turns=tail_turns,
+                            retained_turns=24,
+                            retained_words_per_turn=words,
+                        )
+
+                    t_lo = selection.count_messages_tokens(_build(10) + [user_row])[0]
+                    t_hi = selection.count_messages_tokens(_build(110) + [user_row])[0]
+                    per_word = max(0.001, (t_hi - t_lo) / 100.0)
+                    words = max(1, int(round(10 + (50000 - t_lo) / per_word)))
+                    seed_rows = _build(words)
+
+                    _persist_seed_history(db, session_id, seed_rows)
+                    persisted_history = db.get_messages_as_conversation(session_id)
+                    frozen_persisted_stripped = _strip_row_id(copy.deepcopy(persisted_history))
+                    turn_messages = copy.deepcopy(persisted_history) + [dict(user_row)]
+                    rows_before = len(turn_messages)
+                    raw_tokens_before = selection.count_messages_tokens(turn_messages)[0]
+                    host_tokens_before = agent_model_metadata.estimate_messages_tokens_rough(
+                        turn_messages
+                    )
+
+                    _admit_agent_turn(agent, admission_ts=time.time())
+                    approx_tokens_before = agent_turn_context._preflight_request_tokens(
+                        agent,
+                        turn_messages,
+                        _SYSTEM_PROMPT,
+                    )
+                    self.assertLessEqual(
+                        approx_tokens_before,
+                        eng.context_length,
+                        f"gate:todo_recovery_{case_label}_approx_within_window",
+                    )
+
+                    precompile = selection.compile_for_budget(
+                        turn_messages,
+                        window=effective_budget,
+                        allow_restart_hint=False,
+                    )
+                    self.assertEqual(
+                        precompile.status,
+                        "fit_changed",
+                        f"gate:todo_recovery_{case_label}_precompile_fit_changed",
+                    )
+                    self.assertIsNotNone(precompile.rows)
+                    assert precompile.rows is not None
+                    self.assertEqual(
+                        len(precompile.rows),
+                        rows_before,
+                        f"gate:todo_recovery_{case_label}_precompile_same_rows",
+                    )
+                    host_compiled = agent_model_metadata.estimate_messages_tokens_rough(
+                        precompile.rows
+                    )
+                    self.assertLessEqual(
+                        precompile.tokens * 100,
+                        raw_tokens_before * 90,
+                        f"gate:todo_recovery_{case_label}_engine_cut_ge_10pct",
+                    )
+                    self.assertLessEqual(
+                        host_compiled * 100,
+                        host_tokens_before * 90,
+                        f"gate:todo_recovery_{case_label}_host_cut_ge_10pct",
+                    )
+
+                    transport = _SyntheticChatCompletionsTransport()
+                    _, assembled, _ = _assemble_and_capture_chat_messages(
+                        agent,
+                        turn_messages,
+                        current_turn_user_idx=len(turn_messages) - 1,
+                        active_system_prompt=_SYSTEM_PROMPT,
+                        transport=transport,
+                        api_request_id=f"todo_rec_{case_label}_req_1",
+                        effective_task_id=f"todo_rec_{case_label}_task_1",
+                        turn_id=f"todo_rec_{case_label}_turn_1",
+                    )
+                    api_messages = copy.deepcopy(assembled.api_messages)
+
+                    error_msg = (
+                        f"This model's maximum context length is {eng.context_length} tokens. "
+                        f"However, your messages resulted in {eng.context_length + 4096} tokens."
+                    )
+                    api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                    classified, used_host_classifier = _classify_overflow_error(
+                        agent_error_classifier,
+                        api_error,
+                        status_code=400,
+                    )
+                    self.assertTrue(
+                        used_host_classifier,
+                        f"gate:todo_recovery_{case_label}_used_host_classifier",
+                    )
+                    retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                    pos_args, kw_args = self._bind_recover_from_overflow_args(
+                        agent_turn_overflow.recover_from_overflow,
+                        {
+                            "agent": agent,
+                            "api_error": api_error,
+                            "classified": classified,
+                            "_retry": retry_state,
+                            "retry": retry_state,
+                            "status_code": 400,
+                            "error_msg": error_msg,
+                            "wrapped_output_cap_budget": None,
+                            "messages": turn_messages,
+                            "api_messages": api_messages,
+                            "system_message": _SYSTEM_PROMPT,
+                            "active_system_prompt": _SYSTEM_PROMPT,
+                            "conversation_history": persisted_history,
+                            "approx_tokens": approx_tokens_before,
+                            "compression_attempts": 0,
+                            "max_compression_attempts": 3,
+                            "api_call_count": 1,
+                            "effective_task_id": f"todo_rec_{case_label}_task_1",
+                        },
+                        gate_prefix=f"todo_rec_{case_label}",
+                    )
+                    if "wrapped_output_cap_budget" in kw_args:
+                        kw_args["wrapped_output_cap_budget"] = None
+
+                    aux_calls, stub_aux = _make_aux_llm_stub(
+                        "Compact overflow recovery summary with live todo list."
+                    )
+                    with (
+                        mock.patch.object(
+                            eng._stock,
+                            "compress",
+                            wraps=eng._stock.compress,
+                        ) as stock_spy,
+                        mock.patch.object(
+                            agent_auxiliary_client,
+                            "call_llm",
+                            side_effect=stub_aux,
+                        ),
+                    ):
+                        verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                        stock_calls = stock_spy.call_count
+
+                    db.close()
+                    db_closed = True
+                finally:
+                    if not db_closed:
+                        db.close()
+
+                verdict_action = getattr(verdict, "action", None)
+                verdict_result = getattr(verdict, "result", None)
+                verdict_messages = getattr(verdict, "messages", None)
+
+                self.assertEqual(stock_calls, 0, f"gate:todo_recovery_{case_label}_stock_zero")
+                self.assertEqual(
+                    verdict_action,
+                    "break",
+                    f"gate:todo_recovery_{case_label}_first_pass_break",
+                )
+                self.assertIsNone(
+                    verdict_result,
+                    f"gate:todo_recovery_{case_label}_no_compression_exhausted",
+                )
+                self.assertIsInstance(verdict_messages, list)
+                assert isinstance(verdict_messages, list)
+                host_tokens_after = agent_model_metadata.estimate_messages_tokens_rough(
+                    verdict_messages
+                )
+                shrank_host = bool(
+                    len(verdict_messages) < rows_before
+                    or (host_tokens_after > 0 and host_tokens_after < host_tokens_before * 0.95)
+                )
+                self.assertTrue(shrank_host, f"gate:todo_recovery_{case_label}_conversation_shrank")
+
+                if expect_aux:
+                    self.assertEqual(
+                        len(aux_calls),
+                        1,
+                        f"gate:todo_recovery_{case_label}_aux_tried_once",
+                    )
+                    self.assertIn(
+                        "[HCC COMPACTED SUMMARY]",
+                        _flatten_rows(verdict_messages),
+                        f"gate:todo_recovery_{case_label}_summary_present",
+                    )
+                    self.assertLess(
+                        len(verdict_messages),
+                        rows_before,
+                        f"gate:todo_recovery_{case_label}_rows_reduced",
+                    )
+                else:
+                    self.assertEqual(
+                        len(aux_calls),
+                        0,
+                        f"gate:todo_recovery_{case_label}_direct_commit_aux_zero",
+                    )
+                    self.assertEqual(
+                        len(verdict_messages),
+                        rows_before,
+                        f"gate:todo_recovery_{case_label}_direct_commit_same_rows",
+                    )
+
+                reopened_db = hermes_state.SessionDB(db_path)
+                try:
+                    reopened_active = reopened_db.get_messages_as_conversation(session_id)
+                    reopened_full = reopened_db.get_messages_as_conversation(
+                        session_id,
+                        include_compacted=True,
+                    )
+                finally:
+                    reopened_db.close()
+
+                self.assertEqual(
+                    _canonical_conversation_rows(reopened_active),
+                    _canonical_conversation_rows(verdict_messages),
+                    f"gate:todo_recovery_{case_label}_db_active_matches_committed",
+                )
+                self.assertEqual(
+                    _strip_row_id(reopened_full[: len(frozen_persisted_stripped)]),
+                    frozen_persisted_stripped,
+                    f"gate:todo_recovery_{case_label}_originals_retrievable",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
