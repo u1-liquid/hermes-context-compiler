@@ -10387,7 +10387,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         """Persist rows and reattach live replay and reasoning fields."""
         live_rows = cls._persist_and_reattach_opaque_rows(db, session_id, rows)
         for live_row, src_row in zip(live_rows, rows):
-            for key in ("reasoning", "reasoning_content"):
+            for key in ("reasoning", "reasoning_content", "codex_message_items"):
                 if key in src_row:
                     live_row[key] = copy.deepcopy(src_row[key])
         return live_rows
@@ -11158,9 +11158,10 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         for i in range(steps):
             call_id = f"call_inflight_codex_{i:02d}"
             target_path = f"src/audit/codex_mod_{i:02d}.py"
+            step_text = f"INFLIGHT_CODEX_STEP_{i:02d}: inspecting {target_path}."
             asst_row: dict[str, Any] = {
                 "role": "assistant",
-                "content": f"INFLIGHT_CODEX_STEP_{i:02d}: inspecting {target_path}.",
+                "content": step_text,
                 "codex_reasoning_items": [
                     {
                         "type": "reasoning",
@@ -11170,6 +11171,15 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                         "_issuer_kind": "codex_backend",
                         "_issuer_model": "gpt-5.4",
                         "_codex_output_index": 0,
+                    }
+                ],
+                "codex_message_items": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "id": f"msg_inflight_codex_{i:02d}",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": step_text}],
                     }
                 ],
                 "tool_calls": [
@@ -11208,6 +11218,51 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         latest_call_id: str,
         gate_prefix: str,
     ) -> None:
+        import selection
+
+        out_turn_start = selection._current_turn_start_index(rows_out)
+        self.assertGreaterEqual(out_turn_start, 0, f"gate:{gate_prefix}_codex_turn_start")
+        turn_rows = rows_out[out_turn_start:]
+        checked_msg_items = 0
+        for rel_i, row in enumerate(turn_rows):
+            if row.get("role") != "assistant":
+                continue
+            if str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]"):
+                continue
+            msg_items = row.get("codex_message_items")
+            self.assertIsInstance(
+                msg_items,
+                list,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_keeps_message_items",
+            )
+            self.assertTrue(
+                bool(msg_items),
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_message_items_nonempty",
+            )
+            checked_msg_items += 1
+            for item_i, item in enumerate(msg_items):
+                self.assertIsInstance(item, dict)
+                self.assertNotIn(
+                    "id",
+                    item,
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_item_{item_i}_no_id",
+                )
+                self.assertEqual(
+                    item.get("status"),
+                    "completed",
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_item_{item_i}_status_unchanged",
+                )
+                self.assertEqual(
+                    item.get("content"),
+                    [{"type": "output_text", "text": row.get("content")}],
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_item_{item_i}_content_unchanged",
+                )
+        self.assertGreaterEqual(
+            checked_msg_items,
+            1,
+            f"gate:{gate_prefix}_codex_checked_at_least_one_message_item",
+        )
+
         wire_items = to_responses_fn(
             copy.deepcopy(rows_out),
             current_issuer_kind="codex_backend",
@@ -11241,6 +11296,38 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 str(ri.get("encrypted_content", "")),
                 f"gate:{gate_prefix}_codex_wire_no_inflight_encrypted_reasoning",
             )
+        turn_wire_items = to_responses_fn(
+            copy.deepcopy(turn_rows),
+            current_issuer_kind="codex_backend",
+            current_issuer_model="gpt-5.4",
+            replay_encrypted_reasoning=True,
+        )
+        turn_wire_asst_ids = [
+            it.get("id")
+            for it in turn_wire_items
+            if isinstance(it, dict)
+            and it.get("type") == "message"
+            and it.get("role") == "assistant"
+            and it.get("id")
+        ]
+        self.assertEqual(
+            turn_wire_asst_ids,
+            [],
+            f"gate:{gate_prefix}_codex_wire_no_inflight_message_ids",
+        )
+        full_wire_inflight_ids = [
+            it.get("id")
+            for it in wire_items
+            if isinstance(it, dict)
+            and it.get("type") == "message"
+            and it.get("role") == "assistant"
+            and str(it.get("id") or "").startswith("msg_inflight_codex_")
+        ]
+        self.assertEqual(
+            full_wire_inflight_ids,
+            [],
+            f"gate:{gate_prefix}_codex_wire_no_inflight_msg_id_on_full_wire",
+        )
 
     def test_inflight_codex_single_loop_compacts_all_legs(self) -> None:
         """A Codex-encrypted in-flight tool loop that alone exceeds the window compacts on automatic over-window, recovery, and manual legs with zero stock calls, no PreflightCompressionTimedOut, no compression_exhausted, intact function_call/output pairs, and full in-turn encrypted reasoning removal."""
@@ -11689,6 +11776,20 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                             f"gate:inflight_inwin_anth_wire_keeps_sig_{step_i:02d}",
                         )
                 else:
+                    for step_i in range(4):
+                        expected_msg_id = f"msg_inflight_codex_{step_i:02d}"
+                        asst_idx = cur_user_idx + 1 + step_i * 2
+                        msg_items = result[asst_idx].get("codex_message_items")
+                        self.assertIsInstance(
+                            msg_items,
+                            list,
+                            f"gate:inflight_inwin_codex_keeps_msg_items_{step_i:02d}",
+                        )
+                        self.assertEqual(
+                            msg_items[0].get("id"),
+                            expected_msg_id,
+                            f"gate:inflight_inwin_codex_msg_id_byte_identical_{step_i:02d}",
+                        )
                     wire_items = agent_codex_adapter._chat_messages_to_responses_input(
                         copy.deepcopy(result),
                         current_issuer_kind="codex_backend",
@@ -11863,6 +11964,1041 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 if has_ckpt:
                     self.assertTrue(ckpt_found, f"gate:persist_{label}_native_ckpt_preserved")
+
+    def _assert_pairs_intact(
+        self,
+        rows_out: list[dict[str, Any]],
+        *,
+        gate_prefix: str,
+    ) -> None:
+        idx = 0
+        n = len(rows_out)
+        while idx < n:
+            row = rows_out[idx]
+            role = row.get("role")
+            self.assertNotEqual(role, "tool", f"gate:{gate_prefix}_no_orphan_tool_at_{idx}")
+            tcs = row.get("tool_calls")
+            if role == "assistant" and isinstance(tcs, list) and tcs:
+                declared = [tc["id"] for tc in tcs]
+                j = idx + 1
+                matched: list[str] = []
+                while j < n and rows_out[j].get("role") == "tool":
+                    matched.append(rows_out[j].get("tool_call_id"))
+                    j += 1
+                self.assertEqual(
+                    set(matched),
+                    set(declared),
+                    f"gate:{gate_prefix}_pair_exact_at_{idx}",
+                )
+                self.assertEqual(
+                    len(matched),
+                    len(declared),
+                    f"gate:{gate_prefix}_pair_count_at_{idx}",
+                )
+                idx = j
+                continue
+            idx += 1
+
+    def _assert_turn_rows_have_no_reasoning(
+        self,
+        turn_rows: list[dict[str, Any]],
+        *,
+        gate_prefix: str,
+    ) -> None:
+        forbidden_keys = (
+            "codex_reasoning_items",
+            "reasoning_details",
+            "encrypted_content",
+            "anthropic_content_blocks",
+            "_anthropic_content_blocks",
+            "reasoning",
+            "reasoning_content",
+        )
+        for rel_i, row in enumerate(turn_rows):
+            for key in forbidden_keys:
+                self.assertNotIn(
+                    key,
+                    row,
+                    f"gate:{gate_prefix}_no_{key}_on_turn_row_{rel_i}",
+                )
+            content = row.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        self.assertNotIn(
+                            part.get("type"),
+                            ("thinking", "redacted_thinking"),
+                            f"gate:{gate_prefix}_no_thinking_part_on_turn_row_{rel_i}",
+                        )
+                        self.assertFalse(
+                            bool(part.get("signature")),
+                            f"gate:{gate_prefix}_no_signature_part_on_turn_row_{rel_i}",
+                        )
+                        self.assertFalse(
+                            bool(part.get("encrypted_content")),
+                            f"gate:{gate_prefix}_no_encrypted_part_on_turn_row_{rel_i}",
+                        )
+
+    @staticmethod
+    def _build_inflight_older_tool_steps(n: int, words: int) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for i in range(n):
+            cid = f"toolu_older_step_{i:02d}"
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"OLDER_STEP_{i:02d}: reading module.",
+                    "reasoning_details": [
+                        {
+                            "type": "thinking",
+                            "thinking": f"older deliberation {i:02d}",
+                            "signature": f"sig_older_step_{i:02d}",
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": f"src/audit/older_{i:02d}.py"}),
+                            },
+                        }
+                    ],
+                }
+            )
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": "read_file",
+                    "content": (
+                        f"FILE src/audit/older_{i:02d}.py exit=0\n"
+                        + (f"step_{i:02d}_detail " * words)
+                    ),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _sized_text_for_token_goal(
+        prefix: str,
+        token_goal: int,
+        fixed_rows: list[dict[str, Any]],
+        key_row: dict[str, Any],
+    ) -> str:
+        """Return text so count_messages_tokens(fixed_rows + [key_row(content=text)]) is as close as possible to token_goal."""
+        import selection
+
+        lo, hi = 1, 400000
+        best = prefix
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            text = prefix + ("w " * mid)
+            trial = dict(key_row)
+            trial["content"] = text
+            tok = selection.count_messages_tokens(fixed_rows + [trial])[0]
+            if tok <= token_goal:
+                best = text
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def test_inflight_latest_step_hard_protected(self) -> None:
+        """Tier 2 hard-protects the latest assistant step and its tool result (or plain final assistant step) when near the leg target, and fails closed returning the same input list when the latest step alone exceeds the target."""
+        import selection
+
+        user = {"role": "user", "content": "LATEST_STEP_USER: inspect modules and report."}
+        older = self._build_inflight_older_tool_steps(14, 1100)
+
+        cases = (
+            ("tool_latest_near_auto", "auto", -350, False, True),
+            ("tool_latest_near_recovery", "recovery", -350, False, True),
+            ("plain_final_near_manual", "manual", -1000, True, True),
+            ("tool_latest_over_recovery", "recovery", None, False, False),
+            ("plain_final_over_manual", "manual", None, True, False),
+        )
+        for label, leg, delta_from_thr, plain_final, expect_commit in cases:
+            home_dir = self.root / f"hermes_home_latest_step_{label}"
+            with (
+                self.subTest(case=label),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                thr = int(eng.threshold_tokens)
+                goal = thr + delta_from_thr if delta_from_thr is not None else int(thr * 1.2)
+
+                if plain_final:
+                    key_row: dict[str, Any] = {"role": "assistant", "content": ""}
+                    text = self._sized_text_for_token_goal(
+                        "FINAL_ANSWER_MARKER: ",
+                        goal,
+                        [user],
+                        key_row,
+                    )
+                    latest_rows: list[dict[str, Any]] = [{"role": "assistant", "content": text}]
+                else:
+                    asst: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": "LATEST_STEP_ASST: reading the large module.",
+                        "reasoning_details": [
+                            {
+                                "type": "thinking",
+                                "thinking": "latest step deliberation",
+                                "signature": "sig_latest_step_01",
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": "toolu_latest_step_01",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "src/audit/latest_big.py"}),
+                                },
+                            }
+                        ],
+                    }
+                    key_row = {
+                        "role": "tool",
+                        "tool_call_id": "toolu_latest_step_01",
+                        "name": "read_file",
+                        "content": "",
+                    }
+                    text = self._sized_text_for_token_goal(
+                        "FILE src/audit/latest_big.py exit=0\nLATEST_STEP_MARKER\n",
+                        goal,
+                        [user, asst],
+                        key_row,
+                    )
+                    tool = dict(key_row)
+                    tool["content"] = text
+                    latest_rows = [asst, tool]
+
+                rows = [copy.deepcopy(user)] + copy.deepcopy(older) + latest_rows
+                inp = copy.deepcopy(rows)
+                frozen = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                aux_calls, aux_fn = _make_aux_llm_stub("Compact summary of earlier steps.")
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(
+                        inp,
+                        current_tokens=raw_tok + 200,
+                        force=(leg == "manual"),
+                        bypass_cooldown=(leg == "recovery"),
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:latest_step_{label}_stock_zero")
+                if expect_commit:
+                    self.assertIsNot(out, inp, f"gate:latest_step_{label}_committed")
+                    self.assertLess(len(out), len(inp), f"gate:latest_step_{label}_fewer_rows")
+                    out_tok = selection.count_messages_tokens(out)[0]
+                    self.assertLessEqual(
+                        out_tok,
+                        eng.threshold_tokens,
+                        f"gate:latest_step_{label}_fits_target",
+                    )
+                    self.assertGreaterEqual(len(aux_calls), 1, f"gate:latest_step_{label}_aux_called")
+                    self.assertEqual(
+                        out[0].get("role"),
+                        "user",
+                        f"gate:latest_step_{label}_user_role",
+                    )
+                    self.assertEqual(
+                        out[0].get("content"),
+                        user["content"],
+                        f"gate:latest_step_{label}_user_content_identical",
+                    )
+                    if plain_final:
+                        self.assertEqual(
+                            out[-1].get("role"),
+                            "assistant",
+                            f"gate:latest_step_{label}_final_asst_role",
+                        )
+                        self.assertEqual(
+                            out[-1].get("content"),
+                            latest_rows[-1]["content"],
+                            f"gate:latest_step_{label}_final_content_identical",
+                        )
+                    else:
+                        self._assert_pairs_intact(out, gate_prefix=f"latest_step_{label}")
+                        self.assertGreaterEqual(
+                            len(out),
+                            3,
+                            f"gate:latest_step_{label}_has_latest_pair",
+                        )
+                        self.assertEqual(
+                            out[-2].get("role"),
+                            "assistant",
+                            f"gate:latest_step_{label}_latest_asst_role",
+                        )
+                        self.assertEqual(
+                            out[-2].get("tool_calls"),
+                            latest_rows[0]["tool_calls"],
+                            f"gate:latest_step_{label}_latest_asst_tool_calls_identical",
+                        )
+                        self.assertEqual(
+                            out[-1].get("role"),
+                            "tool",
+                            f"gate:latest_step_{label}_latest_tool_role",
+                        )
+                        self.assertEqual(
+                            out[-1].get("tool_call_id"),
+                            latest_rows[1]["tool_call_id"],
+                            f"gate:latest_step_{label}_latest_tool_call_id_identical",
+                        )
+                        self.assertEqual(
+                            out[-1].get("content"),
+                            latest_rows[1]["content"],
+                            f"gate:latest_step_{label}_latest_tool_content_identical",
+                        )
+                    out_turn_start = selection._current_turn_start_index(out)
+                    self.assertGreaterEqual(out_turn_start, 0, f"gate:latest_step_{label}_turn_start")
+                    self._assert_turn_rows_have_no_reasoning(
+                        out[out_turn_start:],
+                        gate_prefix=f"latest_step_{label}",
+                    )
+                else:
+                    self.assertIs(out, inp, f"gate:latest_step_{label}_fail_closed_same_list")
+                    self.assertEqual(out, frozen, f"gate:latest_step_{label}_fail_closed_unchanged")
+
+    def test_inflight_duplicate_read_strips_turn_reasoning_all_legs(self) -> None:
+        """Mechanical trimming of an identical duplicate read inside the in-flight turn counts as compaction of the turn: reasoning is removed from every surviving row of the turn on automatic, recovery, and manual legs, persistence identity drops only on changed/stripped rows, and the Anthropic wire has no thinking in the loop."""
+        import selection
+
+        rows: list[dict[str, Any]] = []
+        for i in range(12):
+            rows.append({"role": "user", "content": f"DUP_HIST_USER_{i:02d}: review notes {i:02d}."})
+            cid = f"toolu_dup_hist_{i:02d}"
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"DUP_HIST_ASST_{i:02d}: looking at notes {i:02d}.",
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": f"docs/audit/notes_{i:02d}.md"}),
+                            },
+                        }
+                    ],
+                }
+            )
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": "read_file",
+                    "content": (
+                        f"FILE docs/audit/notes_{i:02d}.md exit=0\n"
+                        + (f"note_{i:02d}_token " * 1500)
+                    ),
+                }
+            )
+            rows.append(
+                {"role": "assistant", "content": f"DUP_HIST_DONE_{i:02d}: notes {i:02d} reviewed."}
+            )
+
+        cur_user_idx = len(rows)
+        rows.append({"role": "user", "content": "DUP_TURN_USER: compare the modules."})
+        same_body = "FILE src/audit/x.py exit=0\n" + ("x_module_line = 1\n" * 120)
+        for i, path in enumerate(
+            ("src/audit/x.py", "src/audit/y.py", "src/audit/x.py", "src/audit/z.py")
+        ):
+            cid = f"toolu_dup_turn_{i:02d}"
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"DUP_TURN_STEP_{i:02d}: reading {path}.",
+                    "reasoning_details": [
+                        {
+                            "type": "thinking",
+                            "thinking": f"dup turn deliberation {i:02d}",
+                            "signature": f"sig_dup_turn_{i:02d}",
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": path}),
+                            },
+                        }
+                    ],
+                }
+            )
+            body = (
+                same_body
+                if path.endswith("x.py")
+                else f"FILE {path} exit=0\n" + (f"other_{i:02d}_line = 1\n" * 120)
+            )
+            rows.append({"role": "tool", "tool_call_id": cid, "name": "read_file", "content": body})
+
+        for idx, row in enumerate(rows):
+            row["message_uid"] = f"uid_dup_{idx:03d}"
+            row["_db_persisted"] = True
+            row["_row_id"] = idx + 1
+
+        legs = (
+            ("auto", False, False, False),
+            ("recovery", False, True, False),
+            ("manual", True, False, True),
+        )
+        for leg, force_flag, bypass_flag, aux_fails in legs:
+            home_dir = self.root / f"hermes_home_dup_read_{leg}"
+            with (
+                self.subTest(leg=leg),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import anthropic_message_convert as agent_anth_conv
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                inp = copy.deepcopy(rows)
+                frozen = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertGreater(
+                    raw_tok,
+                    eng.context_length,
+                    f"gate:dup_read_{leg}_precondition_over_window",
+                )
+
+                if aux_fails:
+                    aux_calls, aux_fn = _make_failing_aux_llm_stub(
+                        RuntimeError("synthetic aux unavailable on manual compiled fallback")
+                    )
+                else:
+                    aux_calls, aux_fn = _make_aux_llm_stub("Should not be called on direct compiled commit.")
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(
+                        inp,
+                        current_tokens=raw_tok + 200,
+                        force=force_flag,
+                        bypass_cooldown=bypass_flag,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:dup_read_{leg}_stock_zero")
+                self.assertEqual(
+                    len(aux_calls),
+                    1 if aux_fails else 0,
+                    f"gate:dup_read_{leg}_aux_call_count",
+                )
+                self.assertIsNot(out, inp, f"gate:dup_read_{leg}_committed")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:dup_read_{leg}_fewer_tokens")
+                self.assertLessEqual(
+                    out_tok,
+                    eng.threshold_tokens,
+                    f"gate:dup_read_{leg}_fits_target",
+                )
+                self._assert_pairs_intact(out, gate_prefix=f"dup_read_{leg}")
+
+                out_turn_start = selection._current_turn_start_index(out)
+                self.assertGreaterEqual(out_turn_start, 0, f"gate:dup_read_{leg}_turn_start")
+                turn_out = out[out_turn_start:]
+                turn_in = frozen[cur_user_idx:]
+                self.assertEqual(
+                    len(turn_out),
+                    len(turn_in),
+                    f"gate:dup_read_{leg}_turn_row_count_preserved",
+                )
+
+                changed_content_indices = [
+                    k
+                    for k, (a, b) in enumerate(zip(turn_in, turn_out))
+                    if a.get("content") != b.get("content")
+                ]
+                self.assertEqual(
+                    changed_content_indices,
+                    [2],
+                    f"gate:dup_read_{leg}_duplicate_tool_only_content_change",
+                )
+                self.assertIn(
+                    "duplicate read omitted",
+                    str(turn_out[2].get("content", "")),
+                    f"gate:dup_read_{leg}_duplicate_tool_omitted_marker",
+                )
+                self._assert_turn_rows_have_no_reasoning(
+                    turn_out,
+                    gate_prefix=f"dup_read_{leg}",
+                )
+
+                for unchanged_idx in (0, 4, 6, 8):
+                    self.assertEqual(
+                        turn_out[unchanged_idx],
+                        turn_in[unchanged_idx],
+                        f"gate:dup_read_{leg}_unchanged_row_{unchanged_idx}_keeps_identity",
+                    )
+                for changed_idx in (1, 2, 3, 5, 7):
+                    for pid_key in _PERSISTENCE_IDENTITY_KEYS:
+                        self.assertNotIn(
+                            pid_key,
+                            turn_out[changed_idx],
+                            f"gate:dup_read_{leg}_changed_row_{changed_idx}_drops_{pid_key}",
+                        )
+
+                self._assert_anthropic_inflight_wire_valid(
+                    out,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    cur_user_text=str(turn_in[0]["content"]),
+                    latest_call_id="toolu_dup_turn_03",
+                    gate_prefix=f"dup_read_{leg}",
+                )
+
+    def test_inflight_short_reasoning_heavy_loop_relaxes_tail_in_tier2(self) -> None:
+        """When tier 2 runs on a short reasoning-dominated loop sitting entirely inside protect_last_n whose stripped estimate fits budget, soft-tail relaxation releases at least one older step so compaction commits with no reasoning remaining."""
+        import selection
+
+        rows: list[dict[str, Any]] = [
+            {"role": "user", "content": "SHORT_LOOP_USER: audit three modules."}
+        ]
+        for i in range(3):
+            cid = f"toolu_short_loop_{i:02d}"
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": f"SHORT_LOOP_THINK_{i:02d} " + ("deliberation " * 7200),
+                            "signature": f"sig_short_loop_{i:02d}",
+                        },
+                        {"type": "text", "text": f"SHORT_LOOP_STEP_{i:02d}: reading."},
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": f"src/audit/short_{i:02d}.py"}),
+                            },
+                        }
+                    ],
+                }
+            )
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": "read_file",
+                    "content": (
+                        f"FILE src/audit/short_{i:02d}.py exit=0\n"
+                        f"SHORT_LOOP_MARKER_{i:02d}\n"
+                        + ("line " * 200)
+                    ),
+                }
+            )
+
+        legs = (
+            ("auto", False, False),
+            ("recovery", False, True),
+            ("manual", True, False),
+        )
+        for leg, force_flag, bypass_flag in legs:
+            home_dir = self.root / f"hermes_home_short_loop_{leg}"
+            with (
+                self.subTest(leg=leg),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import anthropic_message_convert as agent_anth_conv
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                inp = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertGreater(
+                    raw_tok,
+                    eng.context_length,
+                    f"gate:short_loop_{leg}_precondition_over_window",
+                )
+                self.assertGreaterEqual(
+                    int(eng.protect_last_n),
+                    len(inp),
+                    f"gate:short_loop_{leg}_precondition_all_within_protect_last_n",
+                )
+
+                aux_calls, aux_fn = _make_aux_llm_stub("Compact summary of step 0.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(
+                        inp,
+                        current_tokens=raw_tok + 200,
+                        force=force_flag,
+                        bypass_cooldown=bypass_flag,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:short_loop_{leg}_stock_zero")
+                self.assertEqual(len(aux_calls), 1, f"gate:short_loop_{leg}_aux_once")
+                self.assertIsNot(out, inp, f"gate:short_loop_{leg}_committed")
+                self.assertLess(len(out), len(inp), f"gate:short_loop_{leg}_fewer_rows")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLessEqual(
+                    out_tok,
+                    eng.threshold_tokens,
+                    f"gate:short_loop_{leg}_fits_target",
+                )
+                flat_out = _flatten_rows(out)
+                self.assertIn(
+                    "[HCC COMPACTED SUMMARY]",
+                    flat_out,
+                    f"gate:short_loop_{leg}_summary_present",
+                )
+                self.assertNotIn(
+                    "SHORT_LOOP_MARKER_00",
+                    flat_out,
+                    f"gate:short_loop_{leg}_oldest_step_summarized",
+                )
+                self.assertEqual(
+                    out[-2].get("tool_calls"),
+                    rows[-2]["tool_calls"],
+                    f"gate:short_loop_{leg}_latest_asst_preserved",
+                )
+                self.assertEqual(
+                    out[-1].get("content"),
+                    rows[-1]["content"],
+                    f"gate:short_loop_{leg}_latest_tool_preserved",
+                )
+                self._assert_pairs_intact(out, gate_prefix=f"short_loop_{leg}")
+                out_turn_start = selection._current_turn_start_index(out)
+                self.assertGreaterEqual(out_turn_start, 0, f"gate:short_loop_{leg}_turn_start")
+                self._assert_turn_rows_have_no_reasoning(
+                    out[out_turn_start:],
+                    gate_prefix=f"short_loop_{leg}",
+                )
+                self._assert_anthropic_inflight_wire_valid(
+                    out,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    cur_user_text=str(rows[0]["content"]),
+                    latest_call_id="toolu_short_loop_02",
+                    gate_prefix=f"short_loop_{leg}",
+                )
+
+    def test_inflight_two_pass_tier1_suppresses_false_terminal_warning(self) -> None:
+        """When tier 2 follows a non-committing tier-1 pass on the automatic over-window leg, tier 1 does not emit a false terminal WARNING ('stopping without data loss' / 'returning input unchanged'), and last_compaction_error reflects the final outcome."""
+        import selection
+
+        rows: list[dict[str, Any]] = []
+        for i in range(20):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"BAND_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"BAND_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                }
+            )
+        cur_user_idx = len(rows)
+        rows.append({"role": "user", "content": "BAND_TURN_USER: audit modules."})
+        rows.extend(self._build_inflight_older_tool_steps(14, 1100))
+
+        home_dir = self.root / "hermes_home_double_pass_log"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_dir)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_dir,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(home_dir, self.work_cwd)
+            eng = agent.context_compressor
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            turn_tok = selection.count_messages_tokens(inp[cur_user_idx:])[0]
+            self.assertGreater(raw_tok, eng.context_length, "gate:double_pass_over_window")
+            self.assertGreater(turn_tok, eng.threshold_tokens, "gate:double_pass_turn_over_threshold")
+            self.assertLess(turn_tok, eng.context_length, "gate:double_pass_turn_under_window")
+
+            aux_calls, aux_fn = _make_failing_aux_llm_stub(
+                RuntimeError("synthetic aux unavailable")
+            )
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+            ):
+                out = eng.compress(
+                    inp,
+                    current_tokens=raw_tok + 200,
+                    force=False,
+                    bypass_cooldown=False,
+                )
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:double_pass_stock_zero")
+            self.assertEqual(len(aux_calls), 2, "gate:double_pass_both_tiers_ran")
+            self.assertIsNot(out, inp, "gate:double_pass_tier2_committed")
+            self.assertLess(len(out), len(inp), "gate:double_pass_fewer_rows")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:double_pass_fits_target")
+            self._assert_pairs_intact(out, gate_prefix="double_pass")
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:double_pass_turn_start")
+            self._assert_turn_rows_have_no_reasoning(
+                out[out_turn_start:],
+                gate_prefix="double_pass",
+            )
+            for rec in warn_logs.output:
+                self.assertNotIn(
+                    "stopping without data loss",
+                    rec,
+                    "gate:double_pass_no_false_stopping_warning",
+                )
+                self.assertNotIn(
+                    "returning input unchanged",
+                    rec,
+                    "gate:double_pass_no_false_unchanged_warning",
+                )
+            self.assertEqual(
+                eng.last_compaction_error,
+                "summarizer unavailable: SummarizerUnavailableError",
+                "gate:double_pass_last_error_matches_final",
+            )
+
+    def test_inflight_mixed_checkpoint_row_strips_other_reasoning(self) -> None:
+        """An in-turn row carrying both a genuine native compaction item and ordinary encrypted reasoning preserves the compaction item byte-identically (in order) while stripping all other reasoning from the row and wire and dropping persistence identity on the modified row."""
+        import engine
+        import selection
+
+        rows, cur_idx = self._build_inflight_codex_single_loop(steps=29, tool_words=380)
+        mixed_idx = len(rows) - 6
+        expected_ckpt = {
+            "type": "compaction",
+            "encrypted_content": "ckpt_inflight_mixed_opaque_01",
+            "_issuer_kind": "codex_backend",
+            "_issuer_model": "gpt-5.4",
+        }
+        rows[mixed_idx]["codex_reasoning_items"].append(copy.deepcopy(expected_ckpt))
+        rows[mixed_idx]["encrypted_content"] = "enc_mixed_row_level_reasoning"
+        rows[mixed_idx]["reasoning"] = "mixed row plain reasoning"
+
+        stamped = copy.deepcopy(rows)
+        for idx, r in enumerate(stamped):
+            r["message_uid"] = f"uid_mixed_{idx:03d}"
+            r["_db_persisted"] = True
+            r["_row_id"] = idx + 1
+        frozen = copy.deepcopy(stamped)
+
+        home_dir = self.root / "hermes_home_mixed_ckpt"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_dir)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _write_config(
+                home_dir,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(home_dir, self.work_cwd)
+            eng = agent.context_compressor
+            raw_tok = selection.count_messages_tokens(stamped)[0]
+            aux_calls, aux_fn = _make_aux_llm_stub("Compact summary of earlier Codex steps.")
+
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+            ):
+                out = eng.compress(
+                    stamped,
+                    current_tokens=raw_tok + 200,
+                    force=False,
+                    bypass_cooldown=False,
+                )
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:mixed_ckpt_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:mixed_ckpt_aux_called")
+            self.assertIsNot(out, stamped, "gate:mixed_ckpt_committed")
+            self.assertLess(len(out), len(stamped), "gate:mixed_ckpt_fewer_rows")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:mixed_ckpt_fits_target")
+
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:mixed_ckpt_turn_start")
+            turn_out = out[out_turn_start:]
+
+            self.assertEqual(
+                turn_out[0],
+                frozen[cur_idx],
+                "gate:mixed_ckpt_turn_user_byte_identical_with_ids",
+            )
+            self.assertEqual(
+                out[-1],
+                frozen[-1],
+                "gate:mixed_ckpt_latest_tool_byte_identical_with_ids",
+            )
+
+            mixed_matches = [
+                r for r in turn_out if r.get("content") == frozen[mixed_idx]["content"]
+            ]
+            self.assertEqual(len(mixed_matches), 1, "gate:mixed_ckpt_row_preserved")
+            mixed_out = mixed_matches[0]
+            self.assertEqual(
+                mixed_out.get("codex_reasoning_items"),
+                [expected_ckpt],
+                "gate:mixed_ckpt_keeps_only_compaction_item_byte_identical",
+            )
+            for forbidden in (
+                "encrypted_content",
+                "reasoning",
+                "reasoning_content",
+                "reasoning_details",
+                "anthropic_content_blocks",
+                "_anthropic_content_blocks",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    mixed_out,
+                    f"gate:mixed_ckpt_drops_{forbidden}",
+                )
+            mixed_msg_items = mixed_out.get("codex_message_items")
+            self.assertIsInstance(mixed_msg_items, list, "gate:mixed_ckpt_keeps_message_items")
+            assert isinstance(mixed_msg_items, list)
+            for item in mixed_msg_items:
+                self.assertNotIn("id", item, "gate:mixed_ckpt_drops_message_item_id")
+                self.assertEqual(
+                    item.get("status"),
+                    "completed",
+                    "gate:mixed_ckpt_message_item_status_unchanged",
+                )
+            for pid_key in _PERSISTENCE_IDENTITY_KEYS:
+                self.assertNotIn(
+                    pid_key,
+                    mixed_out,
+                    f"gate:mixed_ckpt_changed_row_drops_{pid_key}",
+                )
+
+            wire_items = agent_codex_adapter._chat_messages_to_responses_input(
+                copy.deepcopy(turn_out),
+                current_issuer_kind="codex_backend",
+                current_issuer_model="gpt-5.4",
+                replay_encrypted_reasoning=True,
+            )
+            wire_reasoning = [
+                it for it in wire_items if isinstance(it, dict) and it.get("type") == "reasoning"
+            ]
+            self.assertEqual(
+                wire_reasoning,
+                [],
+                "gate:mixed_ckpt_wire_no_reasoning_items",
+            )
+            wire_asst_ids = [
+                it.get("id")
+                for it in wire_items
+                if isinstance(it, dict)
+                and it.get("type") == "message"
+                and it.get("role") == "assistant"
+                and it.get("id")
+            ]
+            self.assertEqual(
+                wire_asst_ids,
+                [],
+                "gate:mixed_ckpt_wire_no_message_item_ids",
+            )
+
+        # Order preservation for multiple compaction items around an ordinary reasoning item,
+        # and byte-identity when a checkpoint row carries no other reasoning.
+        ckpt_a = {"type": "compaction", "encrypted_content": "ckpt_order_a"}
+        ckpt_b = {"type": "compaction", "encrypted_content": "ckpt_order_b"}
+        multi_row = {
+            "role": "assistant",
+            "content": "checkpoint carrier",
+            "codex_reasoning_items": [
+                copy.deepcopy(ckpt_a),
+                {"type": "reasoning", "id": "rs_mid", "encrypted_content": "enc_mid"},
+                copy.deepcopy(ckpt_b),
+            ],
+            "reasoning": "plain reasoning to drop",
+        }
+        multi_clean = engine._strip_row_opaque_reasoning(multi_row)
+        self.assertEqual(
+            multi_clean.get("codex_reasoning_items"),
+            [ckpt_a, ckpt_b],
+            "gate:mixed_ckpt_preserves_compaction_item_order",
+        )
+        self.assertNotIn("reasoning", multi_clean, "gate:mixed_ckpt_multi_drops_plain_reasoning")
+
+        pure_ckpt_row = {
+            "role": "assistant",
+            "content": "pure checkpoint",
+            "codex_reasoning_items": [copy.deepcopy(ckpt_a)],
+        }
+        self.assertEqual(
+            engine._strip_row_opaque_reasoning(pure_ckpt_row),
+            pure_ckpt_row,
+            "gate:mixed_ckpt_pure_row_byte_identical",
+        )
+
+    def test_summarizer_strip_drops_tool_anthropic_content_blocks(self) -> None:
+        """The summarizer input sanitizer drops _anthropic_content_blocks on tool rows (including content=None) and leaves codex_message_items ids untouched, while the in-turn strip helper keeps its tool-row exception."""
+        import engine
+        import summarizer
+
+        stash = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "QUJD" * 40,
+                },
+            }
+        ]
+        tool_row: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": "call_vision_1",
+            "name": "vision_capture",
+            "content": None,
+            "_anthropic_content_blocks": copy.deepcopy(stash),
+        }
+        codex_row: dict[str, Any] = {
+            "role": "assistant",
+            "content": "checked",
+            "codex_reasoning_items": [
+                {"type": "reasoning", "id": "rs_sum_1", "encrypted_content": "enc_sum_1"}
+            ],
+            "codex_message_items": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "msg_sum_1",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "checked"}],
+                }
+            ],
+        }
+        cleaned = engine._strip_opaque_reasoning_for_summarizer(
+            [copy.deepcopy(tool_row), copy.deepcopy(codex_row)]
+        )
+        self.assertEqual(len(cleaned), 2, "gate:summarizer_strip_row_count")
+        self.assertNotIn(
+            "_anthropic_content_blocks",
+            cleaned[0],
+            "gate:summarizer_strip_drops_tool_anthropic_blocks",
+        )
+        formatted = summarizer._format_row_for_summary(cleaned[0])
+        self.assertNotIn(
+            "QUJDQUJD",
+            formatted,
+            "gate:summarizer_format_no_base64_leak",
+        )
+        self.assertNotIn(
+            "codex_reasoning_items",
+            cleaned[1],
+            "gate:summarizer_strip_drops_codex_reasoning",
+        )
+        self.assertEqual(
+            cleaned[1]["codex_message_items"][0].get("id"),
+            "msg_sum_1",
+            "gate:summarizer_strip_no_codex_message_id_edit",
+        )
+        inflight_tool = engine._strip_row_opaque_reasoning(copy.deepcopy(tool_row))
+        self.assertEqual(
+            inflight_tool.get("_anthropic_content_blocks"),
+            stash,
+            "gate:inflight_strip_keeps_tool_nonreasoning_blocks",
+        )
 
 
 if __name__ == "__main__":

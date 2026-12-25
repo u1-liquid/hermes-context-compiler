@@ -341,18 +341,40 @@ def _part_has_opaque_reasoning(part: Any) -> bool:
     return False
 
 
+def _is_compaction_item(item: Any) -> bool:
+    return isinstance(item, Mapping) and item.get("type") == "compaction"
+
+
 def _strip_row_opaque_reasoning(row: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of row with opaque reasoning fields and content blocks removed.
 
-    Genuine native compaction checkpoints (``type == "compaction"``) are preserved unchanged.
+    Genuine native compaction items (``type == "compaction"``) are preserved byte-identically
+    in their original order while any other reasoning items, parts, or keys on the same row
+    are removed.
     """
-    if _row_has_compaction_state(row):
-        return copy.deepcopy(row)
     is_tool_row = row.get("role") == "tool"
-    had_codex_reasoning = "codex_reasoning_items" in row
+    is_row_compaction = row.get("type") == "compaction"
+    stripped_codex_reasoning = False
     cleaned: dict[str, Any] = {}
     for k, v in row.items():
         if k in _OPAQUE_REASONING_ROW_KEYS:
+            if k in ("codex_reasoning_items", "reasoning_details"):
+                if isinstance(v, list):
+                    kept_compaction = [
+                        copy.deepcopy(item) for item in v if _is_compaction_item(item)
+                    ]
+                    if kept_compaction:
+                        cleaned[k] = kept_compaction
+                        if k == "codex_reasoning_items" and len(kept_compaction) < len(v):
+                            stripped_codex_reasoning = True
+                    elif k == "codex_reasoning_items":
+                        stripped_codex_reasoning = True
+                elif k == "codex_reasoning_items":
+                    stripped_codex_reasoning = True
+                continue
+            if k == "encrypted_content" and is_row_compaction:
+                cleaned[k] = copy.deepcopy(v)
+                continue
             if (
                 is_tool_row
                 and k == "_anthropic_content_blocks"
@@ -362,7 +384,7 @@ def _strip_row_opaque_reasoning(row: dict[str, Any]) -> dict[str, Any]:
                 cleaned[k] = copy.deepcopy(v)
             continue
         cleaned[k] = copy.deepcopy(v)
-    if had_codex_reasoning and isinstance(cleaned.get("codex_message_items"), list):
+    if stripped_codex_reasoning and isinstance(cleaned.get("codex_message_items"), list):
         cleaned["codex_message_items"] = [
             {mk: mv for mk, mv in item.items() if mk != "id"}
             if isinstance(item, dict)
@@ -371,7 +393,9 @@ def _strip_row_opaque_reasoning(row: dict[str, Any]) -> dict[str, Any]:
         ]
     content = cleaned.get("content")
     if isinstance(content, list):
-        cleaned["content"] = [p for p in content if not _part_has_opaque_reasoning(p)]
+        cleaned["content"] = [
+            p for p in content if _is_compaction_item(p) or not _part_has_opaque_reasoning(p)
+        ]
     return cleaned
 
 
@@ -379,7 +403,28 @@ def _strip_opaque_reasoning_for_summarizer(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Return copies of non-protected rows with opaque reasoning removed before aux summarization."""
-    return [_strip_row_opaque_reasoning(row) for row in rows if isinstance(row, dict)]
+    sanitized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cleaned = {
+            k: copy.deepcopy(v)
+            for k, v in row.items()
+            if k not in _OPAQUE_REASONING_ROW_KEYS
+        }
+        content = cleaned.get("content")
+        if isinstance(content, list):
+            kept_parts: list[Any] = []
+            for part in content:
+                if isinstance(part, Mapping):
+                    if part.get("type") in _OPAQUE_REASONING_PART_TYPES:
+                        continue
+                    if part.get("signature") or part.get("encrypted_content"):
+                        continue
+                kept_parts.append(part)
+            cleaned["content"] = kept_parts
+        sanitized.append(cleaned)
+    return sanitized
 
 
 def _strip_in_turn_reasoning_if_compacted(
@@ -389,7 +434,8 @@ def _strip_in_turn_reasoning_if_compacted(
     """Strip opaque reasoning from all remaining rows of the in-flight turn when any row of that turn was compacted.
 
     When nothing in the in-flight turn was dropped, summarized, or modified, return output_rows unchanged.
-    Genuine native compaction checkpoints (``type == "compaction"``) remain untouched.
+    Genuine native compaction items (``type == "compaction"``) are preserved byte-identically while any
+    other reasoning on the same row is removed.
     """
     orig_start = selection._current_turn_start_index(original_messages)
     if orig_start < 0:
@@ -1115,6 +1161,7 @@ class Compiler(ContextEngine):
         manual: bool = False,
         window_fallback_budget: int | None = None,
         window_fallback_strict_below: int | None = None,
+        tier2_fallback_available: bool = False,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         """Execute one compaction pass for a given partition.
 
@@ -1175,12 +1222,20 @@ class Compiler(ContextEngine):
                 prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
                 return _apply_persistence_identity_rule(messages, prepared), True, False
             if cand_tokens > target_budget:
-                msg = (
-                    "protected context alone exceeds compaction budget; "
-                    "cannot compact without dropping protected data"
-                )
-                logger.warning("%s (tokens=%d budget=%d)", msg, cand_tokens, target_budget)
-                self.last_compaction_error = msg
+                if tier2_fallback_available:
+                    logger.info(
+                        "tier-1 protected context exceeds compaction budget "
+                        "(tokens=%d budget=%d); narrowing in-turn protection",
+                        cand_tokens,
+                        target_budget,
+                    )
+                else:
+                    msg = (
+                        "protected context alone exceeds compaction budget; "
+                        "cannot compact without dropping protected data"
+                    )
+                    logger.warning("%s (tokens=%d budget=%d)", msg, cand_tokens, target_budget)
+                    self.last_compaction_error = msg
             return messages, False, False
 
         can_commit_compiled = (
@@ -1268,7 +1323,7 @@ class Compiler(ContextEngine):
             failed_str = ",".join(failed_predicates) or "unknown"
             rejection_details = (failed_str, sum_tokens)
 
-        def _record_summary_rejection(next_action: str) -> None:
+        def _record_summary_rejection(next_action: str, *, non_terminal: bool = False) -> None:
             if rejection_details is None:
                 return
             failed_str, rej_sum_tokens = rejection_details
@@ -1282,6 +1337,9 @@ class Compiler(ContextEngine):
                 f"protected_units={protected_unit_count} "
                 f"non_protected_units={non_protected_unit_count})"
             )
+            if non_terminal:
+                logger.info("%s", msg)
+                return
             if self.last_compaction_error is None:
                 self.last_compaction_error = msg
             logger.warning("%s", msg)
@@ -1329,7 +1387,13 @@ class Compiler(ContextEngine):
         # 2. On the manual force leg, when the summarizer returned usable text and the candidate
         # already fits target_budget, never mechanically drop rows on summary rejection; return unchanged.
         if manual and summary_text and cand_tokens <= target_budget:
-            _record_summary_rejection("returning input unchanged")
+            if tier2_fallback_available and protected_tokens >= target_budget:
+                _record_summary_rejection(
+                    "narrowing in-turn protection",
+                    non_terminal=True,
+                )
+            else:
+                _record_summary_rejection("returning input unchanged")
             return messages, False, True
 
         # 3. Mechanical drop (never drops SUMMARY_MARKER units; manual leg reaches this only when
@@ -1348,8 +1412,25 @@ class Compiler(ContextEngine):
             return _apply_persistence_identity_rule(messages, dropped_rows), True, bool(summary_text)
 
         if rejection_details is not None:
-            _record_summary_rejection("mechanical drop could not fit; returning input unchanged")
+            if tier2_fallback_available:
+                _record_summary_rejection(
+                    "mechanical drop could not fit; narrowing in-turn protection",
+                    non_terminal=True,
+                )
+            else:
+                _record_summary_rejection(
+                    "mechanical drop could not fit; returning input unchanged"
+                )
             return messages, False, True
+
+        if tier2_fallback_available:
+            logger.info(
+                "tier-1 compaction could not fit within budget after mechanical drop of non-protected rows; "
+                "narrowing in-turn protection (tokens=%d budget=%d)",
+                cand_tokens,
+                target_budget,
+            )
+            return messages, False, bool(summary_text)
 
         if cand_tokens <= target_budget:
             msg = (
@@ -1494,6 +1575,7 @@ class Compiler(ContextEngine):
                 manual=manual,
                 window_fallback_budget=window_fallback_budget,
                 window_fallback_strict_below=window_fallback_strict_below,
+                tier2_fallback_available=True,
             )
             if tier1_committed:
                 return tier1_out
