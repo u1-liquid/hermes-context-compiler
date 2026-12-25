@@ -13000,6 +13000,403 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             "gate:inflight_strip_keeps_tool_nonreasoning_blocks",
         )
 
+    def test_inflight_manual_noop_moderate_summary_stays_unchanged_and_warns(self) -> None:
+        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, compression returns the input unchanged without narrowing the in-flight turn, logs a WARNING containing 'returning input unchanged', and records the rejection in last_compaction_error."""
+        import selection
+
+        rows: list[dict[str, Any]] = []
+        for i in range(4):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"MANUAL_NOOP_USER_{i:02d}: short question {i:02d}.",
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"MANUAL_NOOP_ASST_{i:02d}: short answer {i:02d}.",
+                }
+            )
+        cur_user_idx = len(rows)
+        rows.append(
+            {
+                "role": "user",
+                "content": "MANUAL_NOOP_TURN_USER: check four modules.",
+            }
+        )
+        rows.extend(self._build_inflight_older_tool_steps(4, 60))
+
+        home_dir = self.root / "hermes_home_manual_noop_moderate_summary"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_dir)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_dir,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(home_dir, self.work_cwd)
+            eng = agent.context_compressor
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(
+                raw_tok,
+                eng.threshold_tokens,
+                "gate:manual_noop_mod_sum_in_window",
+            )
+
+            # ~300-token stub summary: longer than the 5 short history rows outside
+            # the turn, shorter than those rows plus the 3 older in-turn steps.
+            aux_calls, aux_fn = _make_aux_llm_stub("s " * 600)
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+            ):
+                out = eng.compress(
+                    inp,
+                    current_tokens=raw_tok,
+                    force=True,
+                    bypass_cooldown=False,
+                )
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:manual_noop_mod_sum_stock_zero")
+            self.assertIs(out, inp, "gate:manual_noop_mod_sum_returns_same_list")
+            self.assertEqual(out, frozen, "gate:manual_noop_mod_sum_content_unchanged")
+            self.assertEqual(len(aux_calls), 1, "gate:manual_noop_mod_sum_aux_once")
+            self.assertEqual(
+                out[cur_user_idx:],
+                frozen[cur_user_idx:],
+                "gate:manual_noop_mod_sum_turn_byte_identical",
+            )
+            self.assertTrue(
+                any("returning input unchanged" in rec for rec in warn_logs.output),
+                "gate:manual_noop_mod_sum_warns_returning_unchanged",
+            )
+            self.assertIsNotNone(
+                eng.last_compaction_error,
+                "gate:manual_noop_mod_sum_last_error_set",
+            )
+            self.assertIn(
+                "auxiliary summary rejected",
+                str(eng.last_compaction_error),
+                "gate:manual_noop_mod_sum_last_error_names_rejection",
+            )
+            self.assertIn(
+                "returning input unchanged",
+                str(eng.last_compaction_error),
+                "gate:manual_noop_mod_sum_last_error_names_unchanged",
+            )
+
+    def test_inflight_turn_only_in_window_manual_narrows_turn(self) -> None:
+        """On the manual leg for an in-window session containing only the in-flight turn, compaction narrows in-turn protection to commit a strictly shorter result: summarizing older steps when the auxiliary summarizer succeeds or dropping at least one older step when it fails, while keeping the turn user row and latest step intact and removing reasoning from every surviving turn row."""
+        import selection
+
+        rows: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": "TURN_ONLY_MANUAL_USER: check eight modules.",
+            }
+        ] + self._build_inflight_older_tool_steps(8, 265)
+
+        cases = (
+            ("ok", "Short summary of earlier in-turn work."),
+            ("failing", None),
+        )
+        for mode, summary_text in cases:
+            home_dir = self.root / f"hermes_home_turn_only_manual_{mode}"
+            with (
+                self.subTest(summarizer=mode),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                inp = copy.deepcopy(rows)
+                frozen = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertLess(
+                    raw_tok,
+                    eng.threshold_tokens,
+                    f"gate:turn_only_manual_{mode}_below_threshold",
+                )
+                self.assertLess(
+                    raw_tok,
+                    eng.context_length,
+                    f"gate:turn_only_manual_{mode}_in_window",
+                )
+
+                if summary_text is None:
+                    aux_calls, aux_fn = _make_failing_aux_llm_stub(
+                        RuntimeError("synthetic aux unavailable")
+                    )
+                else:
+                    aux_calls, aux_fn = _make_aux_llm_stub(summary_text)
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(
+                        inp,
+                        current_tokens=raw_tok,
+                        force=True,
+                        bypass_cooldown=False,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:turn_only_manual_{mode}_stock_zero")
+                self.assertEqual(len(aux_calls), 1, f"gate:turn_only_manual_{mode}_aux_once")
+                self.assertIsNot(out, inp, f"gate:turn_only_manual_{mode}_committed")
+                self.assertLess(len(out), len(inp), f"gate:turn_only_manual_{mode}_fewer_rows")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:turn_only_manual_{mode}_fewer_tokens")
+                self.assertLessEqual(
+                    out_tok,
+                    eng.threshold_tokens,
+                    f"gate:turn_only_manual_{mode}_fits_target",
+                )
+
+                flat_out = _flatten_rows(out)
+                self.assertNotIn(
+                    "OLDER_STEP_00",
+                    flat_out,
+                    f"gate:turn_only_manual_{mode}_oldest_step_removed",
+                )
+                self.assertNotIn(
+                    "step_00_detail",
+                    flat_out,
+                    f"gate:turn_only_manual_{mode}_oldest_tool_removed",
+                )
+                if summary_text is not None:
+                    self.assertIn(
+                        "[HCC COMPACTED SUMMARY]",
+                        flat_out,
+                        f"gate:turn_only_manual_{mode}_summary_present",
+                    )
+                else:
+                    self.assertNotIn(
+                        "[HCC COMPACTED SUMMARY]",
+                        flat_out,
+                        f"gate:turn_only_manual_{mode}_no_summary_on_drop",
+                    )
+
+                self.assertEqual(
+                    out[0],
+                    frozen[0],
+                    f"gate:turn_only_manual_{mode}_turn_user_identical",
+                )
+                self.assertGreaterEqual(len(out), 3, f"gate:turn_only_manual_{mode}_has_latest_step")
+                self.assertEqual(
+                    out[-2].get("role"),
+                    "assistant",
+                    f"gate:turn_only_manual_{mode}_latest_asst_role",
+                )
+                self.assertEqual(
+                    out[-2].get("content"),
+                    frozen[-2]["content"],
+                    f"gate:turn_only_manual_{mode}_latest_asst_content_identical",
+                )
+                self.assertEqual(
+                    out[-2].get("tool_calls"),
+                    frozen[-2]["tool_calls"],
+                    f"gate:turn_only_manual_{mode}_latest_asst_tool_calls_identical",
+                )
+                self.assertEqual(
+                    out[-1],
+                    frozen[-1],
+                    f"gate:turn_only_manual_{mode}_latest_tool_identical",
+                )
+                self._assert_pairs_intact(out, gate_prefix=f"turn_only_manual_{mode}")
+                out_turn_start = selection._current_turn_start_index(out)
+                self.assertEqual(
+                    out_turn_start,
+                    0,
+                    f"gate:turn_only_manual_{mode}_turn_start",
+                )
+                self._assert_turn_rows_have_no_reasoning(
+                    out[out_turn_start:],
+                    gate_prefix=f"turn_only_manual_{mode}",
+                )
+
+    def test_inflight_two_pass_summary_rejected_suppresses_tier1_warning(self) -> None:
+        """When the automatic over-window leg runs tier 1 with a responding summarizer whose capped summary still exceeds both target and window fallback budgets and mechanical drop cannot fit, tier 1 emits no WARNING before tier 2 narrows in-turn protection and commits, leaving last_compaction_error None."""
+        import selection
+        import summarizer
+
+        rows: list[dict[str, Any]] = []
+        for i in range(20):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"TWOPASS_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"TWOPASS_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                }
+            )
+        history_len = len(rows)
+        rows.append({"role": "user", "content": "TWOPASS_TURN_USER: audit modules."})
+        rows.extend(self._build_inflight_older_tool_steps(12, 1100))
+
+        latest_cid = "toolu_twopass_latest_00"
+        latest_asst: dict[str, Any] = {
+            "role": "assistant",
+            "content": "TWOPASS_LATEST_STEP: reading module.",
+            "reasoning_details": [
+                {
+                    "type": "thinking",
+                    "thinking": "latest step deliberation",
+                    "signature": "sig_twopass_latest_00",
+                }
+            ],
+            "tool_calls": [
+                {
+                    "id": latest_cid,
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": json.dumps({"path": "src/audit/twopass_latest_00.py"}),
+                    },
+                }
+            ],
+        }
+        latest_tool_template: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": latest_cid,
+            "name": "read_file",
+            "content": "",
+        }
+
+        home_dir = self.root / "hermes_home_two_pass_summary_rejected"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            home_dir.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_dir)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_dir,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            agent = _build_isolated_agent(home_dir, self.work_cwd)
+            eng = agent.context_compressor
+            window_budget = int(eng.context_length) - 200
+            fixed = rows[:3] + rows[history_len:] + [latest_asst]
+            latest_text = self._sized_text_for_token_goal(
+                "FILE src/audit/twopass_latest_00.py exit=0\n",
+                window_budget - 400,
+                fixed,
+                latest_tool_template,
+            )
+            latest_tool = dict(latest_tool_template)
+            latest_tool["content"] = latest_text
+            all_rows = copy.deepcopy(rows) + [copy.deepcopy(latest_asst), latest_tool]
+
+            summary_stub = "sum " * 900
+            summary_tok = selection.count_messages_tokens(
+                [{"role": "assistant", "content": summary_stub}]
+            )[0]
+            tier1_prot_tok = selection.count_messages_tokens(
+                all_rows[:3] + all_rows[history_len:]
+            )[0]
+            inp = copy.deepcopy(all_rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+
+            self.assertEqual(len(inp), 67, "gate:two_pass_sum_rej_input_rows")
+            self.assertGreater(raw_tok, eng.context_length, "gate:two_pass_sum_rej_over_window")
+            self.assertLessEqual(
+                summary_tok,
+                summarizer.DEFAULT_SUMMARY_MAX_TOKENS,
+                "gate:two_pass_sum_rej_summary_within_cap",
+            )
+            self.assertLess(
+                tier1_prot_tok,
+                window_budget,
+                "gate:two_pass_sum_rej_tier1_prot_under_window",
+            )
+            self.assertGreater(
+                tier1_prot_tok + summary_tok,
+                window_budget,
+                "gate:two_pass_sum_rej_tier1_summary_over_window",
+            )
+
+            aux_calls, aux_fn = _make_aux_llm_stub(summary_stub)
+            with (
+                self.assertNoLogs("hermes_context_compiler.engine", level="WARNING"),
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+            ):
+                out = eng.compress(
+                    inp,
+                    current_tokens=raw_tok + 200,
+                    force=False,
+                    bypass_cooldown=False,
+                )
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:two_pass_sum_rej_stock_zero")
+            self.assertEqual(len(aux_calls), 2, "gate:two_pass_sum_rej_aux_twice")
+            self.assertIsNot(out, inp, "gate:two_pass_sum_rej_committed")
+            self.assertLess(len(out), len(inp), "gate:two_pass_sum_rej_fewer_rows")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(
+                out_tok,
+                eng.threshold_tokens,
+                "gate:two_pass_sum_rej_fits_target",
+            )
+            self.assertIsNone(eng.last_compaction_error, "gate:two_pass_sum_rej_no_error")
+            self._assert_pairs_intact(out, gate_prefix="two_pass_sum_rej")
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:two_pass_sum_rej_turn_start")
+            self._assert_turn_rows_have_no_reasoning(
+                out[out_turn_start:],
+                gate_prefix="two_pass_sum_rej",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
