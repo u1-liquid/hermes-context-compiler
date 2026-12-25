@@ -10377,6 +10377,1493 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     f"gate:todo_recovery_{case_label}_originals_retrievable",
                 )
 
+    @classmethod
+    def _persist_and_reattach_inflight_rows(
+        cls,
+        db: Any,
+        session_id: str,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist rows and reattach live replay and reasoning fields."""
+        live_rows = cls._persist_and_reattach_opaque_rows(db, session_id, rows)
+        for live_row, src_row in zip(live_rows, rows):
+            for key in ("reasoning", "reasoning_content"):
+                if key in src_row:
+                    live_row[key] = copy.deepcopy(src_row[key])
+        return live_rows
+
+    @staticmethod
+    def _build_inflight_anthropic_single_loop(
+        *,
+        steps: int,
+        tool_words: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Build earlier history plus one Anthropic-signed tool loop (returns rows and turn-start index)."""
+        rows: list[dict[str, Any]] = []
+        for i in range(3):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"PRIOR_ANTH_USER_{i:02d}: check preliminary note {i:02d}.",
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"PRIOR_ANTH_ASST_{i:02d}: preliminary note {i:02d} recorded.",
+                    "reasoning_details": [
+                        {
+                            "type": "thinking",
+                            "thinking": f"PRIOR_ANTH_THINKING_{i:02d} brief note.",
+                            "signature": f"sig_prior_anth_{i:02d}_blob",
+                        }
+                    ],
+                }
+            )
+
+        cur_user_idx = len(rows)
+        rows.append(
+            {
+                "role": "user",
+                "content": "INFLIGHT_ANTH_USER: audit every module sequentially and summarize findings.",
+            }
+        )
+        for i in range(steps):
+            call_id = f"toolu_inflight_anth_{i:02d}"
+            target_path = f"src/audit/mod_{i:02d}.py"
+            text_body = f"INFLIGHT_ANTH_STEP_{i:02d}: inspecting {target_path}."
+            details: list[dict[str, Any]] = [
+                {
+                    "type": "thinking",
+                    "thinking": f"INFLIGHT_ANTH_THINKING_{i:02d} analyzing {target_path}.",
+                    "signature": f"sig_inflight_anth_step_{i:02d}_blob",
+                }
+            ]
+            if i % 3 == 0 or i == steps - 1:
+                details.append(
+                    {
+                        "type": "redacted_thinking",
+                        "data": f"redacted_inflight_anth_step_{i:02d}_blob",
+                    }
+                )
+            tool_call = {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": target_path}),
+                },
+            }
+            if i % 2 == 0 or i == steps - 1:
+                asst_row: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": text_body,
+                    "reasoning": f"INFLIGHT_ANTH_THINKING_{i:02d} analyzing {target_path}.",
+                    "reasoning_details": copy.deepcopy(details),
+                    "anthropic_content_blocks": [
+                        *copy.deepcopy(details),
+                        {"type": "text", "text": text_body},
+                        {
+                            "type": "tool_use",
+                            "id": call_id,
+                            "name": "read_file",
+                            "input": {"path": target_path},
+                        },
+                    ],
+                    "tool_calls": [tool_call],
+                }
+            else:
+                asst_row = {
+                    "role": "assistant",
+                    "content": [
+                        *copy.deepcopy(details),
+                        {"type": "text", "text": text_body},
+                    ],
+                    "tool_calls": [tool_call],
+                }
+            rows.append(asst_row)
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": "read_file",
+                    "content": (
+                        f"FILE {target_path} exit=0\n"
+                        f"AUDIT_STEP_{i:02d}_MARKER\n"
+                        + (f"audit_step_{i:02d}_payload_token " * tool_words)
+                    ),
+                }
+            )
+        return rows, cur_user_idx
+
+    def _assert_inflight_pairs_and_no_reasoning(
+        self,
+        rows_out: list[dict[str, Any]],
+        *,
+        cur_user_row: dict[str, Any],
+        latest_asst_row: dict[str, Any],
+        latest_tool_row: dict[str, Any],
+        expected_latest_content: Any,
+        gate_prefix: str,
+    ) -> None:
+        import selection
+
+        # Every tool_call has an immediately following tool result, and no orphan tool row exists.
+        idx = 0
+        n = len(rows_out)
+        while idx < n:
+            row = rows_out[idx]
+            role = row.get("role")
+            self.assertNotEqual(role, "tool", f"gate:{gate_prefix}_no_orphan_tool_at_{idx}")
+            tcs = row.get("tool_calls")
+            if role == "assistant" and isinstance(tcs, list) and tcs:
+                declared = [tc["id"] for tc in tcs]
+                j = idx + 1
+                matched: list[str] = []
+                while j < n and rows_out[j].get("role") == "tool":
+                    matched.append(rows_out[j].get("tool_call_id"))
+                    j += 1
+                self.assertEqual(
+                    set(matched),
+                    set(declared),
+                    f"gate:{gate_prefix}_pair_exact_at_{idx}",
+                )
+                self.assertEqual(
+                    len(matched),
+                    len(declared),
+                    f"gate:{gate_prefix}_pair_count_at_{idx}",
+                )
+                idx = j
+                continue
+            idx += 1
+
+        out_turn_start = selection._current_turn_start_index(rows_out)
+        self.assertGreaterEqual(out_turn_start, 0, f"gate:{gate_prefix}_turn_start_found")
+        self.assertEqual(
+            rows_out[out_turn_start].get("role"),
+            cur_user_row.get("role"),
+            f"gate:{gate_prefix}_turn_user_role",
+        )
+        self.assertEqual(
+            rows_out[out_turn_start].get("content"),
+            cur_user_row.get("content"),
+            f"gate:{gate_prefix}_turn_user_content_identical",
+        )
+
+        # Latest assistant step + its tool result survive at the end of the turn.
+        self.assertGreaterEqual(len(rows_out), out_turn_start + 3, f"gate:{gate_prefix}_latest_step_present")
+        out_latest_asst = rows_out[-2]
+        out_latest_tool = rows_out[-1]
+        self.assertEqual(out_latest_asst.get("role"), "assistant", f"gate:{gate_prefix}_latest_asst_role")
+        self.assertEqual(
+            out_latest_asst.get("content"),
+            expected_latest_content,
+            f"gate:{gate_prefix}_latest_asst_content",
+        )
+        self.assertEqual(
+            out_latest_asst.get("tool_calls"),
+            latest_asst_row.get("tool_calls"),
+            f"gate:{gate_prefix}_latest_asst_tool_calls",
+        )
+        self.assertEqual(out_latest_tool.get("role"), "tool", f"gate:{gate_prefix}_latest_tool_role")
+        self.assertEqual(
+            out_latest_tool.get("tool_call_id"),
+            latest_tool_row.get("tool_call_id"),
+            f"gate:{gate_prefix}_latest_tool_call_id",
+        )
+        self.assertEqual(
+            out_latest_tool.get("tool_name"),
+            latest_tool_row.get("name"),
+            f"gate:{gate_prefix}_latest_tool_name",
+        )
+        self.assertEqual(
+            out_latest_tool.get("content"),
+            latest_tool_row.get("content"),
+            f"gate:{gate_prefix}_latest_tool_content",
+        )
+
+        # Zero opaque reasoning remains on ANY surviving row of the in-flight turn.
+        forbidden_keys = (
+            "codex_reasoning_items",
+            "reasoning_details",
+            "encrypted_content",
+            "anthropic_content_blocks",
+            "_anthropic_content_blocks",
+            "reasoning",
+            "reasoning_content",
+        )
+        for rel_i, row in enumerate(rows_out[out_turn_start:]):
+            for key in forbidden_keys:
+                self.assertNotIn(
+                    key,
+                    row,
+                    f"gate:{gate_prefix}_no_{key}_on_turn_row_{rel_i}",
+                )
+            content = row.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        self.assertNotIn(
+                            part.get("type"),
+                            ("thinking", "redacted_thinking"),
+                            f"gate:{gate_prefix}_no_thinking_part_on_turn_row_{rel_i}",
+                        )
+                        self.assertFalse(
+                            bool(part.get("signature")),
+                            f"gate:{gate_prefix}_no_signature_part_on_turn_row_{rel_i}",
+                        )
+                        self.assertFalse(
+                            bool(part.get("encrypted_content")),
+                            f"gate:{gate_prefix}_no_encrypted_part_on_turn_row_{rel_i}",
+                        )
+
+    def _assert_anthropic_inflight_wire_valid(
+        self,
+        rows_out: list[dict[str, Any]],
+        conv_fn: Any,
+        *,
+        cur_user_text: str,
+        latest_call_id: str,
+        gate_prefix: str,
+    ) -> None:
+        for model_tag, model_name in (("sonnet", "claude-sonnet-4-5"), ("opus", "claude-opus-4-6")):
+            _sys, wire_msgs = conv_fn(
+                copy.deepcopy(rows_out),
+                base_url="https://api.anthropic.com",
+                model=model_name,
+            )
+            for idx in range(len(wire_msgs) - 1):
+                self.assertNotEqual(
+                    wire_msgs[idx]["role"],
+                    wire_msgs[idx + 1]["role"],
+                    f"gate:{gate_prefix}_{model_tag}_roles_alternate",
+                )
+            wire_flat = _flatten_rows(wire_msgs)
+            for repair_marker in ("(tool call removed)", "(tool result removed)"):
+                self.assertNotIn(
+                    repair_marker,
+                    wire_flat,
+                    f"gate:{gate_prefix}_{model_tag}_no_repair_marker",
+                )
+
+            seen_latest_use = False
+            seen_latest_result = False
+            for idx, m in enumerate(wire_msgs):
+                content = m.get("content")
+                if not isinstance(content, list):
+                    continue
+                if m.get("role") == "assistant":
+                    use_ids = [
+                        b.get("id")
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "tool_use"
+                    ]
+                    if use_ids:
+                        self.assertLess(
+                            idx + 1,
+                            len(wire_msgs),
+                            f"gate:{gate_prefix}_{model_tag}_tool_use_has_adjacent_next",
+                        )
+                        nxt = wire_msgs[idx + 1]
+                        self.assertEqual(
+                            nxt.get("role"),
+                            "user",
+                            f"gate:{gate_prefix}_{model_tag}_tool_result_is_user",
+                        )
+                        nxt_content = nxt.get("content") if isinstance(nxt.get("content"), list) else []
+                        res_ids = [
+                            b.get("tool_use_id")
+                            for b in nxt_content
+                            if isinstance(b, dict) and b.get("type") == "tool_result"
+                        ]
+                        self.assertEqual(
+                            set(use_ids),
+                            set(res_ids),
+                            f"gate:{gate_prefix}_{model_tag}_adjacent_tool_use_result_match",
+                        )
+                        if latest_call_id in use_ids:
+                            seen_latest_use = True
+                elif m.get("role") == "user":
+                    res_ids = [
+                        b.get("tool_use_id")
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "tool_result"
+                    ]
+                    if res_ids:
+                        self.assertGreater(
+                            idx,
+                            0,
+                            f"gate:{gate_prefix}_{model_tag}_tool_result_has_prev",
+                        )
+                        prev = wire_msgs[idx - 1]
+                        self.assertEqual(
+                            prev.get("role"),
+                            "assistant",
+                            f"gate:{gate_prefix}_{model_tag}_tool_result_prev_assistant",
+                        )
+                        prev_content = prev.get("content") if isinstance(prev.get("content"), list) else []
+                        use_ids = [
+                            b.get("id")
+                            for b in prev_content
+                            if isinstance(b, dict) and b.get("type") == "tool_use"
+                        ]
+                        self.assertEqual(
+                            set(res_ids),
+                            set(use_ids),
+                            f"gate:{gate_prefix}_{model_tag}_no_orphan_tool_result",
+                        )
+                        if latest_call_id in res_ids:
+                            seen_latest_result = True
+
+            self.assertTrue(
+                seen_latest_use,
+                f"gate:{gate_prefix}_{model_tag}_latest_tool_use_present",
+            )
+            self.assertTrue(
+                seen_latest_result,
+                f"gate:{gate_prefix}_{model_tag}_latest_tool_result_present",
+            )
+
+            loop_user_idx = next(
+                (
+                    i
+                    for i in range(len(wire_msgs) - 1, -1, -1)
+                    if wire_msgs[i].get("role") == "user"
+                    and cur_user_text in _flatten_rows([wire_msgs[i]])
+                ),
+                None,
+            )
+            self.assertIsNotNone(loop_user_idx, f"gate:{gate_prefix}_{model_tag}_cur_user_on_wire")
+            assert loop_user_idx is not None
+            for m in wire_msgs[loop_user_idx:]:
+                content = m.get("content")
+                if isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict):
+                            self.assertNotIn(
+                                blk.get("type"),
+                                ("thinking", "redacted_thinking"),
+                                f"gate:{gate_prefix}_{model_tag}_no_thinking_in_inflight_loop",
+                            )
+
+    def test_inflight_anthropic_single_loop_compacts_all_legs(self) -> None:
+        """An Anthropic-signed in-flight tool loop that alone exceeds the window compacts on automatic over-window, recovery, and manual legs with zero stock calls, no PreflightCompressionTimedOut, no compression_exhausted, intact pairs, and full in-turn reasoning removal."""
+        import selection
+
+        rows, cur_user_idx = self._build_inflight_anthropic_single_loop(
+            steps=29,
+            tool_words=380,
+        )
+        turn_alone_tokens = selection.count_messages_tokens(rows[cur_user_idx:])[0]
+        self.assertGreater(
+            turn_alone_tokens,
+            64000,
+            "gate:inflight_anth_precondition_turn_alone_over_window",
+        )
+        cur_user_row = copy.deepcopy(rows[cur_user_idx])
+        latest_asst_row = copy.deepcopy(rows[-2])
+        latest_tool_row = copy.deepcopy(rows[-1])
+        latest_call_id = latest_asst_row["tool_calls"][0]["id"]
+        expected_latest_content = copy.deepcopy(latest_asst_row["content"])
+
+        # 1. Automatic over-window leg.
+        home_auto = self.root / "hermes_home_inflight_anth_auto"
+        with (
+            self.subTest(leg="automatic_over_window"),
+            mock.patch.dict(os.environ, self._isolated_env(home_auto)),
+        ):
+            home_auto.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_auto)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import conversation_compression as agent_conv_comp
+            from agent import turn_context as agent_turn_context
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+
+            _write_config(
+                home_auto,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_auto / "state.db"
+            sid = "inflight_anth_auto_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                self.assertGreater(raw_tok, eng.context_length, "gate:inflight_anth_auto_over_window")
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact summary of earlier Anthropic in-flight tool steps."
+                )
+                raised_timeout = False
+                out_msgs: list[dict[str, Any]] | None = None
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    try:
+                        out_msgs, _ = agent_conv_comp.compress_context(
+                            agent,
+                            copy.deepcopy(live_rows),
+                            _SYSTEM_PROMPT,
+                            approx_tokens=raw_tok + 200,
+                            task_id="inflight_anth_auto_task",
+                            force=False,
+                            bypass_cooldown=False,
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                    stock_calls = stock_spy.call_count
+
+                self.assertFalse(raised_timeout, "gate:inflight_anth_auto_no_preflight_timeout")
+                self.assertIsInstance(out_msgs, list, "gate:inflight_anth_auto_output_list")
+                assert isinstance(out_msgs, list)
+                self.assertEqual(stock_calls, 0, "gate:inflight_anth_auto_stock_zero")
+                self.assertLess(len(out_msgs), len(live_rows), "gate:inflight_anth_auto_fewer_rows")
+                out_tok = selection.count_messages_tokens(out_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_anth_auto_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_auto_fits_target")
+                self.assertLessEqual(
+                    agent_turn_context._preflight_request_tokens(agent, out_msgs, _SYSTEM_PROMPT),
+                    eng.context_length,
+                    "gate:inflight_anth_auto_request_fits_window",
+                )
+                self.assertGreaterEqual(len(aux_calls), 1, "gate:inflight_anth_auto_aux_called")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_inflight_anth_", aux_flat, "gate:inflight_anth_auto_no_sig_to_aux")
+                self.assertNotIn("redacted_inflight_anth_", aux_flat, "gate:inflight_anth_auto_no_redacted_to_aux")
+                self.assertNotIn("INFLIGHT_ANTH_THINKING_", aux_flat, "gate:inflight_anth_auto_no_thinking_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    out_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_anth_auto",
+                )
+                self._assert_anthropic_inflight_wire_valid(
+                    out_msgs,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    cur_user_text=str(cur_user_row["content"]),
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_anth_auto",
+                )
+            finally:
+                db.close()
+
+        # 2. Provider-overflow recovery leg (bypass_cooldown=True).
+        home_rec = self.root / "hermes_home_inflight_anth_recovery"
+        with (
+            self.subTest(leg="provider_overflow_recovery"),
+            mock.patch.dict(os.environ, self._isolated_env(home_rec)),
+        ):
+            home_rec.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_rec)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import error_classifier as agent_error_classifier
+            from agent import model_metadata as agent_model_metadata
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                home_rec,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_rec / "state.db"
+            sid = "inflight_anth_recovery_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_rec,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 8192} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertTrue(used_host, "gate:inflight_anth_rec_used_host_classifier")
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": None,
+                        "messages": live_rows,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": live_rows,
+                        "approx_tokens": approx_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 3,
+                        "api_call_count": 1,
+                        "effective_task_id": "inflight_anth_rec_task",
+                    },
+                    gate_prefix="inflight_anth_rec",
+                )
+                if "wrapped_output_cap_budget" in kw_args:
+                    kw_args["wrapped_output_cap_budget"] = None
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact recovery summary of earlier Anthropic in-flight tool steps."
+                )
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:inflight_anth_rec_stock_zero")
+                self.assertEqual(getattr(verdict, "action", None), "break", "gate:inflight_anth_rec_break")
+                self.assertIsNone(getattr(verdict, "result", None), "gate:inflight_anth_rec_no_exhausted")
+                verdict_msgs = verdict.messages
+                self.assertLess(len(verdict_msgs), len(live_rows), "gate:inflight_anth_rec_fewer_rows")
+                out_tok = selection.count_messages_tokens(verdict_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_anth_rec_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_rec_fits_target")
+                self.assertEqual(len(aux_calls), 1, "gate:inflight_anth_rec_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_inflight_anth_", aux_flat, "gate:inflight_anth_rec_no_sig_to_aux")
+                self.assertNotIn("redacted_inflight_anth_", aux_flat, "gate:inflight_anth_rec_no_redacted_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    verdict_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_anth_rec",
+                )
+                self._assert_anthropic_inflight_wire_valid(
+                    verdict_msgs,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    cur_user_text=str(cur_user_row["content"]),
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_anth_rec",
+                )
+            finally:
+                db.close()
+
+        # 3. Manual /compress leg (force=True, compression.enabled=false).
+        home_man = self.root / "hermes_home_inflight_anth_manual"
+        with (
+            self.subTest(leg="manual_compress"),
+            mock.patch.dict(os.environ, self._isolated_env(home_man)),
+        ):
+            home_man.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_man)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                home_man,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_man / "state.db"
+            sid = "inflight_anth_manual_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_man,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact manual summary of earlier Anthropic in-flight tool steps."
+                )
+                req = agent_manual_comp.parse_compress_args("")
+                prev_sid = agent.session_id
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=live_rows,
+                        request=req,
+                        task_id=sid,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_sid,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:inflight_anth_manual_stock_zero")
+                self.assertEqual(
+                    manual_result.status,
+                    "compressed",
+                    "gate:inflight_anth_manual_status_compressed",
+                )
+                after_msgs = manual_result.after_messages
+                self.assertLess(len(after_msgs), len(live_rows), "gate:inflight_anth_manual_fewer_rows")
+                out_tok = selection.count_messages_tokens(after_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_anth_manual_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_manual_fits_target")
+                self.assertEqual(len(aux_calls), 1, "gate:inflight_anth_manual_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("sig_inflight_anth_", aux_flat, "gate:inflight_anth_manual_no_sig_to_aux")
+                self.assertNotIn("redacted_inflight_anth_", aux_flat, "gate:inflight_anth_manual_no_redacted_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    after_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_anth_manual",
+                )
+                self._assert_anthropic_inflight_wire_valid(
+                    after_msgs,
+                    agent_anth_conv.convert_messages_to_anthropic,
+                    cur_user_text=str(cur_user_row["content"]),
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_anth_manual",
+                )
+            finally:
+                db.close()
+
+    @staticmethod
+    def _build_inflight_codex_single_loop(
+        *,
+        steps: int,
+        tool_words: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Build earlier history plus one Codex-encrypted tool loop (returns rows and turn-start index)."""
+        rows: list[dict[str, Any]] = []
+        for i in range(3):
+            rows.append(
+                {
+                    "role": "user",
+                    "content": f"PRIOR_CODEX_USER_{i:02d}: check preliminary note {i:02d}.",
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"PRIOR_CODEX_ASST_{i:02d}: preliminary note {i:02d} recorded.",
+                    "codex_reasoning_items": [
+                        {
+                            "type": "reasoning",
+                            "id": f"rs_prior_codex_{i:02d}",
+                            "encrypted_content": f"enc_prior_codex_{i:02d}_ciphertext",
+                            "summary": [{"type": "summary_text", "text": f"prior {i:02d}"}],
+                            "_issuer_kind": "codex_backend",
+                            "_issuer_model": "gpt-5.4",
+                            "_codex_output_index": 0,
+                        }
+                    ],
+                }
+            )
+
+        cur_user_idx = len(rows)
+        rows.append(
+            {
+                "role": "user",
+                "content": "INFLIGHT_CODEX_USER: audit every module sequentially and summarize findings.",
+            }
+        )
+        for i in range(steps):
+            call_id = f"call_inflight_codex_{i:02d}"
+            target_path = f"src/audit/codex_mod_{i:02d}.py"
+            asst_row: dict[str, Any] = {
+                "role": "assistant",
+                "content": f"INFLIGHT_CODEX_STEP_{i:02d}: inspecting {target_path}.",
+                "codex_reasoning_items": [
+                    {
+                        "type": "reasoning",
+                        "id": f"rs_inflight_codex_{i:02d}",
+                        "encrypted_content": f"enc_inflight_codex_step_{i:02d}_ciphertext",
+                        "summary": [{"type": "summary_text", "text": f"inflight step {i:02d}"}],
+                        "_issuer_kind": "codex_backend",
+                        "_issuer_model": "gpt-5.4",
+                        "_codex_output_index": 0,
+                    }
+                ],
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": target_path}),
+                        },
+                    }
+                ],
+            }
+            if i % 4 == 0 or i == steps - 1:
+                asst_row["encrypted_content"] = f"enc_inflight_codex_row_{i:02d}_ciphertext"
+            rows.append(asst_row)
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": "read_file",
+                    "content": (
+                        f"FILE {target_path} exit=0\n"
+                        f"CODEX_AUDIT_STEP_{i:02d}_MARKER\n"
+                        + (f"codex_step_{i:02d}_payload_token " * tool_words)
+                    ),
+                }
+            )
+        return rows, cur_user_idx
+
+    def _assert_codex_inflight_wire_valid(
+        self,
+        rows_out: list[dict[str, Any]],
+        to_responses_fn: Any,
+        *,
+        latest_call_id: str,
+        gate_prefix: str,
+    ) -> None:
+        wire_items = to_responses_fn(
+            copy.deepcopy(rows_out),
+            current_issuer_kind="codex_backend",
+            current_issuer_model="gpt-5.4",
+            replay_encrypted_reasoning=True,
+        )
+        fn_calls = [
+            it for it in wire_items if isinstance(it, dict) and it.get("type") == "function_call"
+        ]
+        fn_outputs = [
+            it
+            for it in wire_items
+            if isinstance(it, dict) and it.get("type") == "function_call_output"
+        ]
+        self.assertEqual(
+            sorted(c.get("call_id") for c in fn_calls),
+            sorted(o.get("call_id") for o in fn_outputs),
+            f"gate:{gate_prefix}_codex_wire_call_ids_paired",
+        )
+        self.assertIn(
+            latest_call_id,
+            [c.get("call_id") for c in fn_calls],
+            f"gate:{gate_prefix}_codex_wire_latest_call_present",
+        )
+        reasoning_items = [
+            it for it in wire_items if isinstance(it, dict) and it.get("type") == "reasoning"
+        ]
+        for ri in reasoning_items:
+            self.assertNotIn(
+                "enc_inflight_codex_",
+                str(ri.get("encrypted_content", "")),
+                f"gate:{gate_prefix}_codex_wire_no_inflight_encrypted_reasoning",
+            )
+
+    def test_inflight_codex_single_loop_compacts_all_legs(self) -> None:
+        """A Codex-encrypted in-flight tool loop that alone exceeds the window compacts on automatic over-window, recovery, and manual legs with zero stock calls, no PreflightCompressionTimedOut, no compression_exhausted, intact function_call/output pairs, and full in-turn encrypted reasoning removal."""
+        import selection
+
+        rows, cur_user_idx = self._build_inflight_codex_single_loop(
+            steps=29,
+            tool_words=380,
+        )
+        turn_alone_tokens = selection.count_messages_tokens(rows[cur_user_idx:])[0]
+        self.assertGreater(
+            turn_alone_tokens,
+            64000,
+            "gate:inflight_codex_precondition_turn_alone_over_window",
+        )
+        cur_user_row = copy.deepcopy(rows[cur_user_idx])
+        latest_asst_row = copy.deepcopy(rows[-2])
+        latest_tool_row = copy.deepcopy(rows[-1])
+        latest_call_id = latest_asst_row["tool_calls"][0]["id"]
+        expected_latest_content = copy.deepcopy(latest_asst_row["content"])
+
+        # 1. Automatic over-window leg.
+        home_auto = self.root / "hermes_home_inflight_codex_auto"
+        with (
+            self.subTest(leg="automatic_over_window"),
+            mock.patch.dict(os.environ, self._isolated_env(home_auto)),
+        ):
+            home_auto.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_auto)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import conversation_compression as agent_conv_comp
+            from agent import turn_context as agent_turn_context
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+
+            _write_config(
+                home_auto,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_auto / "state.db"
+            sid = "inflight_codex_auto_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_auto,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                self.assertGreater(raw_tok, eng.context_length, "gate:inflight_codex_auto_over_window")
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact summary of earlier Codex in-flight tool steps."
+                )
+                raised_timeout = False
+                out_msgs: list[dict[str, Any]] | None = None
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    try:
+                        out_msgs, _ = agent_conv_comp.compress_context(
+                            agent,
+                            copy.deepcopy(live_rows),
+                            _SYSTEM_PROMPT,
+                            approx_tokens=raw_tok + 200,
+                            task_id="inflight_codex_auto_task",
+                            force=False,
+                            bypass_cooldown=False,
+                        )
+                    except agent_turn_context.PreflightCompressionTimedOut:
+                        raised_timeout = True
+                    stock_calls = stock_spy.call_count
+
+                self.assertFalse(raised_timeout, "gate:inflight_codex_auto_no_preflight_timeout")
+                self.assertIsInstance(out_msgs, list, "gate:inflight_codex_auto_output_list")
+                assert isinstance(out_msgs, list)
+                self.assertEqual(stock_calls, 0, "gate:inflight_codex_auto_stock_zero")
+                self.assertLess(len(out_msgs), len(live_rows), "gate:inflight_codex_auto_fewer_rows")
+                out_tok = selection.count_messages_tokens(out_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_codex_auto_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_auto_fits_target")
+                self.assertLessEqual(
+                    agent_turn_context._preflight_request_tokens(agent, out_msgs, _SYSTEM_PROMPT),
+                    eng.context_length,
+                    "gate:inflight_codex_auto_request_fits_window",
+                )
+                self.assertGreaterEqual(len(aux_calls), 1, "gate:inflight_codex_auto_aux_called")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_inflight_codex_", aux_flat, "gate:inflight_codex_auto_no_enc_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    out_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_codex_auto",
+                )
+                self._assert_codex_inflight_wire_valid(
+                    out_msgs,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_codex_auto",
+                )
+            finally:
+                db.close()
+
+        # 2. Provider-overflow recovery leg (bypass_cooldown=True).
+        home_rec = self.root / "hermes_home_inflight_codex_recovery"
+        with (
+            self.subTest(leg="provider_overflow_recovery"),
+            mock.patch.dict(os.environ, self._isolated_env(home_rec)),
+        ):
+            home_rec.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_rec)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import error_classifier as agent_error_classifier
+            from agent import model_metadata as agent_model_metadata
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            _write_config(
+                home_rec,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_rec / "state.db"
+            sid = "inflight_codex_recovery_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_rec,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+
+                _admit_agent_turn(agent, admission_ts=time.time())
+                error_msg = (
+                    f"This model's maximum context length is {eng.context_length} tokens. "
+                    f"However, your messages resulted in {eng.context_length + 8192} tokens."
+                )
+                api_error = _SyntheticOverflowError(error_msg, status_code=400)
+                classified, used_host = _classify_overflow_error(
+                    agent_error_classifier,
+                    api_error,
+                    status_code=400,
+                )
+                self.assertTrue(used_host, "gate:inflight_codex_rec_used_host_classifier")
+                retry_state = _construct_turn_retry_state(agent_turn_retry_state)
+                pos_args, kw_args = self._bind_recover_from_overflow_args(
+                    agent_turn_overflow.recover_from_overflow,
+                    {
+                        "agent": agent,
+                        "api_error": api_error,
+                        "classified": classified,
+                        "_retry": retry_state,
+                        "retry": retry_state,
+                        "status_code": 400,
+                        "error_msg": error_msg,
+                        "wrapped_output_cap_budget": None,
+                        "messages": live_rows,
+                        "api_messages": api_messages,
+                        "system_message": _SYSTEM_PROMPT,
+                        "active_system_prompt": _SYSTEM_PROMPT,
+                        "conversation_history": live_rows,
+                        "approx_tokens": approx_before,
+                        "compression_attempts": 0,
+                        "max_compression_attempts": 3,
+                        "api_call_count": 1,
+                        "effective_task_id": "inflight_codex_rec_task",
+                    },
+                    gate_prefix="inflight_codex_rec",
+                )
+                if "wrapped_output_cap_budget" in kw_args:
+                    kw_args["wrapped_output_cap_budget"] = None
+
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact recovery summary of earlier Codex in-flight tool steps."
+                )
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(*pos_args, **kw_args)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:inflight_codex_rec_stock_zero")
+                self.assertEqual(getattr(verdict, "action", None), "break", "gate:inflight_codex_rec_break")
+                self.assertIsNone(getattr(verdict, "result", None), "gate:inflight_codex_rec_no_exhausted")
+                verdict_msgs = verdict.messages
+                self.assertLess(len(verdict_msgs), len(live_rows), "gate:inflight_codex_rec_fewer_rows")
+                out_tok = selection.count_messages_tokens(verdict_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_codex_rec_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_rec_fits_target")
+                self.assertEqual(len(aux_calls), 1, "gate:inflight_codex_rec_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_inflight_codex_", aux_flat, "gate:inflight_codex_rec_no_enc_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    verdict_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_codex_rec",
+                )
+                self._assert_codex_inflight_wire_valid(
+                    verdict_msgs,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_codex_rec",
+                )
+            finally:
+                db.close()
+
+        # 3. Manual /compress leg (force=True, compression.enabled=false).
+        home_man = self.root / "hermes_home_inflight_codex_manual"
+        with (
+            self.subTest(leg="manual_compress"),
+            mock.patch.dict(os.environ, self._isolated_env(home_man)),
+        ):
+            home_man.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_man)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+            from agent import conversation_compression as agent_conv_comp
+            from agent import conversation_compression_manual as agent_manual_comp
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+            _assert_hermes_module_identity(agent_conv_comp, hermes_src)
+            _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+
+            _write_config(
+                home_man,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: false\n"
+                ),
+                context_length=64000,
+            )
+            db_path = home_man / "state.db"
+            sid = "inflight_codex_manual_1"
+            db = hermes_state.SessionDB(db_path)
+            try:
+                db.create_session(sid, "cli")
+                agent = _build_isolated_agent(
+                    home_man,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=sid,
+                )
+                eng = agent.context_compressor
+                live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
+                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                _admit_agent_turn(agent, admission_ts=time.time())
+                aux_calls, stub_aux = _make_aux_llm_stub(
+                    "Compact manual summary of earlier Codex in-flight tool steps."
+                )
+                req = agent_manual_comp.parse_compress_args("")
+                prev_sid = agent.session_id
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    manual_result = _invoke_compress_now(
+                        agent_manual_comp.compress_now,
+                        agent=agent,
+                        conversation_history=live_rows,
+                        request=req,
+                        task_id=sid,
+                    )
+                    _apply_manual_compress_result(
+                        agent=agent,
+                        result=manual_result,
+                        prev_session_id=prev_sid,
+                        conv_comp_mod=agent_conv_comp,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:inflight_codex_manual_stock_zero")
+                self.assertEqual(
+                    manual_result.status,
+                    "compressed",
+                    "gate:inflight_codex_manual_status_compressed",
+                )
+                after_msgs = manual_result.after_messages
+                self.assertLess(len(after_msgs), len(live_rows), "gate:inflight_codex_manual_fewer_rows")
+                out_tok = selection.count_messages_tokens(after_msgs)[0]
+                self.assertLess(out_tok, raw_tok, "gate:inflight_codex_manual_fewer_tokens")
+                self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_manual_fits_target")
+                self.assertEqual(len(aux_calls), 1, "gate:inflight_codex_manual_aux_once")
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                self.assertNotIn("enc_inflight_codex_", aux_flat, "gate:inflight_codex_manual_no_enc_to_aux")
+                self._assert_inflight_pairs_and_no_reasoning(
+                    after_msgs,
+                    cur_user_row=cur_user_row,
+                    latest_asst_row=latest_asst_row,
+                    latest_tool_row=latest_tool_row,
+                    expected_latest_content=expected_latest_content,
+                    gate_prefix="inflight_codex_manual",
+                )
+                self._assert_codex_inflight_wire_valid(
+                    after_msgs,
+                    agent_codex_adapter._chat_messages_to_responses_input,
+                    latest_call_id=latest_call_id,
+                    gate_prefix="inflight_codex_manual",
+                )
+            finally:
+                db.close()
+
+    def test_inflight_in_window_loop_unchanged_negative_control(self) -> None:
+        """Negative control: an in-window Anthropic-signed or Codex-encrypted in-flight tool loop is deferred byte-identically on automatic compress, including all reasoning blocks and signatures."""
+        import selection
+
+        cases = (
+            ("anthropic", self._build_inflight_anthropic_single_loop(steps=4, tool_words=40)),
+            ("codex", self._build_inflight_codex_single_loop(steps=4, tool_words=40)),
+        )
+        for shape, (rows, cur_user_idx) in cases:
+            home_dir = self.root / f"hermes_home_inflight_inwin_{shape}"
+            with (
+                self.subTest(shape=shape),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import anthropic_message_convert as agent_anth_conv
+                from agent import auxiliary_client as agent_auxiliary_client
+                from agent import codex_responses_adapter as agent_codex_adapter
+
+                _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                inp = copy.deepcopy(rows)
+                frozen = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertLess(raw_tok, eng.threshold_tokens, f"gate:inflight_inwin_{shape}_below_threshold")
+
+                aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    result = eng.compress(
+                        inp,
+                        current_tokens=raw_tok,
+                        force=False,
+                        bypass_cooldown=False,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:inflight_inwin_{shape}_stock_zero")
+                self.assertEqual(len(aux_calls), 0, f"gate:inflight_inwin_{shape}_aux_zero")
+                self.assertIs(result, inp, f"gate:inflight_inwin_{shape}_returns_same_list")
+                self.assertEqual(result, frozen, f"gate:inflight_inwin_{shape}_byte_identical")
+
+                if shape == "anthropic":
+                    _sys, wire_msgs = agent_anth_conv.convert_messages_to_anthropic(
+                        copy.deepcopy(result),
+                        base_url="https://api.anthropic.com",
+                        model="claude-sonnet-4-5",
+                    )
+                    wire_blocks = [
+                        b
+                        for m in wire_msgs
+                        if m.get("role") == "assistant" and isinstance(m.get("content"), list)
+                        for b in m["content"]
+                        if isinstance(b, dict)
+                    ]
+                    for step_i in range(4):
+                        expected_sig = f"sig_inflight_anth_step_{step_i:02d}_blob"
+                        self.assertTrue(
+                            any(
+                                b.get("type") == "thinking" and b.get("signature") == expected_sig
+                                for b in wire_blocks
+                            ),
+                            f"gate:inflight_inwin_anth_wire_keeps_sig_{step_i:02d}",
+                        )
+                else:
+                    wire_items = agent_codex_adapter._chat_messages_to_responses_input(
+                        copy.deepcopy(result),
+                        current_issuer_kind="codex_backend",
+                        current_issuer_model="gpt-5.4",
+                        replay_encrypted_reasoning=True,
+                    )
+                    for step_i in range(4):
+                        expected_enc = f"enc_inflight_codex_step_{step_i:02d}_ciphertext"
+                        self.assertTrue(
+                            any(
+                                isinstance(it, dict)
+                                and it.get("type") == "reasoning"
+                                and it.get("encrypted_content") == expected_enc
+                                for it in wire_items
+                            ),
+                            f"gate:inflight_inwin_codex_wire_keeps_enc_{step_i:02d}",
+                        )
+
+    def test_inflight_stripped_reasoning_drops_persistence_identity(self) -> None:
+        """Rows whose in-turn reasoning is stripped drop message_uid/_db_persisted/_row_id; untouched rows and genuine in-turn native compaction checkpoints keep theirs (both aux summary and mechanical-drop fallback)."""
+        import selection
+
+        def _attach_persistence_ids(rows_in: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            stamped = copy.deepcopy(rows_in)
+            for idx, r in enumerate(stamped):
+                r["message_uid"] = f"uid_row_{idx:03d}"
+                r["_db_persisted"] = True
+                r["_row_id"] = idx + 1
+            return stamped
+
+        anth_rows, anth_cur_idx = self._build_inflight_anthropic_single_loop(
+            steps=29,
+            tool_words=380,
+        )
+        codex_rows, codex_cur_idx = self._build_inflight_codex_single_loop(
+            steps=29,
+            tool_words=380,
+        )
+
+        # Also construct a variant with a genuine native compaction checkpoint sitting inside the in-flight turn.
+        ckpt_rows = copy.deepcopy(codex_rows)
+        ckpt_insert_idx = codex_cur_idx + 5  # between earlier steps of the in-flight turn
+        ckpt_row = {
+            "role": "assistant",
+            "content": "INFLIGHT_NATIVE_CHECKPOINT_ROW",
+            "codex_reasoning_items": [
+                {
+                    "type": "compaction",
+                    "encrypted_content": "ckpt_inflight_native_opaque_99",
+                    "_issuer_kind": "openai_direct",
+                    "_issuer_model": "gpt-5.6",
+                }
+            ],
+        }
+        ckpt_rows.insert(ckpt_insert_idx, ckpt_row)
+
+        cases = (
+            ("anthropic_aux", anth_rows, anth_cur_idx, False, False),
+            ("anthropic_mech_drop", anth_rows, anth_cur_idx, True, False),
+            ("codex_aux", codex_rows, codex_cur_idx, False, False),
+            ("codex_with_native_ckpt", ckpt_rows, codex_cur_idx, False, True),
+        )
+        for label, base_rows, cur_idx, aux_fails, has_ckpt in cases:
+            home_dir = self.root / f"hermes_home_inflight_persist_{label}"
+            with (
+                self.subTest(case=label),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                home_dir.mkdir(mode=0o700, exist_ok=True)
+                _install_candidate_plugin(home_dir)
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _write_config(
+                    home_dir,
+                    (
+                        "context:\n"
+                        "  engine: hermes-context-compiler\n"
+                        "memory:\n"
+                        "  provider: ''\n"
+                        "compression:\n"
+                        "  enabled: true\n"
+                    ),
+                    context_length=64000,
+                )
+                agent = _build_isolated_agent(home_dir, self.work_cwd)
+                eng = agent.context_compressor
+                stamped = _attach_persistence_ids(base_rows)
+                frozen = copy.deepcopy(stamped)
+                raw_tok = selection.count_messages_tokens(stamped)[0]
+
+                if aux_fails:
+                    aux_calls, aux_fn = _make_failing_aux_llm_stub(
+                        RuntimeError("synthetic aux unavailable during in-flight compaction")
+                    )
+                else:
+                    aux_calls, aux_fn = _make_aux_llm_stub(
+                        "Compact summary of earlier in-flight steps."
+                    )
+
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(
+                        stamped,
+                        current_tokens=raw_tok + 200,
+                        force=False,
+                        bypass_cooldown=False,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:persist_{label}_stock_zero")
+                self.assertEqual(stamped, frozen, f"gate:persist_{label}_input_unmutated")
+                self.assertIsNot(out, stamped, f"gate:persist_{label}_committed")
+                self.assertLess(len(out), len(stamped), f"gate:persist_{label}_fewer_rows")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLessEqual(out_tok, eng.threshold_tokens, f"gate:persist_{label}_fits_target")
+
+                out_turn_start = selection._current_turn_start_index(out)
+                self.assertGreaterEqual(out_turn_start, 0, f"gate:persist_{label}_turn_start")
+
+                # Turn's starting user row is untouched -> byte-identical and keeps all persistence keys.
+                self.assertEqual(
+                    out[out_turn_start],
+                    frozen[cur_idx],
+                    f"gate:persist_{label}_turn_user_byte_identical_with_ids",
+                )
+
+                # Latest tool row is untouched -> byte-identical and keeps all persistence keys.
+                self.assertEqual(
+                    out[-1],
+                    frozen[-1],
+                    f"gate:persist_{label}_latest_tool_byte_identical_with_ids",
+                )
+
+                # Untouched head row (index 0) keeps its persistence keys.
+                self.assertEqual(
+                    out[0],
+                    frozen[0],
+                    f"gate:persist_{label}_head_row_byte_identical_with_ids",
+                )
+
+                # Surviving in-flight assistant rows whose reasoning was stripped MUST NOT carry persistence keys.
+                stripped_asst_count = 0
+                ckpt_found = False
+                for row in out[out_turn_start + 1 :]:
+                    if row.get("role") != "assistant":
+                        continue
+                    if str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]"):
+                        continue
+                    if has_ckpt and row.get("content") == "INFLIGHT_NATIVE_CHECKPOINT_ROW":
+                        ckpt_found = True
+                        self.assertEqual(
+                            row,
+                            frozen[ckpt_insert_idx],
+                            f"gate:persist_{label}_native_ckpt_byte_identical_with_ids",
+                        )
+                        continue
+                    stripped_asst_count += 1
+                    for pid_key in _PERSISTENCE_IDENTITY_KEYS:
+                        self.assertNotIn(
+                            pid_key,
+                            row,
+                            f"gate:persist_{label}_stripped_asst_drops_{pid_key}",
+                        )
+                self.assertGreaterEqual(
+                    stripped_asst_count,
+                    1,
+                    f"gate:persist_{label}_checked_at_least_one_stripped_asst",
+                )
+                if has_ckpt:
+                    self.assertTrue(ckpt_found, f"gate:persist_{label}_native_ckpt_preserved")
+
 
 if __name__ == "__main__":
     unittest.main()
