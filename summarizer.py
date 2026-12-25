@@ -7,7 +7,6 @@ Never delegates to Hermes stock compaction and never manages provider credential
 
 from __future__ import annotations
 
-import json
 from typing import Any, Mapping
 
 SUMMARY_MARKER = "[HCC COMPACTED SUMMARY]"
@@ -89,42 +88,37 @@ def resolve_summarizer_backend(
 
 def _format_row_for_summary(row: Mapping[str, Any]) -> str:
     role = str(row.get("role", "unknown"))
+    if role == "tool":
+        return ""
     name = row.get("name")
     header = f"[{role}:{name}]" if isinstance(name, str) and name else f"[{role}]"
 
     parts: list[str] = []
     content = row.get("content")
-    if isinstance(content, str) and content.strip():
-        parts.append(content.strip())
+    if isinstance(content, str):
+        stripped = content.strip()
+        if stripped:
+            parts.append(stripped)
     elif isinstance(content, list):
         for item in content:
             if isinstance(item, dict):
+                if item.get("type") in ("tool_use", "tool_result"):
+                    continue
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
                     parts.append(text.strip())
-                elif item.get("type"):
-                    parts.append(f"[{item.get('type')}]")
             elif item is not None:
-                parts.append(str(item))
+                text = str(item).strip()
+                if text:
+                    parts.append(text)
     elif content is not None:
-        parts.append(str(content))
+        text = str(content).strip()
+        if text:
+            parts.append(text)
 
-    tool_calls = row.get("tool_calls")
-    if isinstance(tool_calls, list) and tool_calls:
-        call_desc: list[str] = []
-        for tc in tool_calls:
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-            fname = str(fn.get("name", ""))
-            fargs = str(fn.get("arguments", ""))
-            call_desc.append(f"{fname}({fargs})" if fargs else fname)
-        if call_desc:
-            parts.append("tool_calls=" + ", ".join(call_desc))
-
+    # Never emit tool_calls names or arguments into the auxiliary summarizer prompt.
     if not parts:
-        cleaned = {k: v for k, v in row.items() if k not in _PERSISTENCE_KEYS}
-        parts.append(json.dumps(cleaned, ensure_ascii=False, sort_keys=True, default=str))
+        return ""
 
     return f"{header}\n" + "\n".join(parts)
 
@@ -134,7 +128,7 @@ def build_summary_messages(
     *,
     focus_topic: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Build prompt messages strictly from compiled non-protected rows."""
+    """Build prompt messages strictly from compiled non-protected prose rows."""
     sys_prompt = _SUMMARY_SYSTEM_PROMPT
     clean_focus = focus_topic.strip() if isinstance(focus_topic, str) else ""
     if clean_focus:
@@ -143,7 +137,8 @@ def build_summary_messages(
             f"relevant to this focus topic: {clean_focus}"
         )
 
-    formatted_turns = "\n\n".join(_format_row_for_summary(r) for r in rows)
+    formatted_chunks = [chunk for r in rows if (chunk := _format_row_for_summary(r))]
+    formatted_turns = "\n\n".join(formatted_chunks)
     user_prompt = (
         "Compact the following older non-protected turns into concise working memory:\n\n"
         f"{formatted_turns}"
@@ -161,9 +156,9 @@ def call_auxiliary_summarizer(
     max_tokens: int = DEFAULT_SUMMARY_MAX_TOKENS,
     timeout: float | None = None,
 ) -> str:
-    """Summarize compiled non-protected rows via Hermes's ``auxiliary.compression`` client."""
-    if not rows:
-        raise SummarizerUnavailableError("no non-protected rows supplied to summarizer")
+    """Summarize compiled non-protected prose rows via Hermes's ``auxiliary.compression`` client."""
+    if not rows or not any(_format_row_for_summary(r) for r in rows):
+        raise SummarizerUnavailableError("no non-protected prose rows supplied to summarizer")
 
     try:
         from agent import auxiliary_client  # type: ignore[import-not-found]

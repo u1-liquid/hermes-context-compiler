@@ -12216,8 +12216,8 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:latest_step_{label}_stock_zero")
                 if expect_commit:
                     self.assertIsNot(out, inp, f"gate:latest_step_{label}_committed")
-                    self.assertLess(len(out), len(inp), f"gate:latest_step_{label}_fewer_rows")
                     out_tok = selection.count_messages_tokens(out)[0]
+                    self.assertLess(out_tok, raw_tok, f"gate:latest_step_{label}_fewer_tokens")
                     self.assertLessEqual(
                         out_tok,
                         eng.threshold_tokens,
@@ -12604,8 +12604,8 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:short_loop_{leg}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:short_loop_{leg}_aux_once")
                 self.assertIsNot(out, inp, f"gate:short_loop_{leg}_committed")
-                self.assertLess(len(out), len(inp), f"gate:short_loop_{leg}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:short_loop_{leg}_fewer_tokens")
                 self.assertLessEqual(
                     out_tok,
                     eng.threshold_tokens,
@@ -12617,11 +12617,90 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     flat_out,
                     f"gate:short_loop_{leg}_summary_present",
                 )
-                self.assertNotIn(
-                    "SHORT_LOOP_MARKER_00",
-                    flat_out,
-                    f"gate:short_loop_{leg}_oldest_step_summarized",
+                input_loop_tools = [
+                    r
+                    for r in rows
+                    if r.get("role") == "tool"
+                    and str(r.get("tool_call_id", "")).startswith("toolu_short_loop_")
+                ]
+                for aux_idx, aux_call in enumerate(aux_calls):
+                    aux_flat = _flatten_rows(aux_call["messages"])
+                    self.assertNotIn(
+                        "SHORT_LOOP_MARKER_00",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_step0_marker",
+                    )
+                    self.assertNotIn(
+                        "toolu_short_loop_",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_call_id",
+                    )
+                    self.assertNotIn(
+                        "[tool",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_header",
+                    )
+                    self.assertNotIn(
+                        "tool_calls=",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_calls",
+                    )
+                    for t_idx, trow in enumerate(input_loop_tools):
+                        tcontent = str(trow.get("content", "")).strip()
+                        if tcontent:
+                            self.assertNotIn(
+                                tcontent,
+                                aux_flat,
+                                f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_output_{t_idx}",
+                            )
+                step0_in_tool = next(
+                    r
+                    for r in rows
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
                 )
+                step0_tools = [
+                    r
+                    for r in out
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
+                ]
+                step0_calls = [
+                    r
+                    for r in out
+                    if r.get("role") == "assistant"
+                    and any(
+                        isinstance(tc, dict) and tc.get("id") == "toolu_short_loop_00"
+                        for tc in (r.get("tool_calls") or [])
+                    )
+                ]
+                if step0_tools:
+                    self.assertEqual(
+                        len(step0_tools),
+                        1,
+                        f"gate:short_loop_{leg}_step0_single_tool_row",
+                    )
+                    self.assertEqual(
+                        len(step0_calls),
+                        1,
+                        f"gate:short_loop_{leg}_step0_pair_present",
+                    )
+                    step0_out_content = str(step0_tools[0].get("content", ""))
+                    step0_in_content = str(step0_in_tool.get("content", ""))
+                    is_byte_identical = step0_tools[0] == step0_in_tool
+                    is_single_line_reduced = (
+                        bool(step0_out_content.strip())
+                        and "\n" not in step0_out_content
+                        and len(step0_out_content) < len(step0_in_content)
+                    )
+                    self.assertTrue(
+                        is_byte_identical or is_single_line_reduced,
+                        f"gate:short_loop_{leg}_step0_intact_or_single_line_stub",
+                    )
+                else:
+                    self.assertEqual(
+                        len(step0_calls),
+                        0,
+                        f"gate:short_loop_{leg}_step0_pair_dropped_together",
+                    )
                 self.assertEqual(
                     out[-2].get("tool_calls"),
                     rows[-2]["tool_calls"],
@@ -13001,7 +13080,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         )
 
     def test_inflight_manual_noop_moderate_summary_stays_unchanged_and_warns(self) -> None:
-        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, compression returns the input unchanged without narrowing the in-flight turn, logs a WARNING containing 'returning input unchanged', and records the rejection in last_compaction_error."""
+        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, tier 1 falls back to mechanical drop of those older history rows without narrowing the in-flight turn, logs a WARNING naming 'falling back to mechanical drop', and records the rejection in last_compaction_error."""
         import selection
 
         rows: list[dict[str, Any]] = []
@@ -13075,17 +13154,20 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 stock_calls = stock_spy.call_count
 
             self.assertEqual(stock_calls, 0, "gate:manual_noop_mod_sum_stock_zero")
-            self.assertIs(out, inp, "gate:manual_noop_mod_sum_returns_same_list")
-            self.assertEqual(out, frozen, "gate:manual_noop_mod_sum_content_unchanged")
+            self.assertIsNot(out, inp, "gate:manual_noop_mod_sum_commits_drop")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:manual_noop_mod_sum_fewer_tokens")
             self.assertEqual(len(aux_calls), 1, "gate:manual_noop_mod_sum_aux_once")
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:manual_noop_mod_sum_turn_start")
             self.assertEqual(
-                out[cur_user_idx:],
+                out[out_turn_start:],
                 frozen[cur_user_idx:],
                 "gate:manual_noop_mod_sum_turn_byte_identical",
             )
             self.assertTrue(
-                any("returning input unchanged" in rec for rec in warn_logs.output),
-                "gate:manual_noop_mod_sum_warns_returning_unchanged",
+                any("falling back to mechanical drop" in rec for rec in warn_logs.output),
+                "gate:manual_noop_mod_sum_warns_mechanical_drop",
             )
             self.assertIsNotNone(
                 eng.last_compaction_error,
@@ -13097,9 +13179,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 "gate:manual_noop_mod_sum_last_error_names_rejection",
             )
             self.assertIn(
-                "returning input unchanged",
+                "falling back to mechanical drop",
                 str(eng.last_compaction_error),
-                "gate:manual_noop_mod_sum_last_error_names_unchanged",
+                "gate:manual_noop_mod_sum_last_error_names_mechanical_drop",
             )
 
     def test_inflight_turn_only_in_window_manual_narrows_turn(self) -> None:
@@ -13179,7 +13261,6 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:turn_only_manual_{mode}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:turn_only_manual_{mode}_aux_once")
                 self.assertIsNot(out, inp, f"gate:turn_only_manual_{mode}_committed")
-                self.assertLess(len(out), len(inp), f"gate:turn_only_manual_{mode}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
                 self.assertLess(out_tok, raw_tok, f"gate:turn_only_manual_{mode}_fewer_tokens")
                 self.assertLessEqual(
@@ -13190,16 +13271,25 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
 
                 flat_out = _flatten_rows(out)
                 self.assertNotIn(
-                    "OLDER_STEP_00",
-                    flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_step_removed",
-                )
-                self.assertNotIn(
                     "step_00_detail",
                     flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_tool_removed",
+                    f"gate:turn_only_manual_{mode}_oldest_tool_reduced",
                 )
+                step0_tools = [
+                    r for r in out if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_older_step_00"
+                ]
+                if step0_tools:
+                    self.assertIn(
+                        "read_file",
+                        str(step0_tools[0].get("content", "")),
+                        f"gate:turn_only_manual_{mode}_oldest_tool_stubbed",
+                    )
                 if summary_text is not None:
+                    self.assertNotIn(
+                        "OLDER_STEP_00",
+                        flat_out,
+                        f"gate:turn_only_manual_{mode}_oldest_step_prose_summarized",
+                    )
                     self.assertIn(
                         "[HCC COMPACTED SUMMARY]",
                         flat_out,

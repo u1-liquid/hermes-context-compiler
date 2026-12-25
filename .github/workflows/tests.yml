@@ -85,7 +85,8 @@ jobs:
             tests.test_scope_retention \
             tests.test_selection \
             tests.test_session_files \
-            tests.test_session_owner
+            tests.test_session_owner \
+            tests.test_tool_exchange_reduction
 
       - name: Validate plugin
         run: |

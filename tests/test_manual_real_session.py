@@ -624,7 +624,7 @@ class TestManualRealSessionCompaction(unittest.TestCase):
     def test_k1_truthful_logging_on_fits_strict_rejection_and_mechanical_fallback(
         self,
     ) -> None:
-        """When aux summary fails fits_strict (while fitting budget) on manual in-window, log names fits_strict with numbers and truthful 'returning input unchanged' action (never 'did not fit compaction budget' or mechanical drop); aux failure still falls back to mechanical drop with stock 0."""
+        """When aux summary fails fits_strict (while fitting budget) on manual in-window, log names fits_strict with numbers and truthful 'falling back to mechanical drop' action and shrinks strictly; aux failure also falls back to mechanical drop with stock 0."""
         import selection
 
         fixture_rows = _load_real_session_fixture()
@@ -694,14 +694,14 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             joined_warn = "\n".join(warn_logs.output)
             self.assertIn("fits_strict", joined_warn, "gate:k1_log_names_fits_strict")
             self.assertIn(
-                "returning input unchanged",
-                joined_warn,
-                "gate:k1_log_truthful_next_action_unchanged",
-            )
-            self.assertNotIn(
                 "falling back to mechanical drop",
                 joined_warn,
-                "gate:k1_log_not_misleading_mechanical_drop_msg",
+                "gate:k1_log_truthful_next_action_mechanical_drop",
+            )
+            self.assertNotIn(
+                "returning input unchanged",
+                joined_warn,
+                "gate:k1_log_not_unchanged_when_dropped",
             )
             self.assertNotIn(
                 "did not fit compaction budget",
@@ -736,14 +736,14 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             err_text = str(eng.last_compaction_error)
             self.assertIn("fits_strict", err_text, "gate:k1_error_names_fits_strict")
             self.assertIn(
-                "returning input unchanged",
-                err_text,
-                "gate:k1_error_truthful_next_action_unchanged",
-            )
-            self.assertNotIn(
                 "falling back to mechanical drop",
                 err_text,
-                "gate:k1_error_not_misleading_mechanical_drop_msg",
+                "gate:k1_error_truthful_next_action_mechanical_drop",
+            )
+            self.assertNotIn(
+                "returning input unchanged",
+                err_text,
+                "gate:k1_error_not_unchanged_when_dropped",
             )
             self.assertNotIn(
                 "did not fit compaction budget",
@@ -751,15 +751,26 @@ class TestManualRealSessionCompaction(unittest.TestCase):
                 "gate:k1_error_not_misleading_budget_msg",
             )
 
-            # Valid-but-longer summary on manual in-window returns input unchanged (no mechanical drop).
-            self.assertIs(result, input_rows, "gate:d1_fits_strict_returns_input_unchanged")
-            self.assertEqual(result, frozen_input, "gate:d1_fits_strict_content_unchanged")
+            # Oversized summary on manual in-window falls back to mechanical drop and shrinks strictly.
+            self.assertIsNot(result, input_rows, "gate:d1_fits_strict_commits_mechanical_drop")
             self.assertEqual(
                 self._count_summary_rows(result),
                 0,
                 "gate:d1_fits_strict_no_summary_row",
             )
-            self.assertEqual(eng.compression_count, 0, "gate:d1_fits_strict_count_unchanged")
+            rej_out_tokens, _ = selection.count_messages_tokens(result)
+            self.assertLess(rej_out_tokens, raw_tokens, "gate:d1_fits_strict_fewer_tokens")
+            self.assertGreaterEqual(eng.compression_count, 1, "gate:d1_fits_strict_count_inc")
+            self.assertEqual(
+                _canonical_conversation_rows(result[-2:]),
+                _canonical_conversation_rows(frozen_input[-2:]),
+                "gate:d1_fits_strict_tail_intact",
+            )
+            self.assertEqual(
+                _canonical_conversation_rows(result[:3]),
+                _canonical_conversation_rows(frozen_input[:3]),
+                "gate:d1_fits_strict_head_intact",
+            )
 
             # Aux failure on manual leg still falls back to mechanical drop without calling stock.
             fail_input = copy.deepcopy(fixture_rows)
@@ -1087,7 +1098,7 @@ class TestManualRealSessionCompaction(unittest.TestCase):
         }
 
     def test_d3a_manual_in_window_longer_summary_returns_unchanged_noop(self) -> None:
-        """Manual in-window /compress with a valid but longer summary leaves output and DB default view unchanged (host 'No changes'/noop), aux 1, stock 0."""
+        """Manual in-window /compress with a longer summary falls back to mechanical drop and shrinks strictly (aux 1, stock 0)."""
         import selection
 
         with mock.patch.dict(os.environ, self._isolated_env()):
@@ -1175,27 +1186,20 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             self.assertEqual(aux_calls[0]["task"], "compression", "gate:d3a_aux_task")
             self.assertEqual(len(step["compress_calls"]), 1, "gate:d3a_engine_compress_once")
             self.assertTrue(step["compress_calls"][0]["force"], "gate:d3a_engine_forced")
-            self.assertFalse(
+            self.assertTrue(
                 step["compress_calls"][0]["returned_new_list"],
-                "gate:d3a_engine_returned_input_unchanged",
+                "gate:d3a_engine_committed_mechanical_drop",
+            )
+            self.assertTrue(
+                bool(getattr(manual_result, "committed", False)),
+                "gate:d3a_host_committed",
             )
             self.assertFalse(
-                bool(getattr(manual_result, "committed", False)),
-                "gate:d3a_host_not_committed",
-            )
-            self.assertTrue(
                 bool((manual_result.summary or {}).get("noop")),
-                "gate:d3a_host_noop",
+                "gate:d3a_host_not_noop",
             )
-            self.assertTrue(
-                any("No changes" in line for line in step["render_lines"]),
-                f"gate:d3a_host_render_no_changes: {step['render_lines']!r}",
-            )
-            self.assertEqual(
-                _canonical_conversation_rows(manual_result.after_messages),
-                _canonical_conversation_rows(before_stripped),
-                "gate:d3a_output_unchanged",
-            )
+            out_tokens, _ = selection.count_messages_tokens(manual_result.after_messages)
+            self.assertLess(out_tokens, raw_tokens, "gate:d3a_output_strictly_shorter")
             self.assertEqual(
                 self._count_summary_rows(manual_result.after_messages),
                 0,
@@ -1205,14 +1209,9 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             joined_warn = "\n".join(warn_logs.output)
             self.assertIn("fits_strict", joined_warn, "gate:d3a_warn_names_fits_strict")
             self.assertIn(
-                "returning input unchanged",
-                joined_warn,
-                "gate:d3a_warn_truthful_unchanged",
-            )
-            self.assertNotIn(
                 "falling back to mechanical drop",
                 joined_warn,
-                "gate:d3a_warn_no_mechanical_drop_claim",
+                "gate:d3a_warn_truthful_mechanical_drop",
             )
 
             reopened_db = hermes_state.SessionDB(db_path)
@@ -1227,17 +1226,23 @@ class TestManualRealSessionCompaction(unittest.TestCase):
 
             self.assertEqual(
                 _canonical_conversation_rows(reopened_active),
-                _canonical_conversation_rows(before_stripped),
-                "gate:d3a_db_default_view_unchanged",
+                _canonical_conversation_rows(manual_result.after_messages),
+                "gate:d3a_db_default_view_updated",
             )
-            self.assertEqual(
+            self.assertLess(
+                selection.count_messages_tokens(reopened_active)[0],
+                raw_tokens,
+                "gate:d3a_db_active_fewer_tokens",
+            )
+            self.assertGreaterEqual(
                 len(reopened_full),
                 len(before_stripped),
-                "gate:d3a_db_full_unchanged",
+                "gate:d3a_db_full_preserves_archived",
             )
 
     def test_d3b_manual_twice_second_summary_not_shorter_preserves_summary(self) -> None:
-        """Two consecutive /compress calls where the second summary is not shorter keep S1 present (output and DB unchanged on second pass)."""
+        """Two consecutive /compress calls where the second summary is not shorter fall back to mechanical drop of non-summary rows while preserving S1 in output and DB."""
+        import selection
         with mock.patch.dict(os.environ, self._isolated_env()):
             hermes_src = _require_isolated_offline_host_env()
             import hermes_state
@@ -1350,15 +1355,11 @@ class TestManualRealSessionCompaction(unittest.TestCase):
                 _flatten_rows(aux2[0]["messages"]),
                 "gate:d3b_pass2_s1_sent_to_aux",
             )
-            self.assertFalse(
-                bool(getattr(res2, "committed", False)),
-                "gate:d3b_pass2_not_committed",
-            )
-            self.assertTrue(bool((res2.summary or {}).get("noop")), "gate:d3b_pass2_noop")
             self.assertTrue(
-                any("No changes" in line for line in step2["render_lines"]),
-                f"gate:d3b_pass2_render_no_changes: {step2['render_lines']!r}",
+                bool(getattr(res2, "committed", False)),
+                "gate:d3b_pass2_committed_mechanical_drop",
             )
+            self.assertFalse(bool((res2.summary or {}).get("noop")), "gate:d3b_pass2_not_noop")
             self.assertEqual(
                 self._count_summary_rows(res2.after_messages),
                 1,
@@ -1367,17 +1368,15 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             flat2 = _flatten_rows(res2.after_messages)
             self.assertIn("FIRST_SUMMARY_SENTINEL", flat2, "gate:d3b_pass2_s1_still_present")
             self.assertNotIn("SECOND_SUMMARY_SENTINEL", flat2, "gate:d3b_pass2_s2_not_committed")
-            self.assertEqual(
-                _canonical_conversation_rows(res2.after_messages),
-                _canonical_conversation_rows(before2),
-                "gate:d3b_pass2_output_unchanged",
-            )
+            before2_tokens, _ = selection.count_messages_tokens(before2)
+            out2_tokens, _ = selection.count_messages_tokens(res2.after_messages)
+            self.assertLess(out2_tokens, before2_tokens, "gate:d3b_pass2_fewer_tokens")
             joined_warn = "\n".join(warn_logs.output)
             self.assertIn("fits_strict", joined_warn, "gate:d3b_pass2_warn_fits_strict")
             self.assertIn(
-                "returning input unchanged",
+                "falling back to mechanical drop",
                 joined_warn,
-                "gate:d3b_pass2_warn_returning_unchanged",
+                "gate:d3b_pass2_warn_mechanical_drop",
             )
 
             reopened_db = hermes_state.SessionDB(db_path)
@@ -1388,8 +1387,13 @@ class TestManualRealSessionCompaction(unittest.TestCase):
 
             self.assertEqual(
                 _canonical_conversation_rows(reopened_active),
-                _canonical_conversation_rows(before2),
-                "gate:d3b_pass2_db_unchanged",
+                _canonical_conversation_rows(res2.after_messages),
+                "gate:d3b_pass2_db_updated",
+            )
+            self.assertLess(
+                selection.count_messages_tokens(reopened_active)[0],
+                before2_tokens,
+                "gate:d3b_pass2_db_fewer_tokens",
             )
             self.assertEqual(
                 self._count_summary_rows(reopened_active),
