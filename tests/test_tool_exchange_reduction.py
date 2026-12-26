@@ -12,6 +12,8 @@ import json
 import os
 import pathlib
 import tempfile
+import time
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -20,9 +22,11 @@ from unittest import mock
 from tests.test_automatic_turn_start import (
     _flatten_rows,
     _make_aux_llm_stub,
+    _make_failing_aux_llm_stub,
 )
 from tests.test_host import (
     OfflineNetworkGuard,
+    _admit_agent_turn,
     _assert_hermes_module_identity,
     _build_isolated_agent,
     _install_candidate_plugin,
@@ -745,7 +749,7 @@ class TestToolExchangeReduction(unittest.TestCase):
         return rows, sentinels
 
     def test_t5_summarizer_guard_excludes_tool_rows_and_call_args(self) -> None:
-        """T5 (RED on base): summarizer.build_summary_messages never emits role=tool content or tool_calls name/arguments, while retaining assistant prose; tool-only input makes zero call_llm calls."""
+        """Verify summarizer.build_summary_messages never emits role=tool content or tool_calls name/arguments while retaining assistant prose, and tool-only input makes zero call_llm calls."""
         import summarizer
 
         home_dir = self.root / "hermes_home_t5"
@@ -854,7 +858,7 @@ class TestToolExchangeReduction(unittest.TestCase):
             self.assertEqual(len(aux_calls), 0, "gate:t5_tool_only_zero_aux_calls")
 
     def test_t1_no_tool_content_or_args_sent_to_aux_on_all_legs(self) -> None:
-        """T1 (RED on base): spy on call_llm confirms zero tool outputs and zero tool_calls arguments reach auxiliary.compression on automatic over-window, overflow recovery, manual /compress, and tier-2 in-flight legs."""
+        """Verify spy on call_llm confirms zero tool outputs and zero tool_calls arguments reach auxiliary.compression on automatic over-window, overflow recovery, manual /compress, and tier-2 in-flight legs."""
         import selection
 
         legs = (
@@ -996,7 +1000,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self._assert_pairs_intact(out, gate_prefix=f"t1_{label}")
 
     def test_t2_prose_free_tool_heavy_session_reduces_rule_based_with_zero_aux(self) -> None:
-        """T2 (RED on base): prose-free tool-heavy sessions compact with zero aux calls across automatic over-window and manual legs, escalating strictly trim -> deterministic stub -> oldest-first whole-pair drop."""
+        """Verify prose-free tool-heavy sessions compact with zero aux calls across automatic over-window and manual legs, escalating strictly trim -> deterministic stub -> oldest-first whole-pair drop."""
         import selection
 
         # Sub-case 1: existing Stage 1/2 mechanical trimming alone suffices (zero stubs, zero drops, zero aux).
@@ -1605,7 +1609,7 @@ class TestToolExchangeReduction(unittest.TestCase):
         """T3: manual /compress on a fitting single-turn tool loop shrinks strictly, keeps user request byte-identical and latest step intact, preserves pairs, and strips reasoning across Anthropic-signed and Codex-encrypted shapes."""
         import selection
 
-        # 1. Anthropic-signed prose-free single-turn fitting loop (RED on base: base sends tools to aux).
+        # 1. Anthropic-signed prose-free single-turn fitting loop (rule-based compaction with zero aux calls).
         home_anth = self.root / "hermes_home_t3_anth"
         with (
             self.subTest(shape="anthropic_signed"),
@@ -1774,15 +1778,32 @@ class TestToolExchangeReduction(unittest.TestCase):
                                     "_codex_output_index": 0,
                                 }
                             ],
-                            "codex_message_items": [
-                                {
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "id": f"msg_t3_codex_{i:02d}",
-                                    "status": "completed",
-                                    "content": [{"type": "output_text", "text": step_text}],
-                                }
-                            ],
+                            "codex_message_items": (
+                                [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "id": f"msg_t3_codex_{i:02d}",
+                                        "status": "completed",
+                                        "content": [{"type": "output_text", "text": step_text}],
+                                    },
+                                    {
+                                        "type": "custom_meta",
+                                        "id": f"meta_t3_codex_{i:02d}",
+                                        "tag": "retain_non_message_item",
+                                    },
+                                ]
+                                if i == 0
+                                else [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "id": f"msg_t3_codex_{i:02d}",
+                                        "status": "completed",
+                                        "content": [{"type": "output_text", "text": step_text}],
+                                    }
+                                ]
+                            ),
                             "tool_calls": [
                                 {
                                     "id": cid,
@@ -1844,11 +1865,90 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self._assert_pairs_intact(out, gate_prefix=f"t3_{sub_label}")
                 self._assert_turn_rows_have_no_reasoning(out, gate_prefix=f"t3_{sub_label}")
 
+                # Emptied assistant message items must be removed rather than rewritten to blank output_text,
+                # while non-message items and tool_calls ids/names stay intact.
+                for r_idx, row in enumerate(out):
+                    for item in row.get("codex_message_items") or []:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("type") == "message"
+                            and item.get("role") == "assistant"
+                        ):
+                            text_parts = [
+                                str(part.get("text", ""))
+                                for part in (item.get("content") or [])
+                                if isinstance(part, dict)
+                            ]
+                            self.assertTrue(
+                                any(tp.strip() for tp in text_parts),
+                                f"gate:t3_{sub_label}_no_blank_codex_asst_message_item_row_{r_idx}",
+                            )
+                step0_asst = next(
+                    (
+                        r
+                        for r in out
+                        if r.get("role") == "assistant"
+                        and any(
+                            isinstance(tc, dict) and tc.get("id") == "call_t3_codex_00"
+                            for tc in (r.get("tool_calls") or [])
+                        )
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(step0_asst, f"gate:t3_{sub_label}_step0_survives")
+                assert step0_asst is not None
+                step0_meta_items = [
+                    it
+                    for it in (step0_asst.get("codex_message_items") or [])
+                    if isinstance(it, dict) and it.get("type") == "custom_meta"
+                ]
+                self.assertEqual(
+                    len(step0_meta_items),
+                    1,
+                    f"gate:t3_{sub_label}_retains_non_message_codex_item",
+                )
+                self.assertEqual(
+                    step0_meta_items[0].get("tag"),
+                    "retain_non_message_item",
+                    f"gate:t3_{sub_label}_non_message_item_value_preserved",
+                )
+                orig_call_sig = [
+                    (tc["id"], tc["function"]["name"])
+                    for r in frozen
+                    if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                    for tc in r["tool_calls"]
+                ]
+                out_call_sig = [
+                    (tc["id"], tc["function"]["name"])
+                    for r in out
+                    if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                    for tc in r["tool_calls"]
+                ]
+                self.assertEqual(
+                    out_call_sig,
+                    orig_call_sig,
+                    f"gate:t3_{sub_label}_tool_call_ids_and_names_unchanged",
+                )
+
                 wire_items = agent_codex_adapter._chat_messages_to_responses_input(
                     copy.deepcopy(out),
                     current_issuer_kind="codex_backend",
                     current_issuer_model="gpt-5.4",
                     replay_encrypted_reasoning=True,
+                )
+                blank_output_texts = [
+                    part
+                    for it in wire_items
+                    if isinstance(it, dict) and it.get("type") == "message"
+                    for part in (it.get("content") or [])
+                    if isinstance(part, dict)
+                    and part.get("type") == "output_text"
+                    and not str(part.get("text", "")).strip()
+                ]
+                self.assertEqual(
+                    blank_output_texts,
+                    [],
+                    f"gate:t3_{sub_label}_codex_wire_no_blank_output_text",
                 )
                 fn_calls = [
                     it.get("call_id")
@@ -1864,7 +1964,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self.assertNotIn("enc_t3_codex_", _flatten_rows(wire_items), f"gate:t3_{sub_label}_codex_wire_no_enc")
 
     def test_t4_mixed_session_sends_only_prose_and_preserves_tool_order(self) -> None:
-        """T4 (RED on base): mixed session sends user prose, assistant prose (including text beside tool calls), and prior summary text to aux while excluding all tool content/args; output has one new summary row and trimmed/stubbed tool units in original relative order."""
+        """Verify mixed sessions send user prose, assistant prose (including text beside tool calls), and prior summary text to aux while excluding all tool content/args; output has one new summary row and trimmed/stubbed tool units in original relative order."""
         import selection
         import summarizer
 
@@ -1979,9 +2079,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self.assertIn("MIXED_USER_PROSE_00", aux_flat, f"gate:t4_{leg_label}_aux_has_user_prose")
                 self.assertIn("MIXED_ASST_BESIDE_TOOL_00", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_beside_tool")
                 self.assertIn("MIXED_ASST_BESIDE_TOOL_04", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_beside_tool_04")
-                if force_flag:
-                    # On manual in-window, compile_for_budget does not drop assistant prose before partition.
-                    self.assertIn("MIXED_ASST_PROSE_00", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_prose")
+                self.assertIn("MIXED_ASST_PROSE_00", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_prose")
 
                 # Aux MUST NOT receive any tool output or tool_calls argument sentinel.
                 self._assert_no_tool_material_in_aux(
@@ -2054,8 +2152,8 @@ class TestToolExchangeReduction(unittest.TestCase):
                 )
                 self._assert_pairs_intact(out, gate_prefix=f"t4_{leg_label}")
 
-    def test_t6_negative_controls_green_on_base(self) -> None:
-        """T6 (GREEN on base): in-window automatic defers unchanged; direct compiled commit runs with zero aux; protected error/diff tool unit and latest in-turn step stay byte-identical."""
+    def test_t6_negative_controls_preserve_deferral_direct_commit_and_protected_evidence(self) -> None:
+        """Verify negative controls: in-window automatic defers unchanged, direct compiled commit runs with zero aux, and protected error/diff tool units and the latest in-turn step stay byte-identical."""
         import selection
         import summarizer
 
@@ -2315,6 +2413,3491 @@ class TestToolExchangeReduction(unittest.TestCase):
                 )
             self.assertEqual(out[-2], latest_asst, "gate:t6_prot_latest_asst_byte_identical")
             self.assertEqual(out[-1], latest_tool, "gate:t6_prot_latest_tool_byte_identical")
+
+    def test_provider_overflow_recovery_requires_host_visible_progress(self) -> None:
+        """Verify provider-overflow recovery escalates past an insufficient trim to achieve host-visible progress (fewer rows or >=10% host-rough cut), passes real host overflow recovery without compression_exhausted, and fails closed when all units are protected."""
+        import engine
+        import selection
+
+        # 1. fit_unchanged session with one small trimmable log (<5% cut) and 8 large non-trimmable reads (>=10% stubbable).
+        home_stub = self.root / "hermes_home_recovery_host_progress_stub"
+        with (
+            self.subTest(case="fit_unchanged_escalates_past_minor_trim_to_stub"),
+            mock.patch.dict(os.environ, self._isolated_env(home_stub)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import error_classifier as agent_error_classifier
+            from agent import model_metadata as agent_model_metadata
+            from agent import turn_overflow as agent_turn_overflow
+            from agent import turn_retry_state as agent_turn_retry_state
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_error_classifier, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
+            _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
+
+            home_stub.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_stub)
+            _write_config(
+                home_stub,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+
+            sys_prompt = "You are a code auditing assistant."
+            read_paths = [f"src/recovery/mod_{i}.py" for i in range(8)]
+            rows: list[dict[str, Any]] = [
+                {"role": "system", "content": sys_prompt},
+                {
+                    "role": "user",
+                    "content": "Audit " + ", ".join(read_paths) + " and verify invariants.",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_rec_minor_trim",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "echo minor_check_ok"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_rec_minor_trim",
+                    "name": "terminal",
+                    "content": "exit_code=0\n" + ("ok minor log line\n" * 24),
+                },
+            ]
+            for i, rpath in enumerate(read_paths):
+                cid = f"call_rec_read_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": rpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE {rpath} exit=0\n"
+                            + (f"recovery_module_{i:02d}_token " * 600)
+                        ),
+                    }
+                )
+            rows.extend(
+                [
+                    {"role": "user", "content": "Continue auditing the remaining items."},
+                    {"role": "assistant", "content": "Checking the next module now."},
+                ]
+            )
+
+            db_path = home_stub / "state.db"
+            session_id = "recovery_host_progress_stub_sess"
+            db = hermes_state.SessionDB(db_path)
+            db_closed = False
+            try:
+                db.create_session(session_id, "cli")
+                agent = _build_isolated_agent(
+                    home_stub,
+                    self.work_cwd,
+                    session_db=db,
+                    session_id=session_id,
+                )
+                eng = agent.context_compressor
+                eng.protect_first_n = 1
+                eng.protect_last_n = 2
+                if eng._stock is not None:
+                    eng._stock.protect_first_n = 1
+                    eng._stock.protect_last_n = 2
+                eff_budget = min(eng.threshold_tokens, eng.context_length)
+
+                inp = copy.deepcopy(rows)
+                frozen = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                host_in = agent_model_metadata.estimate_messages_tokens_rough(inp)
+                compiled_pre = selection.compile_for_budget(inp, window=eff_budget)
+                self.assertEqual(
+                    compiled_pre.status,
+                    "fit_unchanged",
+                    "gate:rec_prog_precondition_fit_unchanged",
+                )
+                self.assertLess(raw_tok, eff_budget, "gate:rec_prog_precondition_in_budget")
+
+                # Validity gate: rung-1 trim alone cuts <5% host-rough at same row count,
+                # while rung-2 stub cuts >=10% host-rough.
+                part = eng._partition_compaction_units(
+                    inp,
+                    target_budget=eff_budget,
+                    require_strict_reduction_below=raw_tok,
+                    cand_tokens=raw_tok,
+                )
+                self.assertIsNotNone(part, "gate:rec_prog_precondition_partition")
+                assert part is not None
+                p_units, p_prot, p_nonprot = part
+                trim_only_rows: list[dict[str, Any]] = []
+                stub_only_rows: list[dict[str, Any]] = []
+                for u in p_units:
+                    if u.unit_idx in p_prot or u.kind != "tool_group":
+                        for idx in u.indices:
+                            trim_only_rows.append(copy.deepcopy(inp[idx]))
+                            stub_only_rows.append(copy.deepcopy(inp[idx]))
+                    else:
+                        t_rows, s1_flags = engine._apply_rule_trim_to_tool_unit(
+                            u,
+                            inp,
+                            empty_assistant_prose=False,
+                        )
+                        s_rows = engine._apply_deterministic_stub_to_tool_unit(
+                            u,
+                            t_rows,
+                            single_line_trimmed=s1_flags,
+                        )
+                        trim_only_rows.extend(t_rows)
+                        stub_only_rows.extend(s_rows)
+                host_trim = agent_model_metadata.estimate_messages_tokens_rough(trim_only_rows)
+                host_stub = agent_model_metadata.estimate_messages_tokens_rough(stub_only_rows)
+                self.assertEqual(
+                    len(trim_only_rows),
+                    len(inp),
+                    "gate:rec_prog_precondition_trim_same_rows",
+                )
+                self.assertGreaterEqual(
+                    host_trim,
+                    host_in * 0.95,
+                    "gate:rec_prog_precondition_trim_under_5pct_cut",
+                )
+                self.assertLessEqual(
+                    host_stub * 100,
+                    host_in * 90,
+                    "gate:rec_prog_precondition_stub_clears_10pct_cut",
+                )
+
+                # Direct engine.compress(bypass_cooldown=True) check.
+                aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    out = eng.compress(inp, current_tokens=raw_tok, bypass_cooldown=True)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, "gate:rec_prog_direct_stock_zero")
+                self.assertEqual(len(aux_calls), 0, "gate:rec_prog_direct_aux_zero")
+                self.assertEqual(inp, frozen, "gate:rec_prog_direct_input_unmutated")
+                self.assertIsNot(out, inp, "gate:rec_prog_direct_committed")
+                host_out = agent_model_metadata.estimate_messages_tokens_rough(out)
+                self.assertTrue(
+                    len(out) < len(inp) or host_out * 100 <= host_in * 90,
+                    "gate:rec_prog_direct_clears_host_10pct_or_fewer_rows",
+                )
+                self.assertTrue(
+                    len(out) < len(inp) or host_out < host_in * 0.95,
+                    "gate:rec_prog_direct_clears_host_5pct_gate",
+                )
+                self._assert_pairs_intact(out, gate_prefix="rec_prog_direct")
+                self.assertEqual(out[1], frozen[1], "gate:rec_prog_direct_head_user_intact")
+                self.assertEqual(out[-2:], frozen[-2:], "gate:rec_prog_direct_tail_intact")
+
+                # Real pinned host overflow recovery path (must not return compression_exhausted).
+                agent.base_url = "https://api.openai.com/v1"
+                _admit_agent_turn(agent, admission_ts=time.time())
+                host_aux_calls, host_stub_aux = _make_aux_llm_stub("Should never be called.")
+                retry_state = agent_turn_retry_state.TurnRetryState()
+                classified = types.SimpleNamespace(
+                    reason=agent_error_classifier.FailoverReason.context_overflow
+                )
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as host_stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=host_stub_aux),
+                ):
+                    verdict = agent_turn_overflow.recover_from_overflow(
+                        agent,
+                        RuntimeError("context_length_exceeded"),
+                        classified,
+                        retry_state,
+                        status_code=400,
+                        error_msg="This model's maximum context length was exceeded.",
+                        wrapped_output_cap_budget=None,
+                        messages=copy.deepcopy(frozen),
+                        api_messages=copy.deepcopy(frozen),
+                        system_message=sys_prompt,
+                        active_system_prompt=sys_prompt,
+                        conversation_history=copy.deepcopy(frozen[1:]),
+                        approx_tokens=host_in,
+                        compression_attempts=0,
+                        max_compression_attempts=2,
+                        api_call_count=1,
+                        effective_task_id=session_id,
+                    )
+                    host_stock_calls = host_stock_spy.call_count
+
+                self.assertEqual(host_stock_calls, 0, "gate:rec_prog_host_stock_zero")
+                self.assertEqual(len(host_aux_calls), 0, "gate:rec_prog_host_aux_zero")
+                self.assertEqual(verdict.action, "break", "gate:rec_prog_host_restarts_turn")
+                self.assertTrue(
+                    verdict.provider_overflow_recovery_pending,
+                    "gate:rec_prog_host_recovery_pending",
+                )
+                self.assertIsNone(verdict.result, "gate:rec_prog_host_not_compression_exhausted")
+                host_verdict_out = agent_model_metadata.estimate_messages_tokens_rough(
+                    verdict.messages
+                )
+                self.assertTrue(
+                    len(verdict.messages) < len(frozen) or host_verdict_out * 100 <= host_in * 90,
+                    "gate:rec_prog_host_clears_margin",
+                )
+                self._assert_pairs_intact(verdict.messages, gate_prefix="rec_prog_host")
+
+                db.close()
+                db_closed = True
+            finally:
+                if not db_closed:
+                    db.close()
+
+        # 2. When trim and stub together still cut <10% host-rough, recovery escalates to oldest-first whole-pair drop.
+        home_drop = self.root / "hermes_home_rec_prog_drop"
+        with (
+            self.subTest(case="escalates_to_oldest_pair_drop_when_stub_margin_insufficient"),
+            mock.patch.dict(os.environ, self._isolated_env(home_drop)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import model_metadata as agent_model_metadata
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "rec_prog_drop",
+                context_length=64000,
+                compression_enabled=True,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            drop_paths = [f"src/recdrop/mod_{i}.py" for i in range(4)]
+            rows = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {
+                    "role": "user",
+                    "content": "Inspect " + ", ".join(drop_paths) + " and src/recdrop/latest.py.",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_recdrop_cmd",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "echo quick_ok"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_recdrop_cmd",
+                    "name": "terminal",
+                    "content": "exit_code=0\n" + ("quick ok\n" * 6),
+                },
+            ]
+            for i, rpath in enumerate(drop_paths):
+                cid = f"call_recdrop_read_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": rpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {rpath} exit=0\nVAL_{i} = {i}\n",
+                    }
+                )
+            rows.extend(
+                [
+                    {"role": "user", "content": "Inspect the latest large file."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_recdrop_latest",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/recdrop/latest.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_recdrop_latest",
+                        "name": "read_file",
+                        "content": (
+                            "FILE src/recdrop/latest.py exit=0\n"
+                            + ("latest_protected_payload_word " * 3200)
+                        ),
+                    },
+                ]
+            )
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:rec_prog_drop_in_budget")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, bypass_cooldown=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:rec_prog_drop_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:rec_prog_drop_aux_zero")
+            self.assertIsNot(out, inp, "gate:rec_prog_drop_committed")
+            self.assertLess(len(out), len(inp), "gate:rec_prog_drop_fewer_rows_for_host_progress")
+            self._assert_pairs_intact(out, gate_prefix="rec_prog_drop")
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertNotIn("call_recdrop_cmd", out_ids, "gate:rec_prog_drop_oldest_pair_dropped")
+            self.assertIn("call_recdrop_latest", out_ids, "gate:rec_prog_drop_latest_protected")
+            self.assertEqual(out[-3:], frozen[-3:], "gate:rec_prog_drop_current_turn_intact")
+
+        # 3. Positive control: when all units are protected, recovery fails closed without weakening protections.
+        home_ctrl = self.root / "hermes_home_rec_prog_ctrl"
+        with (
+            self.subTest(case="all_protected_recovery_returns_unchanged_control"),
+            mock.patch.dict(os.environ, self._isolated_env(home_ctrl)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "rec_prog_ctrl",
+                context_length=64000,
+                compression_enabled=True,
+            )
+            rows = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {"role": "user", "content": "Read src/only/protected.py."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_only_prot",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/only/protected.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_only_prot",
+                    "name": "read_file",
+                    "content": "FILE src/only/protected.py exit=0\n" + ("prot_word " * 200),
+                },
+            ]
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:rec_prog_ctrl_in_budget")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, bypass_cooldown=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:rec_prog_ctrl_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:rec_prog_ctrl_aux_zero")
+            self.assertIs(out, inp, "gate:rec_prog_ctrl_unchanged_same_list")
+            self.assertEqual(out, frozen, "gate:rec_prog_ctrl_unchanged_equal")
+
+    def test_manual_finishes_deterministic_stubbing_despite_incidental_trim(self) -> None:
+        """Verify manual /compress finishes deterministic stubbing of all eligible non-protected tool outputs even when an incidental trim already shrank the session, retaining shorter trimmed/original forms, error context, and protected units, and dropping pairs only when needed to fit or shrink."""
+        import selection
+
+        # 1. Mixed in-window session with one trimmable log, three large active file reads, and one protected error/diff unit.
+        home_mixed = self.root / "hermes_home_manual_stub_mixed"
+        with (
+            self.subTest(case="mixed_incidental_trim_still_stubs_eligible_reads"),
+            mock.patch.dict(os.environ, self._isolated_env(home_mixed)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "manual_stub_mixed",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            read_paths = [
+                "src/manual/alpha.py",
+                "src/manual/beta.py",
+                "src/manual/gamma.py",
+            ]
+            protected_err_asst = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_man_prot_err",
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "pytest tests/test_manual_err.py"}',
+                        },
+                    }
+                ],
+            }
+            protected_err_tool = {
+                "role": "tool",
+                "tool_call_id": "call_man_prot_err",
+                "name": "terminal",
+                "content": (
+                    "exit_code=1\n"
+                    "FAILED tests/test_manual_err.py::test_guard - AssertionError: expected 401\n"
+                ),
+            }
+            rows: list[dict[str, Any]] = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {
+                    "role": "user",
+                    "content": "Review " + ", ".join(read_paths) + " and keep the test failure.",
+                },
+                {"role": "user", "content": "MANUAL_PROSE_USER_00: check build and modules."},
+                {
+                    "role": "assistant",
+                    "content": "MANUAL_PROSE_ASST_00: running quick build check.",
+                    "tool_calls": [
+                        {
+                            "id": "call_man_trim_log",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "echo quick_build_ok"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_man_trim_log",
+                    "name": "terminal",
+                    "content": "exit_code=0\n"
+                    + "".join(f"ok build step {k}: MAN_TRIM_SENTINEL_{k}\n" for k in range(30)),
+                },
+            ]
+            tool_sentinels = ["MAN_TRIM_SENTINEL_0"]
+            for i, rpath in enumerate(read_paths):
+                cid = f"call_man_read_{i:02d}"
+                sentinel = f"MAN_READ_BODY_SENTINEL_{i:02d}"
+                tool_sentinels.append(sentinel)
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": f"MANUAL_PROSE_BESIDE_READ_{i:02d}: inspecting module {i:02d} for audit.",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": rpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {rpath} exit=0\n"
+                        + "".join(f"def fn_{i}_{k}(): return '{sentinel}_{k}'\n" for k in range(400)),
+                    }
+                )
+            rows.extend(
+                [
+                    copy.deepcopy(protected_err_asst),
+                    copy.deepcopy(protected_err_tool),
+                    {"role": "user", "content": "MANUAL_CURRENT_USER: summarize open work."},
+                    {"role": "assistant", "content": "MANUAL_CURRENT_ASST: summarizing now."},
+                ]
+            )
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:man_stub_mixed_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Compact summary of manual audit notes.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:man_stub_mixed_stock_zero")
+            self.assertEqual(len(aux_calls), 1, "gate:man_stub_mixed_aux_once")
+            self._assert_no_tool_material_in_aux(
+                aux_calls,
+                forbidden_sentinels=tool_sentinels + read_paths,
+                gate_prefix="man_stub_mixed",
+            )
+            self.assertIsNot(out, inp, "gate:man_stub_mixed_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:man_stub_mixed_fewer_tokens")
+            self._assert_pairs_intact(out, gate_prefix="man_stub_mixed")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                out_ids,
+                [
+                    "call_man_trim_log",
+                    "call_man_read_00",
+                    "call_man_read_01",
+                    "call_man_read_02",
+                    "call_man_prot_err",
+                ],
+                "gate:man_stub_mixed_zero_pairs_dropped",
+            )
+            tool_by_id = {
+                r["tool_call_id"]: str(r.get("content", ""))
+                for r in out
+                if r.get("role") == "tool"
+            }
+            self.assertIn(
+                "verbose success omitted",
+                tool_by_id["call_man_trim_log"],
+                "gate:man_stub_mixed_retains_stage1_trim",
+            )
+            for i, rpath in enumerate(read_paths):
+                cid = f"call_man_read_{i:02d}"
+                stub_val = tool_by_id[cid]
+                self.assertNotIn("\n", stub_val, f"gate:man_stub_mixed_{cid}_one_line")
+                self.assertIn("[tool:read_file]", stub_val, f"gate:man_stub_mixed_{cid}_stubbed")
+                self.assertIn(rpath, stub_val, f"gate:man_stub_mixed_{cid}_keeps_path")
+                self.assertNotIn(
+                    f"MAN_READ_BODY_SENTINEL_{i:02d}",
+                    stub_val,
+                    f"gate:man_stub_mixed_{cid}_body_removed",
+                )
+            self.assertEqual(
+                tool_by_id["call_man_prot_err"],
+                protected_err_tool["content"],
+                "gate:man_stub_mixed_protected_error_intact",
+            )
+            self.assertEqual(out[-2:], frozen[-2:], "gate:man_stub_mixed_current_turn_intact")
+
+        # 2. Prose-free manual session with an early-huge trimmable command (compile returns fit_changed)
+        # still finishes deterministic stubbing on remaining eligible non-protected reads with zero aux calls.
+        home_pf = self.root / "hermes_home_manual_stub_pf"
+        with (
+            self.subTest(case="prose_free_early_huge_trim_still_stubs_eligible_reads"),
+            mock.patch.dict(os.environ, self._isolated_env(home_pf)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "manual_stub_pf",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            pf_paths = ["src/pf/one.py", "src/pf/two.py"]
+            rows = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {"role": "user", "content": "Inspect " + " and ".join(pf_paths) + "."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_pf_huge_cmd",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "echo huge_build_ok"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_pf_huge_cmd",
+                    "name": "terminal",
+                    "content": "exit_code=0\n"
+                    + ("huge verbose build success output line\n" * 450),
+                },
+            ]
+            for i, rpath in enumerate(pf_paths):
+                cid = f"call_pf_read_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": rpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {rpath} exit=0\n"
+                        + "".join(f"PF_BODY_{i}_{k} = {k}\n" for k in range(300)),
+                    }
+                )
+            rows.extend(
+                [
+                    {"role": "user", "content": "Continue with the next check."},
+                    {"role": "assistant", "content": "Proceeding."},
+                ]
+            )
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:man_stub_pf_in_window")
+            pre = selection.compile_for_budget(inp, window=eff_budget)
+            self.assertEqual(pre.status, "fit_changed", "gate:man_stub_pf_precondition_early_trim")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:man_stub_pf_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:man_stub_pf_aux_zero")
+            self.assertIsNot(out, inp, "gate:man_stub_pf_committed")
+            self._assert_pairs_intact(out, gate_prefix="man_stub_pf")
+            tool_by_id = {
+                r["tool_call_id"]: str(r.get("content", ""))
+                for r in out
+                if r.get("role") == "tool"
+            }
+            for i, rpath in enumerate(pf_paths):
+                cid = f"call_pf_read_{i:02d}"
+                self.assertIn("[tool:read_file]", tool_by_id[cid], f"gate:man_stub_pf_{cid}_stubbed")
+                self.assertNotIn(f"PF_BODY_{i}_0", tool_by_id[cid], f"gate:man_stub_pf_{cid}_trimmed")
+
+        # 3. Positive control (no growth): already-shorter string and non-image list outputs are retained verbatim.
+        home_ng = self.root / "hermes_home_manual_no_growth"
+        with (
+            self.subTest(case="manual_no_growth_control_retains_shorter_outputs"),
+            mock.patch.dict(os.environ, self._isolated_env(home_ng)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "manual_no_growth",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            short_str_body = "ok"
+            short_list_body = [{"type": "text", "text": "ok"}]
+            rows = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {
+                    "role": "user",
+                    "content": "Check src/ng/short_str.py, src/ng/short_list.py, and src/ng/large.py.",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_ng_short_str",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/ng/short_str.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_ng_short_str",
+                    "name": "read_file",
+                    "content": short_str_body,
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_ng_short_list",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/ng/short_list.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_ng_short_list",
+                    "name": "read_file",
+                    "content": copy.deepcopy(short_list_body),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_ng_large",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/ng/large.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_ng_large",
+                    "name": "read_file",
+                    "content": "FILE src/ng/large.py exit=0\n" + ("large_payload_word " * 300),
+                },
+                {"role": "user", "content": "Proceed."},
+                {"role": "assistant", "content": "Ready."},
+            ]
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:man_ng_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:man_ng_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:man_ng_aux_zero")
+            self.assertIsNot(out, inp, "gate:man_ng_committed")
+            self._assert_pairs_intact(out, gate_prefix="man_ng")
+            raw_tool_by_id = {
+                r["tool_call_id"]: r.get("content")
+                for r in out
+                if r.get("role") == "tool"
+            }
+            self.assertEqual(
+                raw_tool_by_id["call_ng_short_str"],
+                short_str_body,
+                "gate:man_ng_shorter_str_retained_no_growth",
+            )
+            self.assertEqual(
+                raw_tool_by_id["call_ng_short_list"],
+                short_list_body,
+                "gate:man_ng_shorter_list_retained_no_growth",
+            )
+            self.assertIn(
+                "[tool:read_file]",
+                str(raw_tool_by_id["call_ng_large"]),
+                "gate:man_ng_large_read_stubbed",
+            )
+
+    def test_stub_compacts_multi_key_tool_call_arguments_for_both_wire_converters(self) -> None:
+        """Verify stub-stage multi-key tool_calls argument compaction produces strictly shorter valid JSON holding only key arguments, preserves call ids/names and pairs, and converts cleanly for both Anthropic and Codex Responses."""
+        import selection
+
+        home_dir = self.root / "hermes_home_arg_compact"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import anthropic_message_convert as agent_anth_conv
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import codex_responses_adapter as agent_codex_adapter
+
+            _assert_hermes_module_identity(agent_anth_conv, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
+
+            _, _agent, eng, eff_budget = self._build_engine(
+                "arg_compact",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            write_raw_args = json.dumps(
+                {
+                    "path": "src/app/generated_config.py",
+                    "content": "LARGE_WRITE_ARG_SENTINEL = 'value'\n" * 180,
+                    "mode": "overwrite",
+                    "encoding": "utf-8",
+                }
+            )
+            read_raw_args = json.dumps(
+                {
+                    "path": "src/app/service.py",
+                    "extra_context": "EXTRA_READ_ARG_SENTINEL " * 120,
+                    "include_lines": True,
+                }
+            )
+            rows: list[dict[str, Any]] = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {
+                    "role": "user",
+                    "content": "Check src/app/generated_config.py and src/app/service.py.",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_arg_write_01",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": write_raw_args,
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_arg_write_01",
+                    "name": "write_file",
+                    "content": "exit_code=0\nwrote src/app/generated_config.py\n",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_arg_read_02",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": read_raw_args,
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_arg_read_02",
+                    "name": "read_file",
+                    "content": "FILE src/app/service.py exit=0\n" + ("service_line = 1\n" * 240),
+                },
+                {"role": "user", "content": "Summarize the state."},
+                {"role": "assistant", "content": "Ready to summarize."},
+            ]
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:arg_compact_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:arg_compact_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:arg_compact_aux_zero")
+            self.assertIsNot(out, inp, "gate:arg_compact_committed")
+            self._assert_pairs_intact(out, gate_prefix="arg_compact")
+
+            tc_by_id = {
+                tc["id"]: tc
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            }
+            self.assertEqual(
+                set(tc_by_id.keys()),
+                {"toolu_arg_write_01", "toolu_arg_read_02"},
+                "gate:arg_compact_ids_unchanged",
+            )
+            self.assertEqual(
+                tc_by_id["toolu_arg_write_01"]["function"]["name"],
+                "write_file",
+                "gate:arg_compact_write_name_unchanged",
+            )
+            self.assertEqual(
+                tc_by_id["toolu_arg_read_02"]["function"]["name"],
+                "read_file",
+                "gate:arg_compact_read_name_unchanged",
+            )
+
+            write_args_out = tc_by_id["toolu_arg_write_01"]["function"]["arguments"]
+            read_args_out = tc_by_id["toolu_arg_read_02"]["function"]["arguments"]
+            self.assertIsInstance(write_args_out, str, "gate:arg_compact_write_args_str")
+            self.assertIsInstance(read_args_out, str, "gate:arg_compact_read_args_str")
+            self.assertLess(len(write_args_out), len(write_raw_args), "gate:arg_compact_write_shorter")
+            self.assertLess(len(read_args_out), len(read_raw_args), "gate:arg_compact_read_shorter")
+            self.assertEqual(
+                json.loads(write_args_out),
+                {"path": "src/app/generated_config.py"},
+                "gate:arg_compact_write_valid_key_only_json",
+            )
+            self.assertEqual(
+                json.loads(read_args_out),
+                {"path": "src/app/service.py"},
+                "gate:arg_compact_read_valid_key_only_json",
+            )
+
+            # Both pinned wire converters accept the compacted arguments cleanly.
+            _sys, anth_wire = agent_anth_conv.convert_messages_to_anthropic(
+                copy.deepcopy(out),
+                base_url="https://api.anthropic.com",
+                model="claude-sonnet-4-5",
+            )
+            anth_tool_uses = [
+                blk
+                for msg in anth_wire
+                if isinstance(msg.get("content"), list)
+                for blk in msg["content"]
+                if isinstance(blk, dict) and blk.get("type") == "tool_use"
+            ]
+            self.assertEqual(
+                {b["id"]: b["input"] for b in anth_tool_uses},
+                {
+                    "toolu_arg_write_01": {"path": "src/app/generated_config.py"},
+                    "toolu_arg_read_02": {"path": "src/app/service.py"},
+                },
+                "gate:arg_compact_anthropic_wire_valid_inputs",
+            )
+
+            codex_wire = agent_codex_adapter._chat_messages_to_responses_input(
+                copy.deepcopy(out),
+                current_issuer_kind="codex_backend",
+                current_issuer_model="gpt-5.4",
+                replay_encrypted_reasoning=True,
+            )
+            codex_fn_calls = {
+                it["call_id"]: json.loads(it["arguments"])
+                for it in codex_wire
+                if isinstance(it, dict) and it.get("type") == "function_call"
+            }
+            self.assertEqual(
+                codex_fn_calls,
+                {
+                    "toolu_arg_write_01": {"path": "src/app/generated_config.py"},
+                    "toolu_arg_read_02": {"path": "src/app/service.py"},
+                },
+                "gate:arg_compact_codex_wire_valid_arguments",
+            )
+
+    def test_manual_prior_summary_with_longer_summary_narrows_tier2_and_logs_actual_fallback(
+        self,
+    ) -> None:
+        """Verify manual /compress on a session whose only non-protected history outside the in-flight turn is a prior summary row narrows to tier 2 when aux returns a longer summary, keeps the prior summary and latest step, strips reasoning, and logs the actual rule-based tool stubbing fallback."""
+        import selection
+        import summarizer
+
+        home_dir = self.root / "hermes_home_prior_sum_longer_tier2"
+        with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "prior_sum_longer_tier2",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            prior_marker = "PRIOR_SUMMARY_KEEP_ON_TIER2_STUB"
+            turn_user = {
+                "role": "user",
+                "content": "TIER2_PRIOR_SUM_USER: inspect the five auth files.",
+                "message_uid": "uid_t2_ps_user",
+                "_db_persisted": True,
+                "_row_id": 10,
+            }
+            rows: list[dict[str, Any]] = [
+                {"role": "user", "content": "Initial session goal."},
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: earlier findings.",
+                },
+                copy.deepcopy(turn_user),
+            ]
+            for i in range(5):
+                cid = f"toolu_ps_t2_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"PS_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_ps_t2_{i:02d}",
+                            },
+                            {"type": "text", "text": f"PS_T2_PROSE_{i:02d}: reading file {i:02d}."},
+                        ],
+                        "reasoning_details": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"PS_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_ps_t2_{i:02d}",
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/ps/mod_{i:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/ps/mod_{i:02d}.py exit=0\n"
+                            + (f"ps_mod_{i:02d}_line " * 140)
+                        ),
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:ps_t2_in_window")
+
+            longer_summary = "LONGER_REJECTED_SUMMARY_PAD " * (raw_tok // 2 + 400)
+            aux_calls, stub_aux = _make_aux_llm_stub(longer_summary)
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:ps_t2_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:ps_t2_aux_called")
+            self.assertIsNot(out, inp, "gate:ps_t2_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:ps_t2_strictly_fewer_tokens")
+            self.assertIn(prior_marker, _flatten_rows(out), "gate:ps_t2_prior_summary_kept")
+            self._assert_pairs_intact(out, gate_prefix="ps_t2")
+
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:ps_t2_turn_start")
+            self.assertEqual(out[out_turn_start], frozen[2], "gate:ps_t2_turn_user_identical")
+            self.assertEqual(
+                out[-2].get("tool_calls"),
+                frozen[-2]["tool_calls"],
+                "gate:ps_t2_latest_call_identical",
+            )
+            self.assertEqual(
+                out[-1].get("content"),
+                frozen[-1]["content"],
+                "gate:ps_t2_latest_tool_identical",
+            )
+            self._assert_turn_rows_have_no_reasoning(out[out_turn_start:], gate_prefix="ps_t2")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                out_ids,
+                [f"toolu_ps_t2_{i:02d}" for i in range(5)],
+                "gate:ps_t2_stubbed_without_dropping_pairs",
+            )
+            joined_warn = "\n".join(warn_logs.output)
+            self.assertIn(
+                "falling back to rule-based tool stubbing",
+                joined_warn,
+                "gate:ps_t2_truthful_stubbing_fallback_label",
+            )
+            self.assertNotIn(
+                "falling back to mechanical drop",
+                joined_warn,
+                "gate:ps_t2_not_misleading_mechanical_drop_label",
+            )
+
+    def test_window_fallback_commits_smallest_fitting_candidate_with_tool_units(self) -> None:
+        """Verify automatic over-window fallback commits the smallest window-fitting rule-reduced candidate (dropping older pairs when smaller than stubs) for both prose-free (zero aux calls) and mixed (prose-only aux) sessions."""
+        import selection
+        import summarizer
+
+        for mode in ("prose_free", "mixed"):
+            home_dir = self.root / f"hermes_home_win_fb_{mode}"
+            with (
+                self.subTest(mode=mode),
+                mock.patch.dict(os.environ, self._isolated_env(home_dir)),
+            ):
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _, _agent, eng, eff_budget = self._build_engine(
+                    f"win_fb_{mode}",
+                    context_length=64000,
+                    compression_enabled=True,
+                )
+                overhead = 200
+                window_budget = eng.context_length - overhead
+                latest_goal = eff_budget + 3200
+                self.assertLess(latest_goal + 1500, window_budget)
+
+                user_row = {
+                    "role": "user",
+                    "content": f"WIN_FB_{mode.upper()}_USER: audit modules and inspect latest.",
+                }
+                older_ids = [f"toolu_winfb_{mode}_{i:02d}" for i in range(10)]
+                older_rows: list[dict[str, Any]] = []
+                tool_sentinels: list[str] = []
+                for i, cid in enumerate(older_ids):
+                    arg_s = f"winfb_arg_{mode}_{i:02d}"
+                    out_s = f"winfb_out_{mode}_{i:02d}"
+                    tool_sentinels.extend([arg_s, out_s])
+                    asst_content: Any = (
+                        [
+                            {
+                                "type": "thinking",
+                                "thinking": f"winfb thinking {i:02d}",
+                                "signature": f"sig_winfb_{i:02d}",
+                            },
+                            {"type": "text", "text": f"WINFB_PROSE_{i:02d}: checking file {i:02d}."},
+                        ]
+                        if mode == "mixed"
+                        else [
+                            {
+                                "type": "thinking",
+                                "thinking": f"winfb thinking {i:02d}",
+                                "signature": f"sig_winfb_{i:02d}",
+                            }
+                        ]
+                    )
+                    older_rows.append(
+                        {
+                            "role": "assistant",
+                            "content": asst_content,
+                            "tool_calls": [
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": f"src/winfb/{arg_s}.py"}),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    older_rows.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "name": "read_file",
+                            "content": (
+                                f"FILE src/winfb/{arg_s}.py exit=0\n"
+                                + (f"{out_s}_word " * 320)
+                            ),
+                        }
+                    )
+
+                latest_asst = {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "winfb latest thinking",
+                            "signature": "sig_winfb_latest",
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": f"toolu_winfb_{mode}_latest",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/winfb/latest_big.py"}',
+                            },
+                        }
+                    ],
+                }
+                latest_tool_tpl = {
+                    "role": "tool",
+                    "tool_call_id": f"toolu_winfb_{mode}_latest",
+                    "name": "read_file",
+                    "content": "",
+                }
+                latest_body = self._sized_text_for_token_goal(
+                    "FILE src/winfb/latest_big.py exit=0\nWINFB_LATEST_MARKER\n",
+                    latest_goal,
+                    [user_row, latest_asst],
+                    latest_tool_tpl,
+                )
+                latest_tool = dict(latest_tool_tpl)
+                latest_tool["content"] = latest_body
+
+                rows = [copy.deepcopy(user_row)] + older_rows + [copy.deepcopy(latest_asst), latest_tool]
+                inp = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertGreater(raw_tok, eng.context_length, f"gate:win_fb_{mode}_over_window")
+
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact summary of window-fallback prose.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    out = eng.compress(
+                        inp,
+                        current_tokens=raw_tok + overhead,
+                        force=False,
+                        bypass_cooldown=False,
+                    )
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:win_fb_{mode}_stock_zero")
+                if mode == "prose_free":
+                    self.assertEqual(len(aux_calls), 0, "gate:win_fb_prose_free_aux_zero")
+                else:
+                    self.assertEqual(len(aux_calls), 1, "gate:win_fb_mixed_aux_once")
+                    self._assert_no_tool_material_in_aux(
+                        aux_calls,
+                        forbidden_sentinels=tool_sentinels,
+                        gate_prefix="win_fb_mixed",
+                    )
+
+                self.assertIsNot(out, inp, f"gate:win_fb_{mode}_committed")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertGreater(out_tok, eff_budget, f"gate:win_fb_{mode}_above_threshold_via_fallback")
+                self.assertLessEqual(out_tok, window_budget, f"gate:win_fb_{mode}_fits_window")
+                self.assertLess(out_tok, raw_tok, f"gate:win_fb_{mode}_strictly_smaller")
+                self._assert_pairs_intact(out, gate_prefix=f"win_fb_{mode}")
+                self._assert_turn_rows_have_no_reasoning(out, gate_prefix=f"win_fb_{mode}")
+
+                # Smallest fitting candidate drops all 10 older pairs rather than stopping at stubbed pairs.
+                out_call_ids = [
+                    tc["id"]
+                    for r in out
+                    if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                    for tc in r["tool_calls"]
+                ]
+                self.assertEqual(
+                    out_call_ids,
+                    [f"toolu_winfb_{mode}_latest"],
+                    f"gate:win_fb_{mode}_smallest_candidate_drops_all_older_pairs",
+                )
+                self.assertEqual(out[0], user_row, f"gate:win_fb_{mode}_user_preserved")
+                self.assertEqual(
+                    out[-1].get("content"),
+                    latest_tool["content"],
+                    f"gate:win_fb_{mode}_latest_tool_preserved",
+                )
+                summary_rows = [
+                    r
+                    for r in out
+                    if selection._extract_plain_text(r).lstrip().startswith(summarizer.SUMMARY_MARKER)
+                ]
+                self.assertEqual(
+                    len(summary_rows),
+                    0 if mode == "prose_free" else 1,
+                    f"gate:win_fb_{mode}_expected_summary_count",
+                )
+
+    def test_nonzero_exit_error_neighborhood_and_successful_diff_stub_status(self) -> None:
+        """Verify Stage-2 trim keeps error neighborhoods for nonzero exit tool outputs (without escalating to stubs when trim suffices) and that successful unified diff markers alone do not label a deterministic stub as status=error."""
+        import selection
+
+        # 1. Nonzero exit tool output with verbose padding trimmed at rung (a) keeps error neighborhood.
+        home_err = self.root / "hermes_home_nonzero_neighborhood"
+        with (
+            self.subTest(case="nonzero_exit_trim_preserves_error_neighborhood"),
+            mock.patch.dict(os.environ, self._isolated_env(home_err)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "nonzero_neighborhood",
+                context_length=64000,
+                compression_enabled=True,
+            )
+
+            def _build_nonzero_rows(pad_lines: int) -> list[dict[str, Any]]:
+                pad_top = "".join(
+                    f"noise_before_line_{k:04d}: neutral padding words alpha beta gamma\n"
+                    for k in range(pad_lines)
+                )
+                pad_bot = "".join(
+                    f"noise_after_line_{k:04d}: neutral padding words delta epsilon zeta\n"
+                    for k in range(pad_lines)
+                )
+                err_body = (
+                    "exit_code=1\n"
+                    + pad_top
+                    + "CONTEXT_BEFORE_ERR_MINUS_1: preparing auth assertion\n"
+                    + "AssertionError: NONZERO_NEIGHBORHOOD_ERROR_SENTINEL expected 401 got 200\n"
+                    + "CONTEXT_AFTER_ERR_PLUS_1: teardown completed\n"
+                    + pad_bot
+                )
+                return [
+                    {"role": "user", "content": "Run the auth check and inspect the failure."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_nonzero_err_00",
+                                "type": "function",
+                                "function": {
+                                    "name": "terminal",
+                                    "arguments": '{"command": "python scripts/check_auth.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_nonzero_err_00",
+                        "name": "terminal",
+                        "content": err_body,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_nonzero_latest_01",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/auth/latest.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_nonzero_latest_01",
+                        "name": "read_file",
+                        "content": "FILE src/auth/latest.py exit=0\nLATEST_OK = True\n",
+                    },
+                ]
+
+            pad_lines = self._repeat_count_for_token_goal(
+                _build_nonzero_rows,
+                eng.context_length + 4000,
+                lo=1000,
+                hi=20000,
+            )
+            rows = _build_nonzero_rows(pad_lines)
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertGreater(raw_tok, eng.context_length, "gate:nonzero_nh_over_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok + 200, force=False)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:nonzero_nh_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:nonzero_nh_aux_zero")
+            self.assertIsNot(out, inp, "gate:nonzero_nh_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(out_tok, eff_budget, "gate:nonzero_nh_fits_budget")
+            self._assert_pairs_intact(out, gate_prefix="nonzero_nh")
+
+            tool_by_id = {
+                r["tool_call_id"]: str(r.get("content", ""))
+                for r in out
+                if r.get("role") == "tool"
+            }
+            trimmed_err = tool_by_id["call_nonzero_err_00"]
+            self.assertNotIn("[tool:", trimmed_err, "gate:nonzero_nh_trimmed_not_stubbed")
+            self.assertIn(
+                "NONZERO_NEIGHBORHOOD_ERROR_SENTINEL",
+                trimmed_err,
+                "gate:nonzero_nh_keeps_error_line",
+            )
+            self.assertIn(
+                "CONTEXT_BEFORE_ERR_MINUS_1",
+                trimmed_err,
+                "gate:nonzero_nh_keeps_minus1_context",
+            )
+            self.assertIn(
+                "CONTEXT_AFTER_ERR_PLUS_1",
+                trimmed_err,
+                "gate:nonzero_nh_keeps_plus1_context",
+            )
+            self.assertNotIn(
+                "noise_before_line_0005",
+                trimmed_err,
+                "gate:nonzero_nh_drops_distant_padding",
+            )
+
+        # 2. Successful git diff (exit=0, diff markers only, no error text) is stubbed as status=ok, not status=error.
+        home_diff = self.root / "hermes_home_diff_stub_ok"
+        with (
+            self.subTest(case="successful_diff_stub_not_mislabeled_error"),
+            mock.patch.dict(os.environ, self._isolated_env(home_diff)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "diff_stub_ok",
+                context_length=64000,
+                compression_enabled=False,
+            )
+
+            rows = [
+                {"role": "user", "content": "Inspect the clean diff and latest file."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_clean_diff_00",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "git diff -- src/clean.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_clean_diff_00",
+                    "name": "terminal",
+                    "content": (
+                        "exit_code=0\n"
+                        "diff --git a/src/clean.py b/src/clean.py\n"
+                        "--- a/src/clean.py\n"
+                        "+++ b/src/clean.py\n"
+                        "@@ -10,2 +10,2 @@\n"
+                        "-old_value = 1\n"
+                        "+new_value = 2\n"
+                        + ("+added_context_line = True\n" * 40)
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_clean_latest_01",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/clean.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_clean_latest_01",
+                    "name": "read_file",
+                    "content": "FILE src/clean.py exit=0\nnew_value = 2\n",
+                },
+            ]
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:diff_stub_ok_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:diff_stub_ok_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:diff_stub_ok_aux_zero")
+            self.assertIsNot(out, inp, "gate:diff_stub_ok_committed")
+            self._assert_pairs_intact(out, gate_prefix="diff_stub_ok")
+            diff_stub = next(
+                str(r.get("content", ""))
+                for r in out
+                if r.get("role") == "tool" and r.get("tool_call_id") == "call_clean_diff_00"
+            )
+            self.assertIn("[tool:terminal]", diff_stub, "gate:diff_stub_ok_is_stub")
+            self.assertIn("status=ok", diff_stub, "gate:diff_stub_ok_status_ok")
+            self.assertIn("exit=0", diff_stub, "gate:diff_stub_ok_exit_0")
+            self.assertNotIn("status=error", diff_stub, "gate:diff_stub_ok_not_mislabeled_error")
+
+    def test_no_summary_fallback_drops_older_history_before_in_turn_steps(self) -> None:
+        """Verify no-summary mechanical fallback restores priority order: older history (oldest eligible whole pairs first, then history prose) drops before older in-turn steps, while preserving prior summaries, current user, and latest step."""
+        import engine
+        import selection
+        import summarizer
+
+        # 1. Older history prose drops before older in-turn tool pairs when aux fails in tier 2.
+        home_q13 = self.root / "hermes_home_fb_hist_before_turn"
+        with (
+            self.subTest(case="history_prose_dropped_before_older_in_turn_pairs"),
+            mock.patch.dict(os.environ, self._isolated_env(home_q13)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "fb_hist_before_turn",
+                context_length=64000,
+                compression_enabled=True,
+            )
+            eng.protect_first_n = 3
+            eng.protect_last_n = 20
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 3
+                eng._stock.protect_last_n = 20
+
+            rows: list[dict[str, Any]] = []
+            for i in range(20):
+                rows.append(
+                    {
+                        "role": "user",
+                        "content": f"FB_HIST_USER_{i:02d}: " + (f"hist_q_{i:02d} " * 300),
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": f"FB_HIST_ASST_{i:02d}: " + (f"hist_a_{i:02d} " * 300),
+                    }
+                )
+            rows.append({"role": "user", "content": "FB_CUR_USER: inspect all 14 modules."})
+            for i in range(14):
+                cid = f"toolu_fb_turn_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": f"FB_TURN_STEP_{i:02d}: reading module.",
+                        "reasoning_details": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"fb turn thought {i:02d}",
+                                "signature": f"sig_fb_turn_{i:02d}",
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/fb/mod_{i:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/fb/mod_{i:02d}.py exit=0\n"
+                            + (f"fb_step_{i:02d}_body " * 1100)
+                        ),
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertGreater(raw_tok, eng.context_length, "gate:fb_q13_over_window")
+
+            aux_calls, fail_aux = _make_failing_aux_llm_stub(
+                RuntimeError("synthetic aux unavailable")
+            )
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=fail_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok + 200, force=False)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:fb_q13_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:fb_q13_aux_attempted")
+            self.assertIsNot(out, inp, "gate:fb_q13_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(out_tok, eff_budget, "gate:fb_q13_fits_budget")
+            self._assert_pairs_intact(out, gate_prefix="fb_q13")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            # Older in-turn pairs 00..03 survive (stubbed) because older history prose dropped first.
+            for k in range(4):
+                self.assertIn(
+                    f"toolu_fb_turn_{k:02d}",
+                    out_ids,
+                    f"gate:fb_q13_in_turn_pair_{k:02d}_survives_over_older_history",
+                )
+            self.assertIn("toolu_fb_turn_13", out_ids, "gate:fb_q13_latest_step_survives")
+            surviving_hist_prose = [
+                r
+                for r in out
+                if isinstance(r.get("content"), str)
+                and (
+                    r["content"].startswith("FB_HIST_USER_")
+                    or r["content"].startswith("FB_HIST_ASST_")
+                )
+            ]
+            self.assertLess(
+                len(surviving_hist_prose),
+                40,
+                "gate:fb_q13_older_history_prose_dropped_first",
+            )
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:fb_q13_turn_start")
+            self.assertEqual(
+                out[out_turn_start].get("content"),
+                "FB_CUR_USER: inspect all 14 modules.",
+                "gate:fb_q13_current_user_preserved",
+            )
+            self._assert_turn_rows_have_no_reasoning(out[out_turn_start:], gate_prefix="fb_q13")
+
+        # 2 & 3. Mixed history (prior summary + 6 history tool pairs + history prose) + older in-turn pairs:
+        # (a) drops oldest history tool pairs first before history prose and in-turn steps, with truthful label;
+        # (b) drops older in-turn pairs oldest-first only after eligible history is exhausted, preserving prior summary.
+        hist_paths = [f"src/fbmix/hist_{i:02d}.py" for i in range(6)]
+        prior_marker = "FB_MIX_PRIOR_SUMMARY_NEVER_DROPPED"
+
+        def _build_mixed_fallback_rows() -> list[dict[str, Any]]:
+            built: list[dict[str, Any]] = [
+                {
+                    "role": "user",
+                    "content": "Review " + ", ".join(hist_paths) + " and current turn modules.",
+                },
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: prior context.",
+                },
+            ]
+            for i, hpath in enumerate(hist_paths):
+                cid = f"toolu_fbmix_hist_{i:02d}"
+                built.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": hpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                built.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {hpath} exit=0\n" + (f"hist_{i:02d}_tok " * 180),
+                    }
+                )
+            for j in range(2):
+                built.append(
+                    {
+                        "role": "user",
+                        "content": f"FBMIX_HIST_PROSE_USER_{j:02d}: " + ("history prose detail " * 35),
+                    }
+                )
+                built.append(
+                    {
+                        "role": "assistant",
+                        "content": f"FBMIX_HIST_PROSE_ASST_{j:02d}: " + ("history reply detail " * 35),
+                    }
+                )
+            built.append({"role": "user", "content": "FBMIX_CUR_USER: inspect in-turn modules."})
+            for k in range(3):
+                cid = f"toolu_fbmix_turn_{k:02d}"
+                built.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/fbmix/turn_{k:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                built.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/fbmix/turn_{k:02d}.py exit=0\n"
+                            + (f"turn_{k:02d}_tok " * (600 if k < 2 else 180))
+                        ),
+                    }
+                )
+            return built
+
+        for sub_case in (
+            "history_whole_pairs_dropped_oldest_first_before_history_prose_and_in_turn",
+            "older_in_turn_pairs_dropped_only_after_history_exhausted",
+        ):
+            home_sub = self.root / f"hermes_home_fbmix_{sub_case[:12]}"
+            with (
+                self.subTest(case=sub_case),
+                mock.patch.dict(os.environ, self._isolated_env(home_sub)),
+            ):
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _, _agent, eng, eff_budget = self._build_engine(
+                    f"fbmix_{sub_case[:12]}",
+                    context_length=64000,
+                    compression_enabled=False,
+                )
+                eng.protect_first_n = 1
+                eng.protect_last_n = 2
+                if eng._stock is not None:
+                    eng._stock.protect_first_n = 1
+                    eng._stock.protect_last_n = 2
+
+                rows = _build_mixed_fallback_rows()
+                inp = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertLess(raw_tok, eff_budget, f"gate:{sub_case}_in_window")
+
+                # Compute exact stubbed token counts for surgical manual_budget sizing.
+                t2_part = eng._partition_compaction_units(
+                    inp,
+                    target_budget=eff_budget,
+                    manual=True,
+                    require_strict_reduction_below=raw_tok,
+                    cand_tokens=raw_tok,
+                    narrow_current_turn=True,
+                )
+                self.assertIsNotNone(t2_part, f"gate:{sub_case}_t2_partition")
+                assert t2_part is not None
+                t2_units, t2_prot, _t2_nonprot = t2_part
+                stubbed_by_ui: dict[int, list[dict[str, Any]]] = {}
+                for u in t2_units:
+                    if u.unit_idx not in t2_prot and u.kind == "tool_group":
+                        t_rows, s1_flags = engine._apply_rule_trim_to_tool_unit(
+                            u,
+                            inp,
+                            empty_assistant_prose=False,
+                        )
+                        stubbed_by_ui[u.unit_idx] = engine._apply_deterministic_stub_to_tool_unit(
+                            u,
+                            t_rows,
+                            single_line_trimmed=s1_flags,
+                        )
+                    else:
+                        stubbed_by_ui[u.unit_idx] = [copy.deepcopy(inp[idx]) for idx in u.indices]
+
+                def _tok_without(dropped_uis: set[int]) -> int:
+                    rem = [
+                        r
+                        for u in t2_units
+                        if u.unit_idx not in dropped_uis
+                        for r in stubbed_by_ui[u.unit_idx]
+                    ]
+                    return selection.count_messages_tokens(rem)[0]
+
+                hist_tool_uis = [
+                    u.unit_idx
+                    for u in t2_units
+                    if u.unit_idx not in t2_prot and u.kind == "tool_group" and u.priority >= 0
+                ]
+                hist_prose_uis = [
+                    u.unit_idx
+                    for u in t2_units
+                    if u.unit_idx not in t2_prot
+                    and u.kind != "tool_group"
+                    and u.priority >= 0
+                    and not engine._unit_has_summary_row(u, inp)
+                ]
+                turn_tool_uis = [
+                    u.unit_idx
+                    for u in t2_units
+                    if u.unit_idx not in t2_prot and u.kind == "tool_group" and u.priority < 0
+                ]
+                self.assertEqual(len(hist_tool_uis), 6, f"gate:{sub_case}_six_hist_tool_units")
+                self.assertEqual(len(hist_prose_uis), 4, f"gate:{sub_case}_four_hist_prose_units")
+                self.assertEqual(len(turn_tool_uis), 2, f"gate:{sub_case}_two_turn_tool_units")
+
+                if sub_case == "history_whole_pairs_dropped_oldest_first_before_history_prose_and_in_turn":
+                    # Budget between dropping 2 and 3 oldest history pairs -> drops oldest 3 history pairs only.
+                    tok_drop_2 = _tok_without(set(hist_tool_uis[:2]))
+                    tok_drop_3 = _tok_without(set(hist_tool_uis[:3]))
+                    self.assertLess(tok_drop_3, tok_drop_2, f"gate:{sub_case}_monotonic_hist_drop")
+                    target_b = tok_drop_3
+                    # Rejected oversized summary exercises truthful tool-pair-drop fallback label.
+                    aux_calls, aux_fn = _make_aux_llm_stub("OVERSIZED_SUMMARY_PAD " * 4000)
+                else:
+                    # Budget below dropping all history, equal to dropping all history + oldest in-turn pair.
+                    all_hist = set(hist_tool_uis) | set(hist_prose_uis)
+                    tok_all_hist = _tok_without(all_hist)
+                    tok_plus_turn0 = _tok_without(all_hist | {turn_tool_uis[0]})
+                    self.assertLess(tok_plus_turn0, tok_all_hist, f"gate:{sub_case}_monotonic_turn_drop")
+                    target_b = tok_plus_turn0
+                    aux_calls, aux_fn = _make_failing_aux_llm_stub(
+                        RuntimeError("synthetic aux failure")
+                    )
+
+                req_tokens = raw_tok + (eng.context_length - target_b)
+                with (
+                    self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+                ):
+                    out = eng.compress(inp, current_tokens=req_tokens, force=True)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:{sub_case}_stock_zero")
+                self.assertGreaterEqual(len(aux_calls), 1, f"gate:{sub_case}_aux_called")
+                self.assertIsNot(out, inp, f"gate:{sub_case}_committed")
+                out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLessEqual(out_tok, target_b, f"gate:{sub_case}_fits_target")
+                self._assert_pairs_intact(out, gate_prefix=sub_case)
+
+                out_ids = [
+                    tc["id"]
+                    for r in out
+                    if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                    for tc in r["tool_calls"]
+                ]
+                flat_out = _flatten_rows(out)
+                self.assertIn(prior_marker, flat_out, f"gate:{sub_case}_prior_summary_preserved")
+                self.assertIn("FBMIX_CUR_USER", flat_out, f"gate:{sub_case}_cur_user_preserved")
+                self.assertIn("toolu_fbmix_turn_02", out_ids, f"gate:{sub_case}_latest_step_preserved")
+
+                if sub_case == "history_whole_pairs_dropped_oldest_first_before_history_prose_and_in_turn":
+                    self.assertEqual(
+                        [cid for cid in out_ids if cid.startswith("toolu_fbmix_hist_")],
+                        ["toolu_fbmix_hist_03", "toolu_fbmix_hist_04", "toolu_fbmix_hist_05"],
+                        "gate:fbmix_oldest_history_pairs_dropped_first",
+                    )
+                    self.assertIn(
+                        "FBMIX_HIST_PROSE_USER_00",
+                        flat_out,
+                        "gate:fbmix_history_prose_survives",
+                    )
+                    self.assertIn("toolu_fbmix_turn_00", out_ids, "gate:fbmix_turn0_survives")
+                    self.assertIn("toolu_fbmix_turn_01", out_ids, "gate:fbmix_turn1_survives")
+                    self.assertIn(
+                        "falling back to rule-based tool pair drop",
+                        "\n".join(warn_logs.output),
+                        "gate:fbmix_truthful_tool_pair_drop_label",
+                    )
+                else:
+                    self.assertEqual(
+                        [cid for cid in out_ids if cid.startswith("toolu_fbmix_hist_")],
+                        [],
+                        "gate:fbmix_exhausted_all_hist_pairs_dropped",
+                    )
+                    self.assertNotIn(
+                        "FBMIX_HIST_PROSE_USER_00",
+                        flat_out,
+                        "gate:fbmix_exhausted_all_hist_prose_dropped",
+                    )
+                    self.assertNotIn(
+                        "toolu_fbmix_turn_00",
+                        out_ids,
+                        "gate:fbmix_exhausted_oldest_turn_pair_dropped",
+                    )
+                    self.assertIn(
+                        "toolu_fbmix_turn_01",
+                        out_ids,
+                        "gate:fbmix_exhausted_newer_turn_pair_survives",
+                    )
+
+    def test_manual_image_list_no_growth_and_residual_long_text_reduction(self) -> None:
+        """Verify manual /compress never grows image-list tool outputs when a stub is more expensive (preserving error context) and reduces eligible long residual text after spent-image omission while preserving short string, short list, short image-trim, and error controls."""
+        import selection
+        import summarizer
+
+        tiny_png_data_uri = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        )
+
+        # 1. Image + error text with a long multi-segment path must not grow when stubbing exceeds original cost.
+        home_err_img = self.root / "hermes_home_manual_img_err_no_growth"
+        with (
+            self.subTest(case="image_error_list_no_growth_with_long_cjk_path"),
+            mock.patch.dict(os.environ, self._isolated_env(home_err_img)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "manual_img_err_no_growth",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            prior_marker = "PRIOR_SUMMARY_IMG_NO_GROWTH_KEEP"
+            long_cjk_path = ("画像資料/" * 21) + "図.png"
+            turn_user = {
+                "role": "user",
+                "content": "TIER2_IMG_NO_GROWTH_USER: inspect the five artifacts.",
+                "message_uid": "uid_img_ng_user",
+                "_db_persisted": True,
+                "_row_id": 20,
+            }
+            rows: list[dict[str, Any]] = [
+                {"role": "user", "content": "Initial session goal."},
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: earlier findings.",
+                },
+                copy.deepcopy(turn_user),
+            ]
+            for i in range(5):
+                cid = f"toolu_img_t2_{i:02d}"
+                if i == 0:
+                    tool_args = json.dumps({"path": long_cjk_path}, ensure_ascii=False)
+                    tool_content: Any = [
+                        {"type": "image_url", "image_url": {"url": tiny_png_data_uri}},
+                        {"type": "text", "text": "ERROR: bad"},
+                    ]
+                else:
+                    rpath = f"src/img_t2/mod_{i:02d}.py"
+                    tool_args = json.dumps({"path": rpath})
+                    tool_content = (
+                        f"FILE {rpath} exit=0\n" + (f"img_t2_mod_{i:02d}_line " * 140)
+                    )
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"IMG_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_img_t2_{i:02d}",
+                            },
+                            {"type": "text", "text": f"IMG_T2_PROSE_{i:02d}: reading item {i:02d}."},
+                        ],
+                        "reasoning_details": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"IMG_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_img_t2_{i:02d}",
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": tool_args,
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": tool_content,
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:img_ng_in_window")
+
+            orig_row_00 = next(
+                r for r in frozen if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_img_t2_00"
+            )
+            orig_tok_00 = selection.count_messages_tokens([orig_row_00])[0]
+
+            longer_summary = "LONGER_REJECTED_SUMMARY_PAD " * (raw_tok // 2 + 400)
+            aux_calls, stub_aux = _make_aux_llm_stub(longer_summary)
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:img_ng_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:img_ng_aux_called")
+            self.assertIsNot(out, inp, "gate:img_ng_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:img_ng_strictly_fewer_tokens")
+            self.assertIn(prior_marker, _flatten_rows(out), "gate:img_ng_prior_summary_kept")
+            self._assert_pairs_intact(out, gate_prefix="img_ng")
+
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:img_ng_turn_start")
+            self._assert_turn_rows_have_no_reasoning(out[out_turn_start:], gate_prefix="img_ng")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                out_ids,
+                [f"toolu_img_t2_{i:02d}" for i in range(5)],
+                "gate:img_ng_all_pairs_retained",
+            )
+            tool_row_by_id = {
+                r["tool_call_id"]: r for r in out if r.get("role") == "tool"
+            }
+            out_row_00 = tool_row_by_id["toolu_img_t2_00"]
+            out_tok_00 = selection.count_messages_tokens([out_row_00])[0]
+            self.assertLessEqual(
+                out_tok_00,
+                orig_tok_00,
+                "gate:img_ng_error_image_row_does_not_grow",
+            )
+            self.assertIn(
+                "ERROR: bad",
+                selection._extract_plain_text(out_row_00),
+                "gate:img_ng_error_context_preserved",
+            )
+            for i in (1, 2, 3):
+                cid = f"toolu_img_t2_{i:02d}"
+                stub_val = str(tool_row_by_id[cid].get("content", ""))
+                self.assertIn("[tool:read_file]", stub_val, f"gate:img_ng_ctrl_{cid}_stubbed")
+                self.assertNotIn(
+                    f"img_t2_mod_{i:02d}_line",
+                    stub_val,
+                    f"gate:img_ng_ctrl_{cid}_body_removed",
+                )
+            self.assertEqual(
+                tool_row_by_id["toolu_img_t2_04"].get("content"),
+                frozen[-1]["content"],
+                "gate:img_ng_latest_step_intact",
+            )
+
+        # 2. Spent image with long residual text is reduced beyond image omission while short and error controls stay intact.
+        home_res_img = self.root / "hermes_home_manual_img_residual_text"
+        with (
+            self.subTest(case="spent_image_residual_long_text_reduced_with_short_controls"),
+            mock.patch.dict(os.environ, self._isolated_env(home_res_img)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "manual_img_residual_text",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            short_str_body = "ok"
+            short_list_body = [{"type": "text", "text": "ok"}]
+            protected_err_body = (
+                "FILE src/img_ctrl/err_note.py exit=0\n"
+                "ERROR: keep this protected failure\n"
+            )
+            rows = [
+                {"role": "system", "content": "You are a code auditing assistant."},
+                {
+                    "role": "user",
+                    "content": (
+                        "Check src/img_ctrl/short_str.py, src/img_ctrl/short_list.py, "
+                        "src/img_ctrl/img_long.py, and src/img_ctrl/large.py."
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_ctrl_short_str",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/img_ctrl/short_str.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_ctrl_short_str",
+                    "name": "read_file",
+                    "content": short_str_body,
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_ctrl_short_list",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/img_ctrl/short_list.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_ctrl_short_list",
+                    "name": "read_file",
+                    "content": copy.deepcopy(short_list_body),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_ctrl_short_media",
+                            "type": "function",
+                            "function": {
+                                "name": "capture_screen",
+                                "arguments": '{"target": "login"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_ctrl_short_media",
+                    "name": "capture_screen",
+                    "content": [
+                        {"type": "text", "text": "captured login page"},
+                        {"type": "image_url", "image_url": {"url": tiny_png_data_uri}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_long_text",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/img_ctrl/img_long.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_long_text",
+                    "name": "read_file",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": tiny_png_data_uri}},
+                        {"type": "text", "text": "image context " * 400},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_ctrl_large",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/img_ctrl/large.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_ctrl_large",
+                    "name": "read_file",
+                    "content": "FILE src/img_ctrl/large.py exit=0\n"
+                    + ("large_payload_word " * 300),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_img_ctrl_err",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/img_ctrl/err_note.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_img_ctrl_err",
+                    "name": "read_file",
+                    "content": protected_err_body,
+                },
+                {"role": "user", "content": "Proceed."},
+                {"role": "assistant", "content": "Ready."},
+            ]
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:img_res_in_window")
+
+            orig_media_row = next(
+                r for r in frozen if r.get("role") == "tool" and r.get("tool_call_id") == "call_img_ctrl_short_media"
+            )
+            orig_media_tok = selection.count_messages_tokens([orig_media_row])[0]
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:img_res_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:img_res_aux_zero")
+            self.assertIsNot(out, inp, "gate:img_res_committed")
+            self._assert_pairs_intact(out, gate_prefix="img_res")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                out_ids,
+                [
+                    "call_img_ctrl_short_str",
+                    "call_img_ctrl_short_list",
+                    "call_img_ctrl_short_media",
+                    "call_img_long_text",
+                    "call_img_ctrl_large",
+                    "call_img_ctrl_err",
+                ],
+                "gate:img_res_zero_pairs_dropped",
+            )
+            row_by_id = {r["tool_call_id"]: r for r in out if r.get("role") == "tool"}
+
+            self.assertEqual(
+                row_by_id["call_img_ctrl_short_str"].get("content"),
+                short_str_body,
+                "gate:img_res_short_str_control_intact",
+            )
+            self.assertEqual(
+                row_by_id["call_img_ctrl_short_list"].get("content"),
+                short_list_body,
+                "gate:img_res_short_list_control_intact",
+            )
+            short_media_row = row_by_id["call_img_ctrl_short_media"]
+            self.assertIsInstance(
+                short_media_row.get("content"),
+                list,
+                "gate:img_res_short_media_retains_shorter_trimmed_list",
+            )
+            short_media_text = selection._extract_plain_text(short_media_row)
+            self.assertIn("[spent image omitted]", short_media_text, "gate:img_res_short_media_omitted")
+            self.assertIn("captured login page", short_media_text, "gate:img_res_short_media_caption")
+            self.assertLess(
+                selection.count_messages_tokens([short_media_row])[0],
+                orig_media_tok,
+                "gate:img_res_short_media_shorter_than_original",
+            )
+
+            long_img_row = row_by_id["call_img_long_text"]
+            long_img_content = long_img_row.get("content")
+            self.assertIsInstance(
+                long_img_content,
+                str,
+                "gate:img_res_long_text_reduced_to_stub_string",
+            )
+            self.assertIn("[tool:read_file]", str(long_img_content), "gate:img_res_long_text_stubbed")
+            self.assertIn("src/img_ctrl/img_long.py", str(long_img_content), "gate:img_res_long_text_path")
+            self.assertNotIn("image context", str(long_img_content), "gate:img_res_long_text_body_removed")
+            self.assertLess(
+                selection.count_messages_tokens([long_img_row])[0],
+                100,
+                "gate:img_res_long_text_compact_token_budget",
+            )
+
+            self.assertIn(
+                "[tool:read_file]",
+                str(row_by_id["call_img_ctrl_large"].get("content", "")),
+                "gate:img_res_sibling_large_read_stubbed",
+            )
+            self.assertEqual(
+                row_by_id["call_img_ctrl_err"].get("content"),
+                protected_err_body,
+                "gate:img_res_protected_error_control_intact",
+            )
+
+    def test_no_summary_fallback_drops_oldest_mixed_kind_history_pairs_and_preserves_non_tool_priority(
+        self,
+    ) -> None:
+        """Verify eligible history tool pairs drop strictly oldest-first across mixed tool kinds before history prose and in-turn steps, while non-tool history units keep compiler priority and protected evidence stays intact."""
+        import engine
+        import selection
+        import summarizer
+
+        # 1. Mixed-kind history pairs (00..04 active reads + 05 search_files) drop 00..02 chronologically, not 05 first.
+        home_mk = self.root / "hermes_home_fb_mixed_kind_order"
+        with (
+            self.subTest(case="mixed_kind_history_pairs_drop_oldest_first_across_types"),
+            mock.patch.dict(os.environ, self._isolated_env(home_mk)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "fb_mixed_kind_order",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            read_paths = [f"src/mkhist/module_{i:02d}.py" for i in range(5)]
+            prior_marker = "MKHIST_PRIOR_SUMMARY_NEVER_DROPPED"
+            rows: list[dict[str, Any]] = [
+                {
+                    "role": "user",
+                    "content": "Review " + ", ".join(read_paths) + " and current turn modules.",
+                },
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: prior context.",
+                },
+            ]
+            for i, hpath in enumerate(read_paths):
+                cid = f"toolu_mk_hist_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": hpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {hpath} exit=0\n" + (f"mkhist_{i:02d}_tok " * 180),
+                    }
+                )
+            # History pair 05 is a genuine search_files + SEARCH_RESULT (priority=3, drop_tier=20).
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_mk_hist_05",
+                            "type": "function",
+                            "function": {
+                                "name": "search_files",
+                                "arguments": '{"query": "q"}',
+                            },
+                        }
+                    ],
+                }
+            )
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_mk_hist_05",
+                    "name": "search_files",
+                    "content": "SEARCH_RESULT query=q\n"
+                    + "".join(f"src/mkhist/hit_{k}.py:{k}: q\n" for k in range(25)),
+                }
+            )
+            for j in range(2):
+                rows.append(
+                    {
+                        "role": "user",
+                        "content": f"MKHIST_PROSE_USER_{j:02d}: " + ("history prose detail " * 35),
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": f"MKHIST_PROSE_ASST_{j:02d}: " + ("history reply detail " * 35),
+                    }
+                )
+            rows.append({"role": "user", "content": "MKHIST_CUR_USER: inspect in-turn modules."})
+            for k in range(3):
+                cid = f"toolu_mk_turn_{k:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/mkhist/turn_{k:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/mkhist/turn_{k:02d}.py exit=0\n"
+                            + (f"mk_turn_{k:02d}_tok " * (600 if k < 2 else 180))
+                        ),
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:mk_in_window")
+            pre = selection.compile_for_budget(inp, window=eff_budget)
+            self.assertEqual(pre.status, "fit_unchanged", "gate:mk_precondition_no_early_trim")
+
+            t2_part = eng._partition_compaction_units(
+                inp,
+                target_budget=eff_budget,
+                manual=True,
+                require_strict_reduction_below=raw_tok,
+                cand_tokens=raw_tok,
+                narrow_current_turn=True,
+            )
+            self.assertIsNotNone(t2_part, "gate:mk_t2_partition")
+            assert t2_part is not None
+            t2_units, t2_prot, _t2_nonprot = t2_part
+            stubbed_by_ui: dict[int, list[dict[str, Any]]] = {}
+            for u in t2_units:
+                if u.unit_idx not in t2_prot and u.kind == "tool_group":
+                    t_rows, s1_flags = engine._apply_rule_trim_to_tool_unit(
+                        u,
+                        inp,
+                        empty_assistant_prose=False,
+                    )
+                    stubbed_by_ui[u.unit_idx] = engine._apply_deterministic_stub_to_tool_unit(
+                        u,
+                        t_rows,
+                        single_line_trimmed=s1_flags,
+                    )
+                else:
+                    stubbed_by_ui[u.unit_idx] = [copy.deepcopy(inp[idx]) for idx in u.indices]
+
+            def _tok_without_mk(dropped_uis: set[int]) -> int:
+                rem = [
+                    r
+                    for u in t2_units
+                    if u.unit_idx not in dropped_uis
+                    for r in stubbed_by_ui[u.unit_idx]
+                ]
+                return selection.count_messages_tokens(rem)[0]
+
+            hist_tool_uis = [
+                u.unit_idx
+                for u in t2_units
+                if u.unit_idx not in t2_prot and u.kind == "tool_group" and u.priority >= 0
+            ]
+            self.assertEqual(len(hist_tool_uis), 6, "gate:mk_six_hist_tool_units")
+            for ui in hist_tool_uis[:5]:
+                self.assertEqual(t2_units[ui].tools[0].kind, "read", f"gate:mk_u{ui}_kind_read")
+                self.assertEqual(t2_units[ui].priority, 2, f"gate:mk_u{ui}_prio_2")
+                self.assertEqual(t2_units[ui].drop_tier, 40, f"gate:mk_u{ui}_tier_40")
+            search_ui = hist_tool_uis[5]
+            self.assertEqual(t2_units[search_ui].tools[0].kind, "search", "gate:mk_05_kind_search")
+            self.assertEqual(t2_units[search_ui].priority, 3, "gate:mk_05_prio_3")
+            self.assertEqual(t2_units[search_ui].drop_tier, 20, "gate:mk_05_tier_20")
+
+            tok_drop_2 = _tok_without_mk(set(hist_tool_uis[:2]))
+            tok_drop_3 = _tok_without_mk(set(hist_tool_uis[:3]))
+            tok_drop_search_plus_2 = _tok_without_mk(
+                {search_ui, hist_tool_uis[0], hist_tool_uis[1]}
+            )
+            self.assertLess(tok_drop_3, tok_drop_2, "gate:mk_monotonic_drop")
+            self.assertLess(
+                tok_drop_3,
+                tok_drop_search_plus_2,
+                "gate:mk_search_first_costs_extra_pair_precondition",
+            )
+            target_b = tok_drop_3
+            req_tokens = raw_tok + (eng.context_length - target_b)
+
+            aux_calls, aux_fn = _make_aux_llm_stub("OVERSIZED_SUMMARY_PAD " * 4000)
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=aux_fn),
+            ):
+                out = eng.compress(inp, current_tokens=req_tokens, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:mk_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:mk_aux_called")
+            self.assertIsNot(out, inp, "gate:mk_committed")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLessEqual(out_tok, target_b, "gate:mk_fits_target")
+            self._assert_pairs_intact(out, gate_prefix="mk")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                [cid for cid in out_ids if cid.startswith("toolu_mk_hist_")],
+                ["toolu_mk_hist_03", "toolu_mk_hist_04", "toolu_mk_hist_05"],
+                "gate:mk_oldest_three_history_pairs_dropped_exact_survivors",
+            )
+            flat_out = _flatten_rows(out)
+            self.assertIn(prior_marker, flat_out, "gate:mk_prior_summary_preserved")
+            self.assertIn("MKHIST_PROSE_USER_00", flat_out, "gate:mk_history_prose_preserved")
+            self.assertIn("MKHIST_CUR_USER", flat_out, "gate:mk_cur_user_preserved")
+            self.assertEqual(
+                [cid for cid in out_ids if cid.startswith("toolu_mk_turn_")],
+                ["toolu_mk_turn_00", "toolu_mk_turn_01", "toolu_mk_turn_02"],
+                "gate:mk_in_turn_pairs_preserved",
+            )
+            self.assertIn(
+                "falling back to rule-based tool pair drop",
+                "\n".join(warn_logs.output),
+                "gate:mk_truthful_tool_pair_drop_label",
+            )
+
+        # 2. Control: non-tool history units preserve compiler priority (newer lower-priority assistant drops before older user) and protected error evidence stays intact.
+        home_prio = self.root / "hermes_home_fb_non_tool_priority_ctrl"
+        with (
+            self.subTest(case="non_tool_priority_and_protected_evidence_preserved_during_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_prio)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "fb_non_tool_priority_ctrl",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            prior_marker = "PRIO_CTRL_PRIOR_SUMMARY_KEEP"
+            err_body = (
+                "exit_code=1\n"
+                "FAILED tests/test_prio_ctrl.py::test_guard - AssertionError: keep error\n"
+            )
+            rows = [
+                {"role": "user", "content": "Initial goal referencing src/prio/hist_00.py."},
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: prior context.",
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_prio_hist_00",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/prio/hist_00.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_prio_hist_00",
+                    "name": "read_file",
+                    "content": "FILE src/prio/hist_00.py exit=0\n" + ("prio_hist_00 " * 180),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_prio_err",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "pytest tests/test_prio_ctrl.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_prio_err",
+                    "name": "terminal",
+                    "content": err_body,
+                },
+                {
+                    "role": "user",
+                    "content": "PRIO_HIST_USER_OLDER: " + ("older user context " * 90),
+                },
+                {
+                    "role": "assistant",
+                    "content": "PRIO_HIST_ASST_NEWER: " + ("newer assistant note " * 90),
+                },
+                {"role": "user", "content": "PRIO_CUR_USER: continue check."},
+                {"role": "assistant", "content": "PRIO_CUR_ASST: checking."},
+            ]
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:prio_ctrl_in_window")
+
+            part = eng._partition_compaction_units(
+                inp,
+                target_budget=eff_budget,
+                manual=True,
+                require_strict_reduction_below=raw_tok,
+                cand_tokens=raw_tok,
+                narrow_current_turn=False,
+            )
+            self.assertIsNotNone(part, "gate:prio_ctrl_partition")
+            assert part is not None
+            p_units, p_prot, _p_nonprot = part
+
+            hist_tool_ui = next(
+                u.unit_idx for u in p_units if u.unit_idx not in p_prot and u.kind == "tool_group"
+            )
+            older_user_ui = next(
+                u.unit_idx
+                for u in p_units
+                if u.unit_idx not in p_prot
+                and u.kind == "user"
+                and "PRIO_HIST_USER_OLDER" in selection._extract_plain_text(inp[u.indices[0]])
+            )
+            newer_asst_ui = next(
+                u.unit_idx
+                for u in p_units
+                if u.unit_idx not in p_prot
+                and u.kind == "assistant"
+                and "PRIO_HIST_ASST_NEWER" in selection._extract_plain_text(inp[u.indices[0]])
+            )
+            self.assertLess(older_user_ui, newer_asst_ui, "gate:prio_ctrl_user_older_than_asst")
+            self.assertEqual(p_units[older_user_ui].priority, 0, "gate:prio_ctrl_user_prio_0")
+            self.assertEqual(p_units[newer_asst_ui].priority, 2, "gate:prio_ctrl_asst_prio_2")
+
+            def _tok_without_prio(dropped_uis: set[int]) -> int:
+                rem = [
+                    copy.deepcopy(inp[idx])
+                    for u in p_units
+                    if u.unit_idx not in dropped_uis
+                    for idx in u.indices
+                ]
+                return selection.count_messages_tokens(rem)[0]
+
+            tok_drop_tool = _tok_without_prio({hist_tool_ui})
+            tok_drop_tool_and_asst = _tok_without_prio({hist_tool_ui, newer_asst_ui})
+            self.assertLess(tok_drop_tool_and_asst, tok_drop_tool, "gate:prio_ctrl_monotonic")
+            target_b = tok_drop_tool_and_asst
+            req_tokens = raw_tok + (eng.context_length - target_b)
+
+            aux_calls, fail_aux = _make_failing_aux_llm_stub(RuntimeError("offline"))
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=fail_aux),
+            ):
+                out = eng.compress(inp, current_tokens=req_tokens, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:prio_ctrl_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:prio_ctrl_aux_called")
+            self.assertIsNot(out, inp, "gate:prio_ctrl_committed")
+            self.assertLessEqual(
+                selection.count_messages_tokens(out)[0],
+                target_b,
+                "gate:prio_ctrl_fits_target",
+            )
+            self._assert_pairs_intact(out, gate_prefix="prio_ctrl")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(out_ids, ["toolu_prio_err"], "gate:prio_ctrl_protected_error_survives")
+            flat_out = _flatten_rows(out)
+            self.assertIn(prior_marker, flat_out, "gate:prio_ctrl_prior_summary_kept")
+            self.assertIn("PRIO_HIST_USER_OLDER", flat_out, "gate:prio_ctrl_older_user_kept")
+            self.assertNotIn("PRIO_HIST_ASST_NEWER", flat_out, "gate:prio_ctrl_newer_asst_dropped_first")
+            joined_warn = "\n".join(warn_logs.output)
+            self.assertIn(
+                "Compaction summarizer unavailable (SummarizerUnavailableError)",
+                joined_warn,
+                "gate:prio_ctrl_logs_exception_cause",
+            )
+            self.assertIn(
+                "falling back to mechanical drop",
+                joined_warn,
+                "gate:prio_ctrl_truthful_mechanical_drop_when_prose_dropped",
+            )
+
+    def test_summarizer_failure_warnings_report_actual_selected_action(self) -> None:
+        """Verify summarizer exception, configuration, and not-implemented paths log the failure cause without predicting a drop and report only the actual selected outcome (including nonterminal narrowing, tool stubbing, tool-pair drop, and no-op)."""
+        import engine
+        import logging
+        import selection
+        import summarizer
+
+        # 1. RuntimeError exception on the prior-summary tier-2 fixture: all 5 pairs survive (00..03 stubbed),
+        #    tier-1 narrowing logs at INFO, and tier-2 emits one truthful WARNING for rule-based tool stubbing.
+        home_exc = self.root / "hermes_home_warn_exc_tier2_stub"
+        with (
+            self.subTest(case="exception_tier2_stubbing_warns_actual_stubbing_not_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_exc)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "warn_exc_tier2_stub",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            prior_marker = "PRIOR_SUMMARY_EXC_TIER2_KEEP"
+            turn_user = {
+                "role": "user",
+                "content": "TIER2_EXC_USER: inspect the five auth files.",
+                "message_uid": "uid_t2_exc_user",
+                "_db_persisted": True,
+                "_row_id": 30,
+            }
+            rows: list[dict[str, Any]] = [
+                {"role": "user", "content": "Initial session goal."},
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: earlier findings.",
+                },
+                copy.deepcopy(turn_user),
+            ]
+            for i in range(5):
+                cid = f"toolu_exc_t2_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"EXC_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_exc_t2_{i:02d}",
+                            },
+                            {"type": "text", "text": f"EXC_T2_PROSE_{i:02d}: reading file {i:02d}."},
+                        ],
+                        "reasoning_details": [
+                            {
+                                "type": "thinking",
+                                "thinking": f"EXC_T2_THINK_{i:02d} reasoning trace.",
+                                "signature": f"sig_exc_t2_{i:02d}",
+                            }
+                        ],
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/exc_t2/mod_{i:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/exc_t2/mod_{i:02d}.py exit=0\n"
+                            + (f"exc_mod_{i:02d}_line " * 140)
+                        ),
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:warn_exc_in_window")
+
+            aux_calls, fail_aux = _make_failing_aux_llm_stub(RuntimeError("offline"))
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="INFO") as all_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=fail_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:warn_exc_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:warn_exc_aux_attempted")
+            self.assertIsNot(out, inp, "gate:warn_exc_committed")
+            self.assertLess(selection.count_messages_tokens(out)[0], raw_tok, "gate:warn_exc_shorter")
+            self.assertIn(prior_marker, _flatten_rows(out), "gate:warn_exc_prior_summary_kept")
+            self._assert_pairs_intact(out, gate_prefix="warn_exc")
+
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                out_ids,
+                [f"toolu_exc_t2_{i:02d}" for i in range(5)],
+                "gate:warn_exc_all_five_pairs_survive",
+            )
+            tool_by_id = {
+                r["tool_call_id"]: str(r.get("content", ""))
+                for r in out
+                if r.get("role") == "tool"
+            }
+            for i in range(4):
+                self.assertIn(
+                    "[tool:read_file]",
+                    tool_by_id[f"toolu_exc_t2_{i:02d}"],
+                    f"gate:warn_exc_0{i}_stubbed",
+                )
+            self.assertEqual(
+                tool_by_id["toolu_exc_t2_04"],
+                frozen[-1]["content"],
+                "gate:warn_exc_latest_intact",
+            )
+
+            warn_messages = [
+                rec.getMessage() for rec in all_logs.records if rec.levelno >= logging.WARNING
+            ]
+            info_messages = [
+                rec.getMessage() for rec in all_logs.records if rec.levelno == logging.INFO
+            ]
+            self.assertEqual(len(warn_messages), 1, "gate:warn_exc_single_terminal_warning")
+            self.assertIn(
+                "Compaction summarizer unavailable (SummarizerUnavailableError)",
+                warn_messages[0],
+                "gate:warn_exc_warning_has_cause",
+            )
+            self.assertIn(
+                "falling back to rule-based tool stubbing",
+                warn_messages[0],
+                "gate:warn_exc_warning_has_actual_stubbing_action",
+            )
+            self.assertNotIn(
+                "falling back to mechanical drop",
+                "\n".join(warn_messages),
+                "gate:warn_exc_no_false_mechanical_drop_warning",
+            )
+            tier1_info = [
+                msg for msg in info_messages if "Compaction summarizer unavailable" in msg
+            ]
+            self.assertEqual(len(tier1_info), 1, "gate:warn_exc_nonterminal_tier1_logged_info")
+            self.assertIn(
+                "narrowing in-turn protection",
+                tier1_info[0],
+                "gate:warn_exc_nonterminal_tier1_outcome",
+            )
+            self.assertNotIn(
+                "falling back to mechanical drop",
+                tier1_info[0],
+                "gate:warn_exc_nonterminal_no_predicted_drop",
+            )
+
+        # 2. Configuration error (jev) on stubbing commit and on terminal no-op reports actual outcome.
+        home_jev_stub = self.root / "hermes_home_warn_jev_stub"
+        with (
+            self.subTest(case="config_jev_stubbing_warns_actual_stubbing_not_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_jev_stub)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "warn_jev_stub",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+            eng._config_override = {"context_compiler": {"summarizer": "jev"}}
+
+            rows = [
+                {"role": "user", "content": "Inspect src/jev_stub/service.py."},
+                {"role": "assistant", "content": "JEV_STUB_PROSE: earlier audit note."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_jev_stub_read",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/jev_stub/service.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_jev_stub_read",
+                    "name": "read_file",
+                    "content": "FILE src/jev_stub/service.py exit=0\n"
+                    + ("jev_service_line " * 220),
+                },
+                {"role": "user", "content": "Proceed."},
+                {"role": "assistant", "content": "Ready."},
+            ]
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:jev_stub_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:jev_stub_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:jev_stub_aux_zero")
+            self.assertIsNot(out, inp, "gate:jev_stub_committed")
+            self._assert_pairs_intact(out, gate_prefix="jev_stub")
+            self.assertIn("JEV_STUB_PROSE", _flatten_rows(out), "gate:jev_stub_prose_retained")
+            tool_row = next(r for r in out if r.get("role") == "tool")
+            self.assertIn("[tool:read_file]", str(tool_row.get("content", "")), "gate:jev_stub_read_stubbed")
+            self.assertIn("jev", str(eng.last_compaction_error or ""), "gate:jev_stub_last_error")
+
+            warn_messages = [
+                rec.getMessage() for rec in warn_logs.records if rec.levelno >= logging.WARNING
+            ]
+            self.assertEqual(len(warn_messages), 1, "gate:jev_stub_single_warning")
+            self.assertIn("Compaction summarizer configuration error", warn_messages[0], "gate:jev_stub_cause")
+            self.assertIn("falling back to rule-based tool stubbing", warn_messages[0], "gate:jev_stub_actual_action")
+            self.assertNotIn("falling back to mechanical drop", warn_messages[0], "gate:jev_stub_no_false_drop")
+
+        home_jev_noop = self.root / "hermes_home_warn_jev_noop"
+        with (
+            self.subTest(case="config_jev_noop_warns_unchanged_not_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_jev_noop)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "warn_jev_noop",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+            eng._config_override = {"context_compiler": {"summarizer": "jev"}}
+
+            rows = [
+                {"role": "user", "content": "Initial session goal."},
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\nJEV_NOOP_PRIOR_SUMMARY: keep intact.",
+                },
+                {"role": "user", "content": "Current turn request."},
+                {"role": "assistant", "content": "Current turn reply."},
+            ]
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:jev_noop_in_window")
+
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:jev_noop_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:jev_noop_aux_zero")
+            self.assertEqual(out, frozen, "gate:jev_noop_returns_unchanged")
+            self.assertIn("jev", str(eng.last_compaction_error or ""), "gate:jev_noop_last_error")
+
+            warn_messages = [
+                rec.getMessage() for rec in warn_logs.records if rec.levelno >= logging.WARNING
+            ]
+            self.assertEqual(len(warn_messages), 1, "gate:jev_noop_single_warning")
+            self.assertIn("Compaction summarizer configuration error", warn_messages[0], "gate:jev_noop_cause")
+            self.assertIn("returning input unchanged", warn_messages[0], "gate:jev_noop_actual_action")
+            self.assertNotIn("falling back to mechanical drop", warn_messages[0], "gate:jev_noop_no_false_drop")
+
+        # 3. SummarizerNotImplementedError and tool-pair-only drop under RuntimeError report exact selected actions.
+        home_ni = self.root / "hermes_home_warn_not_impl_stub"
+        with (
+            self.subTest(case="not_implemented_exception_stubbing_warns_actual_stubbing_not_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_ni)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "warn_not_impl_stub",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            rows = [
+                {"role": "user", "content": "Inspect src/ni_stub/service.py."},
+                {"role": "assistant", "content": "NI_STUB_PROSE: earlier audit note."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_ni_stub_read",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/ni_stub/service.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_ni_stub_read",
+                    "name": "read_file",
+                    "content": "FILE src/ni_stub/service.py exit=0\n"
+                    + ("ni_service_line " * 220),
+                },
+                {"role": "user", "content": "Proceed."},
+                {"role": "assistant", "content": "Ready."},
+            ]
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:ni_stub_in_window")
+
+            runtime_summarizer = eng.compress.__globals__["summarizer"]
+            aux_calls, stub_aux = _make_aux_llm_stub("Should never be called.")
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(
+                    runtime_summarizer,
+                    "resolve_summarizer_backend",
+                    return_value=("jev", None),
+                ) as resolve_mock,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                resolve_calls = resolve_mock.call_count
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(resolve_calls, 1, "gate:ni_stub_resolver_invoked")
+            self.assertEqual(stock_calls, 0, "gate:ni_stub_stock_zero")
+            self.assertEqual(len(aux_calls), 0, "gate:ni_stub_aux_zero")
+            self.assertIsNot(out, inp, "gate:ni_stub_committed")
+            self._assert_pairs_intact(out, gate_prefix="ni_stub")
+            self.assertIn("NI_STUB_PROSE", _flatten_rows(out), "gate:ni_stub_prose_retained")
+            warn_messages = [
+                rec.getMessage() for rec in warn_logs.records if rec.levelno >= logging.WARNING
+            ]
+            self.assertEqual(len(warn_messages), 1, "gate:ni_stub_single_warning")
+            self.assertIn("Compaction summarizer not implemented", warn_messages[0], "gate:ni_stub_cause")
+            self.assertIn("falling back to rule-based tool stubbing", warn_messages[0], "gate:ni_stub_actual_action")
+            self.assertNotIn("falling back to mechanical drop", warn_messages[0], "gate:ni_stub_no_false_drop")
+
+        home_tp = self.root / "hermes_home_warn_exc_tool_pair_drop"
+        with (
+            self.subTest(case="exception_tool_pair_only_drop_warns_tool_pair_drop_not_mechanical_drop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_tp)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "warn_exc_tool_pair_drop",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 1
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 1
+                eng._stock.protect_last_n = 2
+
+            hist_paths = [f"src/tpwarn/hist_{i:02d}.py" for i in range(6)]
+            prior_marker = "TPWARN_PRIOR_SUMMARY_KEEP"
+            rows = [
+                {
+                    "role": "user",
+                    "content": "Review " + ", ".join(hist_paths) + " and current turn modules.",
+                },
+                {
+                    "role": "assistant",
+                    "content": f"{summarizer.SUMMARY_MARKER}\n{prior_marker}: prior context.",
+                },
+            ]
+            for i, hpath in enumerate(hist_paths):
+                cid = f"toolu_tpw_hist_{i:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": hpath}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": f"FILE {hpath} exit=0\n" + (f"tpw_hist_{i:02d}_tok " * 180),
+                    }
+                )
+            rows.append(
+                {
+                    "role": "user",
+                    "content": "TPWARN_HIST_PROSE_USER: " + ("history prose detail " * 35),
+                }
+            )
+            rows.append(
+                {
+                    "role": "assistant",
+                    "content": "TPWARN_HIST_PROSE_ASST: " + ("history reply detail " * 35),
+                }
+            )
+            rows.append({"role": "user", "content": "TPWARN_CUR_USER: inspect in-turn modules."})
+            for k in range(3):
+                cid = f"toolu_tpw_turn_{k:02d}"
+                rows.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": cid,
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"src/tpwarn/turn_{k:02d}.py"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                rows.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "read_file",
+                        "content": (
+                            f"FILE src/tpwarn/turn_{k:02d}.py exit=0\n"
+                            + (f"tpw_turn_{k:02d}_tok " * (600 if k < 2 else 180))
+                        ),
+                    }
+                )
+
+            inp = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            self.assertLess(raw_tok, eff_budget, "gate:tpw_in_window")
+
+            t2_part = eng._partition_compaction_units(
+                inp,
+                target_budget=eff_budget,
+                manual=True,
+                require_strict_reduction_below=raw_tok,
+                cand_tokens=raw_tok,
+                narrow_current_turn=True,
+            )
+            self.assertIsNotNone(t2_part, "gate:tpw_t2_partition")
+            assert t2_part is not None
+            t2_units, t2_prot, _t2_nonprot = t2_part
+            stubbed_by_ui = {}
+            for u in t2_units:
+                if u.unit_idx not in t2_prot and u.kind == "tool_group":
+                    t_rows, s1_flags = engine._apply_rule_trim_to_tool_unit(
+                        u,
+                        inp,
+                        empty_assistant_prose=False,
+                    )
+                    stubbed_by_ui[u.unit_idx] = engine._apply_deterministic_stub_to_tool_unit(
+                        u,
+                        t_rows,
+                        single_line_trimmed=s1_flags,
+                    )
+                else:
+                    stubbed_by_ui[u.unit_idx] = [copy.deepcopy(inp[idx]) for idx in u.indices]
+
+            hist_tool_uis = [
+                u.unit_idx
+                for u in t2_units
+                if u.unit_idx not in t2_prot and u.kind == "tool_group" and u.priority >= 0
+            ]
+            target_b = selection.count_messages_tokens(
+                [
+                    r
+                    for u in t2_units
+                    if u.unit_idx not in set(hist_tool_uis[:3])
+                    for r in stubbed_by_ui[u.unit_idx]
+                ]
+            )[0]
+            req_tokens = raw_tok + (eng.context_length - target_b)
+
+            aux_calls, fail_aux = _make_failing_aux_llm_stub(RuntimeError("offline"))
+            with (
+                self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=fail_aux),
+            ):
+                out = eng.compress(inp, current_tokens=req_tokens, force=True)
+                stock_calls = stock_spy.call_count
+
+            self.assertEqual(stock_calls, 0, "gate:tpw_stock_zero")
+            self.assertGreaterEqual(len(aux_calls), 1, "gate:tpw_aux_attempted")
+            self.assertIsNot(out, inp, "gate:tpw_committed")
+            self._assert_pairs_intact(out, gate_prefix="tpw")
+            out_ids = [
+                tc["id"]
+                for r in out
+                if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                for tc in r["tool_calls"]
+            ]
+            self.assertEqual(
+                [cid for cid in out_ids if cid.startswith("toolu_tpw_hist_")],
+                ["toolu_tpw_hist_03", "toolu_tpw_hist_04", "toolu_tpw_hist_05"],
+                "gate:tpw_only_oldest_three_history_pairs_dropped",
+            )
+            flat_out = _flatten_rows(out)
+            self.assertIn(prior_marker, flat_out, "gate:tpw_prior_summary_kept")
+            self.assertIn("TPWARN_HIST_PROSE_USER", flat_out, "gate:tpw_prose_kept")
+            warn_messages = [
+                rec.getMessage() for rec in warn_logs.records if rec.levelno >= logging.WARNING
+            ]
+            self.assertEqual(len(warn_messages), 1, "gate:tpw_single_warning")
+            self.assertIn(
+                "Compaction summarizer unavailable (SummarizerUnavailableError)",
+                warn_messages[0],
+                "gate:tpw_cause",
+            )
+            self.assertIn(
+                "falling back to rule-based tool pair drop",
+                warn_messages[0],
+                "gate:tpw_actual_tool_pair_drop_action",
+            )
+            self.assertNotIn(
+                "falling back to mechanical drop",
+                warn_messages[0],
+                "gate:tpw_no_false_mechanical_drop",
+            )
 
 
 if __name__ == "__main__":

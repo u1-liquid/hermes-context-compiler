@@ -13,8 +13,6 @@ SUMMARY_MARKER = "[HCC COMPACTED SUMMARY]"
 DEFAULT_SUMMARY_MAX_TOKENS = 1024
 VALID_SUMMARIZER_BACKENDS = frozenset({"aux", "jev"})
 
-_PERSISTENCE_KEYS = frozenset({"message_uid", "_db_persisted", "_row_id"})
-
 _SUMMARY_SYSTEM_PROMPT = (
     "You are compacting older non-protected conversation turns into concise working memory "
     "for the next reasoning model (not a human report). "

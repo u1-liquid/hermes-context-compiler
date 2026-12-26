@@ -59,6 +59,11 @@ _ERROR_OR_DIFF_RE = re.compile(
     r"|未確認|未解決|未再検証|失敗|不一致|想定→|エラー|警告",
     re.MULTILINE,
 )
+_ERROR_ONLY_RE = re.compile(
+    r"(?:^|\b)(?:FAIL|FAILED|ERROR|Traceback|Exception|AssertionError)"
+    r"|失敗|不一致|想定→|エラー",
+    re.MULTILINE,
+)
 _DIFF_HUNK_HDR_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@")
 _DIFF_FILE_HDR_RE = re.compile(
     r"^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s|"
@@ -2568,6 +2573,27 @@ def _extract_error_lines_for_stub(
     return joined
 
 
+def _item_has_error_signal(item: _ToolItem) -> bool:
+    """Return True when a tool item indicates an actual error/failure (not diff markers alone)."""
+    if item.exit_code is not None and item.exit_code != 0:
+        return True
+    if item.test_run is not None:
+        r = item.test_run
+        if (
+            r.failed_cases
+            or r.missing_cases
+            or r.has_conflict
+            or r.has_unparsed_failure
+            or (r.exit_code is not None and r.exit_code != 0)
+        ):
+            return True
+    return bool(
+        item.has_error_or_diff
+        and not item.is_guidance_read
+        and _ERROR_ONLY_RE.search(item.text)
+    )
+
+
 def _deterministic_tool_stub(item: _ToolItem) -> str:
     """Build a deterministic one-line stub with tool name, key args, status/exit, and error line(s)."""
     tool_name = (item.tool_name or "tool").strip() or "tool"
@@ -2577,9 +2603,7 @@ def _deterministic_tool_stub(item: _ToolItem) -> str:
         compact_v = v if len(v) <= 120 else (v[:117] + "...")
         arg_parts.append(f"{k}={compact_v}")
 
-    is_error = bool(
-        item.has_error_or_diff or (item.exit_code is not None and item.exit_code != 0)
-    )
+    is_error = _item_has_error_signal(item)
     status_part = "status=error" if is_error else "status=ok"
     exit_part = f"exit={item.exit_code}" if item.exit_code is not None else ""
     err_part = ""

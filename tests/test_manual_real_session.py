@@ -1097,7 +1097,7 @@ class TestManualRealSessionCompaction(unittest.TestCase):
             "render_lines": agent_manual_comp.render_compress_result(manual_result),
         }
 
-    def test_d3a_manual_in_window_longer_summary_returns_unchanged_noop(self) -> None:
+    def test_d3a_manual_in_window_longer_summary_falls_back_to_mechanical_drop(self) -> None:
         """Manual in-window /compress with a longer summary falls back to mechanical drop and shrinks strictly (aux 1, stock 0)."""
         import selection
 
@@ -1324,7 +1324,7 @@ class TestManualRealSessionCompaction(unittest.TestCase):
                     db.append_message(session_id, "user", f"FOLLOWUP_USER_{i}: 状況を教えて。")
                     db.append_message(session_id, "assistant", f"FOLLOWUP_ASST_{i}: 継続中です。")
 
-                # Pass 2: valid summary that is NOT shorter -> unchanged, S1 still present.
+                # Pass 2: valid summary that is NOT shorter -> mechanical drop of non-summary rows, S1 still present.
                 aux2, stub2 = _make_aux_llm_stub(
                     "SECOND_SUMMARY_SENTINEL " + ("要約文。" * 500)
                 )
