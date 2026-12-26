@@ -59,6 +59,11 @@ _ERROR_OR_DIFF_RE = re.compile(
     r"|未確認|未解決|未再検証|失敗|不一致|想定→|エラー|警告",
     re.MULTILINE,
 )
+_ERROR_ONLY_RE = re.compile(
+    r"(?:^|\b)(?:FAIL|FAILED|ERROR|Traceback|Exception|AssertionError)"
+    r"|失敗|不一致|想定→|エラー",
+    re.MULTILINE,
+)
 _DIFF_HUNK_HDR_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@")
 _DIFF_FILE_HDR_RE = re.compile(
     r"^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s|"
@@ -2473,6 +2478,149 @@ def _compact_tool_stub(item: _ToolItem, reason: str) -> str:
     if item.kind == "write" and item.path:
         return f"WRITE {item.path}{exit_part}: OK ({reason})"
     return f"{item.tool_name}{exit_part} ({reason})"
+
+
+_TOOL_STUB_KEY_ARG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("path", ("path", "file_path", "file")),
+    ("command", ("command", "cmd")),
+    ("query", ("query", "q", "pattern")),
+    ("target", ("target",)),
+    ("url", ("url",)),
+)
+_TRACEBACK_HEADER_RE = re.compile(
+    r"^Traceback\s*\(most recent call last\):?\s*$",
+    re.IGNORECASE,
+)
+_TRACEBACK_FRAME_RE = re.compile(r'^File\s+"[^"]+",\s+line\s+\d+')
+
+
+def _extract_key_tool_args(item: _ToolItem) -> dict[str, str]:
+    """Extract deterministic key argument strings for a tool item."""
+    key_args: dict[str, str] = {}
+    args = item.args if isinstance(item.args, dict) else {}
+    for canonical_key, aliases in _TOOL_STUB_KEY_ARG_GROUPS:
+        for alias in aliases:
+            raw_val = args.get(alias)
+            if isinstance(raw_val, str) and raw_val.strip():
+                key_args[canonical_key] = " ".join(raw_val.split())
+                break
+    if "path" not in key_args and isinstance(item.path, str) and item.path.strip():
+        key_args["path"] = " ".join(item.path.split())
+    return key_args
+
+
+def _compact_tool_call_arguments(item: _ToolItem, raw_arguments: Any) -> str | None:
+    """Return a strictly shorter valid JSON object holding only key arguments, or None."""
+    if not isinstance(raw_arguments, str) or not raw_arguments:
+        return None
+    args = item.args if isinstance(item.args, dict) else {}
+    kept: dict[str, Any] = {}
+    for _canonical_key, aliases in _TOOL_STUB_KEY_ARG_GROUPS:
+        for alias in aliases:
+            raw_val = args.get(alias)
+            if isinstance(raw_val, str) and raw_val.strip():
+                val = raw_val.strip()
+                if len(val) > 160:
+                    val = val[:157] + "..."
+                kept[alias] = val
+                break
+    if not kept and isinstance(item.path, str) and item.path.strip():
+        kept["path"] = item.path.strip()[:160]
+    if not kept:
+        return None
+    compacted = json.dumps(kept, ensure_ascii=False, sort_keys=True)
+    return compacted if len(compacted) < len(raw_arguments) else None
+
+
+def _extract_error_lines_for_stub(
+    text: str,
+    *,
+    exit_code: int | None = None,
+    max_lines: int = 2,
+    max_chars: int = 200,
+) -> str:
+    """Extract up to max_lines deterministic error line(s) for a one-line tool stub."""
+    lines = [" ".join(ln.split()) for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    specific: list[str] = []
+    fallback: list[str] = []
+    for ln in lines:
+        if _TRACEBACK_HEADER_RE.match(ln) or _TRACEBACK_FRAME_RE.match(ln):
+            fallback.append(ln)
+            continue
+        if (
+            _FAIL_LINE_RE.match(ln)
+            or _ERROR_OR_DIFF_RE.search(ln)
+            or _DIAG_PRIORITY_RE.search(ln)
+        ):
+            specific.append(ln)
+    chosen_pool = specific or fallback
+    if not chosen_pool and exit_code is not None and exit_code != 0:
+        chosen_pool = [lines[-1]]
+    if not chosen_pool:
+        return ""
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for ln in chosen_pool:
+        if ln not in seen:
+            seen.add(ln)
+            dedup.append(ln)
+    selected = dedup if len(dedup) <= max_lines else [dedup[0], dedup[-1]]
+    joined = " | ".join(selected)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3] + "..."
+    return joined
+
+
+def _item_has_error_signal(item: _ToolItem) -> bool:
+    """Return True when a tool item indicates an actual error/failure (not diff markers alone)."""
+    if item.exit_code is not None and item.exit_code != 0:
+        return True
+    if item.test_run is not None:
+        r = item.test_run
+        if (
+            r.failed_cases
+            or r.missing_cases
+            or r.has_conflict
+            or r.has_unparsed_failure
+            or (r.exit_code is not None and r.exit_code != 0)
+        ):
+            return True
+    return bool(
+        item.has_error_or_diff
+        and not item.is_guidance_read
+        and _ERROR_ONLY_RE.search(item.text)
+    )
+
+
+def _deterministic_tool_stub(item: _ToolItem) -> str:
+    """Build a deterministic one-line stub with tool name, key args, status/exit, and error line(s)."""
+    tool_name = (item.tool_name or "tool").strip() or "tool"
+    key_args = _extract_key_tool_args(item)
+    arg_parts: list[str] = []
+    for k, v in key_args.items():
+        compact_v = v if len(v) <= 120 else (v[:117] + "...")
+        arg_parts.append(f"{k}={compact_v}")
+
+    is_error = _item_has_error_signal(item)
+    status_part = "status=error" if is_error else "status=ok"
+    exit_part = f"exit={item.exit_code}" if item.exit_code is not None else ""
+    err_part = ""
+    if is_error:
+        err_excerpt = _extract_error_lines_for_stub(
+            item.text,
+            exit_code=item.exit_code,
+        )
+        if err_excerpt:
+            err_part = f"error={err_excerpt}"
+
+    fields = [f"[tool:{tool_name}]", *arg_parts, status_part]
+    if exit_part:
+        fields.append(exit_part)
+    if err_part:
+        fields.append(err_part)
+    return " ".join(fields)
 
 
 def _extract_error_neighborhood(text: str, *, radius: int = 2) -> str:

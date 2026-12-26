@@ -289,6 +289,38 @@ def _x2_token_cut_clears_host_margin(
     return compiled_tokens * 100 <= input_tokens * _X2_DIRECT_COMMIT_MAX_TOKEN_RATIO_PCT
 
 
+def _clears_host_recovery_progress(
+    input_messages: list[dict[str, Any]],
+    candidate_rows: list[dict[str, Any]],
+    *,
+    input_tokens: int | None,
+    candidate_tokens: int,
+) -> bool:
+    """Return True when candidate_rows makes host-visible recovery progress vs input_messages.
+
+    Satisfied when row count shrinks or when the host-rough token cut is >= 10%
+    (falling back to engine tokens when the host estimator is unavailable).
+    """
+    if len(candidate_rows) < len(input_messages):
+        return True
+    eff_input_tokens = input_tokens
+    if eff_input_tokens is None:
+        try:
+            counted, _ = selection.count_messages_tokens(input_messages)
+            if isinstance(counted, int) and not isinstance(counted, bool) and counted > 0:
+                eff_input_tokens = counted
+        except Exception:
+            eff_input_tokens = None
+    if eff_input_tokens is None or eff_input_tokens <= 0:
+        return False
+    return _x2_token_cut_clears_host_margin(
+        input_messages,
+        candidate_rows,
+        input_tokens=eff_input_tokens,
+        compiled_tokens=candidate_tokens,
+    )
+
+
 def _row_is_summary_row(row: dict[str, Any]) -> bool:
     """Return True when a row's plain text starts with the HCC compacted summary marker."""
     return selection._extract_plain_text(row).lstrip().startswith(summarizer.SUMMARY_MARKER)
@@ -425,6 +457,200 @@ def _strip_opaque_reasoning_for_summarizer(
             cleaned["content"] = kept_parts
         sanitized.append(cleaned)
     return sanitized
+
+
+def _extract_assistant_prose_without_tools(row: Mapping[str, Any]) -> str:
+    """Extract only plain assistant prose from a sanitized row, excluding tool_calls and tool blocks."""
+    content = row.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                if part.get("type") in ("tool_use", "tool_result"):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    chunks.append(text.strip())
+            elif isinstance(part, str) and part.strip():
+                chunks.append(part.strip())
+        return "\n".join(chunks).strip()
+    return ""
+
+
+def _empty_assistant_row_prose(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of an assistant tool-call row with prose emptied and opaque reasoning stripped."""
+    cleaned = _strip_row_opaque_reasoning(row)
+    cleaned["content"] = ""
+    msg_items = cleaned.get("codex_message_items")
+    if isinstance(msg_items, list):
+        updated_items: list[Any] = []
+        for item in msg_items:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "message"
+                and item.get("role", "assistant") == "assistant"
+            ):
+                continue
+            if isinstance(item, dict):
+                updated_items.append({k: copy.deepcopy(v) for k, v in item.items() if k != "id"})
+            else:
+                updated_items.append(copy.deepcopy(item))
+        if updated_items:
+            cleaned["codex_message_items"] = updated_items
+        else:
+            cleaned.pop("codex_message_items", None)
+    return cleaned
+
+
+def _apply_rule_trim_to_tool_unit(
+    unit: Any,
+    candidate: list[dict[str, Any]],
+    *,
+    empty_assistant_prose: bool,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Apply existing Stage 1/2 mechanical trimming rules to one non-protected tool_group unit."""
+    asst_idx = unit.indices[0]
+    asst_row = (
+        _empty_assistant_row_prose(candidate[asst_idx])
+        if empty_assistant_prose
+        else copy.deepcopy(candidate[asst_idx])
+    )
+    row_by_idx: dict[int, dict[str, Any]] = {
+        idx: copy.deepcopy(candidate[idx]) for idx in unit.indices[1:]
+    }
+    single_line_trimmed: set[int] = set()
+
+    for item in unit.tools:
+        trow = row_by_idx.get(item.msg_idx)
+        if trow is None:
+            continue
+        raw_content = trow.get("content")
+        new_content: Any = None
+        is_single_line_trim = False
+
+        # Stage 1 rules (existing mechanical trimming).
+        if item.has_image and not item.has_error_or_diff:
+            if isinstance(raw_content, list):
+                new_content = selection._strip_image_parts(raw_content)
+        elif item.is_duplicate_read:
+            new_content = selection._compact_tool_stub(item, "duplicate read omitted")
+            is_single_line_trim = True
+        elif item.kind == "search" and not item.has_error_or_diff:
+            new_content = selection._compact_tool_stub(item, "old search omitted")
+            is_single_line_trim = True
+        elif item.kind == "command" and item.exit_code == 0 and not item.has_error_or_diff:
+            new_content = selection._compact_tool_stub(item, "verbose success omitted")
+            is_single_line_trim = True
+        elif item.kind == "write" and item.exit_code == 0 and not item.has_error_or_diff:
+            new_content = selection._compact_tool_stub(item, "completed write omitted")
+            is_single_line_trim = True
+        elif item.kind == "test_run" and item.test_run is not None and item.test_run.superseded:
+            new_content = selection._compact_tool_stub(item, "cleared by matching full pass")
+            is_single_line_trim = True
+
+        # Stage 2 rules (non-active reads & error/diff neighborhood tightening).
+        if new_content is None:
+            if item.is_non_active_read:
+                new_content = selection._compact_tool_stub(item, "non-active read omitted")
+                is_single_line_trim = True
+            elif (
+                item.kind != "test_run"
+                and item.has_error_or_diff
+                and not item.is_comparison_read
+            ):
+                trimmed_text = selection._extract_error_neighborhood(item.text, radius=2)
+                if len(trimmed_text) < len(item.text):
+                    new_content = trimmed_text
+
+        if new_content is not None and new_content != raw_content:
+            trial_row = dict(trow)
+            trial_row["content"] = new_content
+            old_tok = selection.count_messages_tokens([trow])[0]
+            new_tok = selection.count_messages_tokens([trial_row])[0]
+            shorter = (
+                new_tok < old_tok
+                or (
+                    new_tok == old_tok
+                    and isinstance(raw_content, str)
+                    and isinstance(new_content, str)
+                    and len(new_content) < len(raw_content)
+                )
+            )
+            if shorter:
+                trow["content"] = new_content
+                if is_single_line_trim:
+                    single_line_trimmed.add(item.msg_idx)
+
+    out_rows = [asst_row] + [row_by_idx[idx] for idx in unit.indices[1:]]
+    return out_rows, single_line_trimmed
+
+
+def _apply_deterministic_stub_to_tool_unit(
+    unit: Any,
+    trimmed_rows: list[dict[str, Any]],
+    *,
+    single_line_trimmed: set[int],
+) -> list[dict[str, Any]]:
+    """Escalate one non-protected tool_group unit from Stage 1/2 trim to deterministic one-line stubs."""
+    asst_row = copy.deepcopy(trimmed_rows[0])
+    row_by_idx: dict[int, dict[str, Any]] = {
+        idx: copy.deepcopy(trimmed_rows[pos])
+        for pos, idx in enumerate(unit.indices[1:], start=1)
+    }
+    item_by_call_id: dict[str, Any] = {item.tool_call_id: item for item in unit.tools}
+
+    for item in unit.tools:
+        if item.msg_idx in single_line_trimmed:
+            continue
+        trow = row_by_idx.get(item.msg_idx)
+        if trow is None:
+            continue
+        stub = selection._deterministic_tool_stub(item)
+        raw_content = trow.get("content")
+        if raw_content == stub:
+            continue
+        trial_row = dict(trow)
+        trial_row["content"] = stub
+        old_tok = selection.count_messages_tokens([trow])[0]
+        new_tok = selection.count_messages_tokens([trial_row])[0]
+        shorter = (
+            new_tok < old_tok
+            or (
+                new_tok == old_tok
+                and isinstance(raw_content, str)
+                and len(stub) < len(raw_content)
+            )
+        )
+        if shorter:
+            trow["content"] = stub
+
+    # Compact oversized tool_calls arguments to a valid JSON object holding only key args.
+    tool_calls = asst_row.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        args_modified = False
+        new_tool_calls: list[Any] = []
+        for tc in tool_calls:
+            tc_copy = copy.deepcopy(tc)
+            if isinstance(tc_copy, dict):
+                cid = tc_copy.get("id")
+                fn = tc_copy.get("function")
+                item = item_by_call_id.get(cid) if isinstance(cid, str) else None
+                if item is not None and isinstance(fn, dict):
+                    compacted_args = selection._compact_tool_call_arguments(
+                        item,
+                        fn.get("arguments"),
+                    )
+                    if compacted_args is not None:
+                        fn["arguments"] = compacted_args
+                        args_modified = True
+            new_tool_calls.append(tc_copy)
+        if args_modified:
+            asst_row = _strip_row_opaque_reasoning(asst_row)
+            asst_row["tool_calls"] = new_tool_calls
+
+    return [asst_row] + [row_by_idx[idx] for idx in unit.indices[1:]]
 
 
 def _strip_in_turn_reasoning_if_compacted(
@@ -1109,30 +1335,52 @@ class Compiler(ContextEngine):
         target_budget: int,
         require_strict_reduction_below: int | None = None,
         original_messages: list[dict[str, Any]] | None = None,
+        pre_dropped: set[int] | None = None,
+        tool_unit_overrides: Mapping[int, list[dict[str, Any]]] | None = None,
+        require_host_progress: bool = False,
+        dropped_out: list[int] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Mechanically drop lowest-priority non-protected non-summary atomic units until budget is met.
 
         Never selects a unit containing an HCC ``SUMMARY_MARKER`` row on any leg.
         """
+        dropped: set[int] = set(pre_dropped) if pre_dropped else set()
         droppable = [
             u
             for u in units
-            if u.unit_idx not in protected_set and not _unit_has_summary_row(u, candidate)
+            if u.unit_idx not in protected_set
+            and u.unit_idx not in dropped
+            and not _unit_has_summary_row(u, candidate)
         ]
         if not droppable:
             return None
 
-        # Compiler priority order: lowest priority (highest number) first, then drop_tier, then oldest.
-        droppable.sort(key=lambda u: (-u.priority, u.drop_tier, u.unit_idx))
-        dropped: set[int] = set()
+        # Drop eligible history tool pairs strictly oldest-first across tool kinds before
+        # history non-tool units (which keep compiler priority) and older in-turn steps.
+        droppable.sort(
+            key=lambda u: (
+                (0, 0, 0, u.unit_idx)
+                if (u.priority >= 0 and u.kind == "tool_group")
+                else (
+                    (1, -u.priority, u.drop_tier, u.unit_idx)
+                    if u.priority >= 0
+                    else (2, -u.priority, u.drop_tier, u.unit_idx)
+                )
+            )
+        )
+        newly_dropped: list[int] = []
         for unit in droppable:
             dropped.add(unit.unit_idx)
-            remaining = [
-                copy.deepcopy(candidate[idx])
-                for u in units
-                if u.unit_idx not in dropped
-                for idx in u.indices
-            ]
+            newly_dropped.append(unit.unit_idx)
+            remaining: list[dict[str, Any]] = []
+            for u in units:
+                if u.unit_idx in dropped:
+                    continue
+                if tool_unit_overrides is not None and u.unit_idx in tool_unit_overrides:
+                    remaining.extend(copy.deepcopy(tool_unit_overrides[u.unit_idx]))
+                else:
+                    for idx in u.indices:
+                        remaining.append(copy.deepcopy(candidate[idx]))
             if not remaining:
                 return None
             if original_messages is not None:
@@ -1143,7 +1391,19 @@ class Compiler(ContextEngine):
                 require_strict_reduction_below is None
                 or rem_tokens < require_strict_reduction_below
             )
-            if fits_budget and fits_strict:
+            fits_host_progress = (
+                not require_host_progress
+                or original_messages is None
+                or _clears_host_recovery_progress(
+                    original_messages,
+                    remaining,
+                    input_tokens=require_strict_reduction_below,
+                    candidate_tokens=rem_tokens,
+                )
+            )
+            if fits_budget and fits_strict and fits_host_progress:
+                if dropped_out is not None:
+                    dropped_out.extend(newly_dropped)
                 return remaining
         return None
 
@@ -1159,6 +1419,7 @@ class Compiler(ContextEngine):
         focus_topic: Optional[str] = None,
         allow_compiled_fallback: bool = False,
         manual: bool = False,
+        require_host_progress: bool = False,
         window_fallback_budget: int | None = None,
         window_fallback_strict_below: int | None = None,
         tier2_fallback_available: bool = False,
@@ -1218,6 +1479,15 @@ class Compiler(ContextEngine):
                     require_strict_reduction_below is None
                     or cand_tokens < require_strict_reduction_below
                 )
+                and (
+                    not require_host_progress
+                    or _clears_host_recovery_progress(
+                        messages,
+                        candidate,
+                        input_tokens=require_strict_reduction_below,
+                        candidate_tokens=cand_tokens,
+                    )
+                )
             ) or compiled_fits_window:
                 prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
                 return _apply_persistence_identity_rule(messages, prepared), True, False
@@ -1245,98 +1515,269 @@ class Compiler(ContextEngine):
                 require_strict_reduction_below is None
                 or cand_tokens < require_strict_reduction_below
             )
-        )
-        fallback_action_label = (
-            "compiled rows committed"
-            if (can_commit_compiled or compiled_fits_window)
-            else "falling back to mechanical drop"
-        )
-
-        backend, config_err = summarizer.resolve_summarizer_backend(self._config_override)
-        summary_text: str | None = None
-        if config_err is not None:
-            logger.warning(
-                "Compaction summarizer configuration error (%s); %s",
-                config_err,
-                fallback_action_label,
+            and (
+                not require_host_progress
+                or _clears_host_recovery_progress(
+                    messages,
+                    candidate,
+                    input_tokens=require_strict_reduction_below,
+                    candidate_tokens=cand_tokens,
+                )
             )
-            self.last_compaction_error = config_err
-        else:
-            try:
-                summary_text = summarizer.summarize_rows(
-                    _strip_opaque_reasoning_for_summarizer(non_protected_rows),
-                    backend=backend,
-                    focus_topic=focus_topic,
+        )
+        # Split non-protected units: tool call/result pairs are reduced rule-based only and
+        # NEVER sent to the auxiliary summarizer; auxiliary summarizes only user/assistant prose
+        # (including assistant text beside tool calls, without call args) and prior summary rows.
+        non_protected_tool_units = [
+            ui for ui in non_protected_indices if units[ui].kind == "tool_group"
+        ]
+        prose_rows_for_aux: list[dict[str, Any]] = []
+        first_prose_unit_idx: int | None = None
+        tool_units_with_prose: set[int] = set()
+        for ui in non_protected_indices:
+            u = units[ui]
+            if u.kind != "tool_group":
+                sanitized_unit_rows = _strip_opaque_reasoning_for_summarizer(
+                    [copy.deepcopy(candidate[idx]) for idx in u.indices]
                 )
-            except summarizer.SummarizerNotImplementedError as exc:
-                logger.warning(
-                    "Compaction summarizer not implemented (%s); %s",
-                    exc,
-                    fallback_action_label,
+                formatted_rows = [
+                    r for r in sanitized_unit_rows if summarizer._format_row_for_summary(r)
+                ]
+                if formatted_rows:
+                    if first_prose_unit_idx is None:
+                        first_prose_unit_idx = ui
+                    prose_rows_for_aux.extend(formatted_rows)
+            else:
+                sanitized_asst = _strip_opaque_reasoning_for_summarizer(
+                    [copy.deepcopy(candidate[u.indices[0]])]
+                )[0]
+                asst_prose = _extract_assistant_prose_without_tools(sanitized_asst)
+                if asst_prose:
+                    if first_prose_unit_idx is None:
+                        first_prose_unit_idx = ui
+                    tool_units_with_prose.add(ui)
+                    prose_rows_for_aux.append({"role": "assistant", "content": asst_prose})
+
+        summary_text: str | None = None
+        summarizer_failure_cause: str | None = None
+        if prose_rows_for_aux:
+            backend, config_err = summarizer.resolve_summarizer_backend(self._config_override)
+            if config_err is not None:
+                summarizer_failure_cause = (
+                    f"Compaction summarizer configuration error ({config_err})"
                 )
-                self.last_compaction_error = str(exc)
-            except Exception as exc:
-                logger.warning(
-                    "Compaction summarizer unavailable (%s); %s",
-                    type(exc).__name__,
-                    fallback_action_label,
+                self.last_compaction_error = config_err
+            else:
+                try:
+                    summary_text = summarizer.summarize_rows(
+                        prose_rows_for_aux,
+                        backend=backend,
+                        focus_topic=focus_topic,
+                    )
+                except summarizer.SummarizerNotImplementedError as exc:
+                    summarizer_failure_cause = f"Compaction summarizer not implemented ({exc})"
+                    self.last_compaction_error = str(exc)
+                except Exception as exc:
+                    summarizer_failure_cause = (
+                        f"Compaction summarizer unavailable ({type(exc).__name__})"
+                    )
+                    self.last_compaction_error = f"summarizer unavailable: {type(exc).__name__}"
+
+        def _assemble_rows(
+            *,
+            summary_row: dict[str, Any] | None,
+            tool_unit_rows: dict[int, list[dict[str, Any]]],
+            dropped_tool_units: set[int],
+        ) -> list[dict[str, Any]]:
+            assembled: list[dict[str, Any]] = []
+            inserted = False
+            for u in units:
+                if u.unit_idx in protected_set:
+                    for idx in u.indices:
+                        assembled.append(copy.deepcopy(candidate[idx]))
+                    continue
+                if (
+                    summary_row is not None
+                    and not inserted
+                    and u.unit_idx == first_prose_unit_idx
+                ):
+                    assembled.append(summary_row)
+                    inserted = True
+                if u.kind == "tool_group":
+                    if u.unit_idx not in dropped_tool_units:
+                        assembled.extend(copy.deepcopy(tool_unit_rows[u.unit_idx]))
+                elif summary_row is None:
+                    for idx in u.indices:
+                        assembled.append(copy.deepcopy(candidate[idx]))
+            if summary_row is not None and not inserted:
+                assembled.append(summary_row)
+            return assembled
+
+        def _escalate_tool_units(
+            *,
+            summary_row: dict[str, Any] | None,
+            check_shorter_than_cand: bool,
+        ) -> tuple[
+            list[dict[str, Any]] | None,
+            list[dict[str, Any]] | None,
+            int | None,
+            tuple[str, int] | None,
+        ]:
+            """Apply rule-based tool reduction (trim -> stub -> oldest-first whole-pair drop)."""
+            empty_prose = summary_row is not None
+            trimmed_map: dict[int, list[dict[str, Any]]] = {}
+            trimmed_flags: dict[int, set[int]] = {}
+            for ui in non_protected_tool_units:
+                t_rows, s1_flags = _apply_rule_trim_to_tool_unit(
+                    units[ui],
+                    candidate,
+                    empty_assistant_prose=empty_prose and (ui in tool_units_with_prose),
                 )
-                self.last_compaction_error = f"summarizer unavailable: {type(exc).__name__}"
+                trimmed_map[ui] = t_rows
+                trimmed_flags[ui] = s1_flags
+
+            best_rows: list[dict[str, Any]] | None = None
+            best_tokens: int | None = None
+            last_rejection: tuple[str, int] | None = None
+
+            def _try_candidate(
+                raw_rows: list[dict[str, Any]],
+            ) -> list[dict[str, Any]] | None:
+                nonlocal best_rows, best_tokens, last_rejection
+                prepared = _strip_in_turn_reasoning_if_compacted(messages, raw_rows)
+                tok, _ = selection.count_messages_tokens(prepared)
+                if best_tokens is None or tok < best_tokens:
+                    best_rows = prepared
+                    best_tokens = tok
+                fits_budget = tok <= target_budget
+                fits_strict = (
+                    require_strict_reduction_below is None
+                    or tok < require_strict_reduction_below
+                )
+                shorter_than_cand = (not check_shorter_than_cand) or (tok < cand_tokens)
+                fits_host_progress = (
+                    not require_host_progress
+                    or _clears_host_recovery_progress(
+                        messages,
+                        prepared,
+                        input_tokens=require_strict_reduction_below,
+                        candidate_tokens=tok,
+                    )
+                )
+                if fits_budget and fits_strict and shorter_than_cand and fits_host_progress:
+                    return prepared
+                failed: list[str] = []
+                if not fits_budget:
+                    failed.append("fits_budget")
+                if not fits_strict:
+                    failed.append("fits_strict")
+                if not shorter_than_cand:
+                    failed.append("shorter_than_candidate")
+                if not fits_host_progress:
+                    failed.append("host_progress")
+                last_rejection = (",".join(failed) or "unknown", tok)
+                return None
+
+            # (a) Stage 1/2 mechanical trimming on non-protected tool units.
+            cand_trim = _assemble_rows(
+                summary_row=summary_row,
+                tool_unit_rows=trimmed_map,
+                dropped_tool_units=set(),
+            )
+            if not (manual and non_protected_tool_units):
+                accepted = _try_candidate(cand_trim)
+                if accepted is not None:
+                    return accepted, best_rows, best_tokens, None
+
+            # For non-manual prose-free passes where compiled candidate already meets target & strict
+            # reduction, prefer the already-trimmed compiled output before escalating to stubs.
+            if (
+                not manual
+                and summary_row is None
+                and not prose_rows_for_aux
+                and can_commit_compiled
+            ):
+                return None, best_rows, best_tokens, last_rejection
+
+            if not non_protected_tool_units:
+                return None, best_rows, best_tokens, last_rejection
+
+            # (b) Deterministic one-line stubs replacing remaining non-protected tool outputs.
+            stubbed_map: dict[int, list[dict[str, Any]]] = {
+                ui: _apply_deterministic_stub_to_tool_unit(
+                    units[ui],
+                    trimmed_map[ui],
+                    single_line_trimmed=trimmed_flags[ui],
+                )
+                for ui in non_protected_tool_units
+            }
+            cand_stub = _assemble_rows(
+                summary_row=summary_row,
+                tool_unit_rows=stubbed_map,
+                dropped_tool_units=set(),
+            )
+            accepted = _try_candidate(cand_stub)
+            if accepted is not None:
+                return accepted, best_rows, best_tokens, None
+
+            # (c) Whole-pair drop oldest-first (never splitting a pair).
+            dropped_tools: set[int] = set()
+            for ui in sorted(non_protected_tool_units):
+                dropped_tools.add(ui)
+                cand_drop = _assemble_rows(
+                    summary_row=summary_row,
+                    tool_unit_rows=stubbed_map,
+                    dropped_tool_units=dropped_tools,
+                )
+                if not cand_drop:
+                    break
+                accepted = _try_candidate(cand_drop)
+                if accepted is not None:
+                    return accepted, best_rows, best_tokens, None
+
+            return None, best_rows, best_tokens, last_rejection
 
         rejection_details: tuple[str, int] | None = None
         summarized_rows: list[dict[str, Any]] | None = None
         sum_tokens: int | None = None
         if summary_text:
             summary_row = summarizer.make_summary_row(summary_text)
-            summarized_rows = []
-            inserted = False
-            for u in units:
-                if u.unit_idx in protected_set:
-                    for idx in u.indices:
-                        summarized_rows.append(copy.deepcopy(candidate[idx]))
-                elif not inserted:
-                    summarized_rows.append(summary_row)
-                    inserted = True
-            if not inserted:
-                summarized_rows.append(summary_row)
-
-            summarized_rows = _strip_in_turn_reasoning_if_compacted(messages, summarized_rows)
-            sum_tokens, _ = selection.count_messages_tokens(summarized_rows)
-            fits_budget = sum_tokens <= target_budget
-            fits_strict = (
-                require_strict_reduction_below is None
-                or sum_tokens < require_strict_reduction_below
+            accepted_rows, summarized_rows, sum_tokens, rejection_details = _escalate_tool_units(
+                summary_row=summary_row,
+                check_shorter_than_cand=allow_compiled_fallback,
             )
-            shorter_than_candidate = (not allow_compiled_fallback) or (sum_tokens < cand_tokens)
-            if fits_budget and fits_strict and shorter_than_candidate:
+            if accepted_rows is not None:
                 self.compression_count += 1
                 self.last_compaction_error = None
-                return _apply_persistence_identity_rule(messages, summarized_rows), True, True
-
-            failed_predicates: list[str] = []
-            if not fits_budget:
-                failed_predicates.append("fits_budget")
-            if not fits_strict:
-                failed_predicates.append("fits_strict")
-            if not shorter_than_candidate:
-                failed_predicates.append("shorter_than_candidate")
-            failed_str = ",".join(failed_predicates) or "unknown"
-            rejection_details = (failed_str, sum_tokens)
-
-        def _record_summary_rejection(next_action: str, *, non_terminal: bool = False) -> None:
-            if rejection_details is None:
-                return
-            failed_str, rej_sum_tokens = rejection_details
-            msg = (
-                f"auxiliary summary rejected (failed={failed_str}); "
-                f"{next_action} "
-                f"(sum_tokens={rej_sum_tokens} target_budget={target_budget} "
-                f"require_strict_reduction_below={require_strict_reduction_below} "
-                f"cand_tokens={cand_tokens} protected_tokens={protected_tokens} "
-                f"non_protected_tokens={non_protected_tokens} "
-                f"protected_units={protected_unit_count} "
-                f"non_protected_units={non_protected_unit_count})"
+                return _apply_persistence_identity_rule(messages, accepted_rows), True, True
+        elif not prose_rows_for_aux:
+            # Prose-free pass: reduce non-protected tool units rule-based only with zero aux calls.
+            accepted_rows, summarized_rows, sum_tokens, _ = _escalate_tool_units(
+                summary_row=None,
+                check_shorter_than_cand=(allow_compiled_fallback and not manual),
             )
+            if accepted_rows is not None:
+                self.compression_count += 1
+                self.last_compaction_error = None
+                return _apply_persistence_identity_rule(messages, accepted_rows), True, False
+
+        def _record_summary_fallback(next_action: str, *, non_terminal: bool = False) -> None:
+            if rejection_details is not None:
+                failed_str, rej_sum_tokens = rejection_details
+                msg = (
+                    f"auxiliary summary rejected (failed={failed_str}); "
+                    f"{next_action} "
+                    f"(sum_tokens={rej_sum_tokens} target_budget={target_budget} "
+                    f"require_strict_reduction_below={require_strict_reduction_below} "
+                    f"cand_tokens={cand_tokens} protected_tokens={protected_tokens} "
+                    f"non_protected_tokens={non_protected_tokens} "
+                    f"protected_units={protected_unit_count} "
+                    f"non_protected_units={non_protected_unit_count})"
+                )
+            elif summarizer_failure_cause is not None:
+                msg = f"{summarizer_failure_cause}; {next_action}"
+            else:
+                return
             if non_terminal:
                 logger.info("%s", msg)
                 return
@@ -1345,17 +1786,18 @@ class Compiler(ContextEngine):
             logger.warning("%s", msg)
 
         # Fallback chain (never stock compaction):
-        # 1. If compiled candidate already fits target_budget and reduced tokens, commit it.
-        if can_commit_compiled:
-            _record_summary_rejection("compiled rows committed")
+        # 1. If compiled candidate already fits target_budget and reduced tokens, commit it
+        # (unless manual mode still has eligible non-protected tool outputs to stub).
+        if can_commit_compiled and not (manual and non_protected_tool_units):
+            _record_summary_fallback("compiled rows committed")
             self.compression_count += 1
             prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
             return _apply_persistence_identity_rule(messages, prepared), True, bool(summary_text)
 
         # 1b. On automatic over-window legs (including large overhead), if no candidate reached target_budget
-        # (< threshold), commit the smallest window-fitting candidate (aux summary or compiled
-        # rows) strictly shorter than the input, never exceeding the window and adding no new
-        # mechanical-drop path.
+        # (< threshold), commit the smallest window-fitting candidate (aux summary / rule-reduced
+        # rows or compiled rows) strictly shorter than the input, never exceeding the window and
+        # adding no new mechanical-drop path.
         if window_fallback_budget is not None and window_fallback_budget > 0:
             aux_fits_window = (
                 summarized_rows is not None
@@ -1368,7 +1810,7 @@ class Compiler(ContextEngine):
             )
             if aux_fits_window and (not compiled_fits_window or sum_tokens < cand_tokens):
                 logger.info(
-                    "auxiliary summary accepted via window fallback "
+                    "compaction candidate accepted via window fallback "
                     "(sum_tokens=%d target_budget=%d window_fallback_budget=%d cand_tokens=%d)",
                     sum_tokens,
                     target_budget,
@@ -1377,27 +1819,103 @@ class Compiler(ContextEngine):
                 )
                 self.compression_count += 1
                 self.last_compaction_error = None
-                return _apply_persistence_identity_rule(messages, summarized_rows), True, True
+                return _apply_persistence_identity_rule(messages, summarized_rows), True, bool(summary_text)
             if compiled_fits_window:
-                _record_summary_rejection("compiled rows committed")
+                _record_summary_fallback("compiled rows committed")
                 self.compression_count += 1
                 prepared = _strip_in_turn_reasoning_if_compacted(messages, candidate)
                 return _apply_persistence_identity_rule(messages, prepared), True, bool(summary_text)
 
-        # 2. On the manual force leg, when the summarizer returned usable text and the candidate
-        # already fits target_budget, never mechanically drop rows on summary rejection; return unchanged.
-        if manual and summary_text and cand_tokens <= target_budget:
-            if tier2_fallback_available and protected_tokens >= target_budget:
-                _record_summary_rejection(
-                    "narrowing in-turn protection",
-                    non_terminal=True,
+        # 2. No-summary fallback: apply rule-based tool trimming and deterministic stubbing
+        # first (without dropping units), then drop non-protected non-summary units in
+        # compiler priority order (older history before older in-turn steps).
+        fallback_stubbed_map: dict[int, list[dict[str, Any]]] | None = None
+        if non_protected_tool_units:
+            fb_trimmed_map: dict[int, list[dict[str, Any]]] = {}
+            fb_trimmed_flags: dict[int, set[int]] = {}
+            for ui in non_protected_tool_units:
+                t_rows, s1_flags = _apply_rule_trim_to_tool_unit(
+                    units[ui],
+                    candidate,
+                    empty_assistant_prose=False,
                 )
-            else:
-                _record_summary_rejection("returning input unchanged")
-            return messages, False, True
+                fb_trimmed_map[ui] = t_rows
+                fb_trimmed_flags[ui] = s1_flags
+            fallback_stubbed_map = {
+                ui: _apply_deterministic_stub_to_tool_unit(
+                    units[ui],
+                    fb_trimmed_map[ui],
+                    single_line_trimmed=fb_trimmed_flags[ui],
+                )
+                for ui in non_protected_tool_units
+            }
 
-        # 3. Mechanical drop (never drops SUMMARY_MARKER units; manual leg reaches this only when
-        # the summarizer is unavailable/failed/jev or when candidate exceeds target_budget).
+            def _accepts_no_summary_candidate(
+                raw_rows: list[dict[str, Any]],
+            ) -> list[dict[str, Any]] | None:
+                prepared = _strip_in_turn_reasoning_if_compacted(messages, raw_rows)
+                tok, _ = selection.count_messages_tokens(prepared)
+                fits_budget = tok <= target_budget
+                fits_strict = (
+                    require_strict_reduction_below is None
+                    or tok < require_strict_reduction_below
+                )
+                fits_host_progress = (
+                    not require_host_progress
+                    or _clears_host_recovery_progress(
+                        messages,
+                        prepared,
+                        input_tokens=require_strict_reduction_below,
+                        candidate_tokens=tok,
+                    )
+                )
+                if fits_budget and fits_strict and fits_host_progress:
+                    return prepared
+                return None
+
+            fb_cand_trim = _assemble_rows(
+                summary_row=None,
+                tool_unit_rows=fb_trimmed_map,
+                dropped_tool_units=set(),
+            )
+            if not manual:
+                accepted_fb_trim = _accepts_no_summary_candidate(fb_cand_trim)
+                if accepted_fb_trim is not None:
+                    trim_label = (
+                        "compiled rows committed"
+                        if (fb_cand_trim == candidate and can_commit_compiled)
+                        else "falling back to rule-based tool trimming"
+                    )
+                    _record_summary_fallback(trim_label)
+                    self.compression_count += 1
+                    return (
+                        _apply_persistence_identity_rule(messages, accepted_fb_trim),
+                        True,
+                        bool(summary_text),
+                    )
+
+            fb_cand_stub = _assemble_rows(
+                summary_row=None,
+                tool_unit_rows=fallback_stubbed_map,
+                dropped_tool_units=set(),
+            )
+            accepted_fb_stub = _accepts_no_summary_candidate(fb_cand_stub)
+            if accepted_fb_stub is not None:
+                if fb_cand_stub == candidate and can_commit_compiled:
+                    stub_label = "compiled rows committed"
+                elif fb_cand_stub == fb_cand_trim:
+                    stub_label = "falling back to rule-based tool trimming"
+                else:
+                    stub_label = "falling back to rule-based tool stubbing"
+                _record_summary_fallback(stub_label)
+                self.compression_count += 1
+                return (
+                    _apply_persistence_identity_rule(messages, accepted_fb_stub),
+                    True,
+                    bool(summary_text),
+                )
+
+        dropped_unit_ids: list[int] = []
         dropped_rows = self._mechanical_drop_to_budget(
             candidate,
             units,
@@ -1405,23 +1923,34 @@ class Compiler(ContextEngine):
             target_budget=target_budget,
             require_strict_reduction_below=require_strict_reduction_below,
             original_messages=messages,
+            tool_unit_overrides=fallback_stubbed_map,
+            require_host_progress=require_host_progress,
+            dropped_out=dropped_unit_ids,
         )
         if dropped_rows is not None:
-            _record_summary_rejection("falling back to mechanical drop")
+            dropped_only_tools = bool(dropped_unit_ids) and all(
+                units[ui].kind == "tool_group" for ui in dropped_unit_ids
+            )
+            drop_label = (
+                "falling back to rule-based tool pair drop"
+                if dropped_only_tools
+                else "falling back to mechanical drop"
+            )
+            _record_summary_fallback(drop_label)
             self.compression_count += 1
             return _apply_persistence_identity_rule(messages, dropped_rows), True, bool(summary_text)
 
-        if rejection_details is not None:
+        if rejection_details is not None or summarizer_failure_cause is not None:
             if tier2_fallback_available:
-                _record_summary_rejection(
+                _record_summary_fallback(
                     "mechanical drop could not fit; narrowing in-turn protection",
                     non_terminal=True,
                 )
             else:
-                _record_summary_rejection(
+                _record_summary_fallback(
                     "mechanical drop could not fit; returning input unchanged"
                 )
-            return messages, False, True
+            return messages, False, bool(summary_text)
 
         if tier2_fallback_available:
             logger.info(
@@ -1457,6 +1986,7 @@ class Compiler(ContextEngine):
         focus_topic: Optional[str] = None,
         allow_compiled_fallback: bool = False,
         manual: bool = False,
+        require_host_progress: bool = False,
         window_fallback_budget: int | None = None,
         window_fallback_strict_below: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -1524,6 +2054,7 @@ class Compiler(ContextEngine):
                 focus_topic=focus_topic,
                 allow_compiled_fallback=allow_compiled_fallback,
                 manual=manual,
+                require_host_progress=require_host_progress,
                 window_fallback_budget=window_fallback_budget,
                 window_fallback_strict_below=window_fallback_strict_below,
             )
@@ -1547,6 +2078,15 @@ class Compiler(ContextEngine):
             and (
                 require_strict_reduction_below is None
                 or cand_tokens < require_strict_reduction_below
+            )
+            and (
+                not require_host_progress
+                or _clears_host_recovery_progress(
+                    messages,
+                    candidate,
+                    input_tokens=require_strict_reduction_below,
+                    candidate_tokens=cand_tokens,
+                )
             )
         ) or (
             allow_compiled_fallback
@@ -1573,18 +2113,12 @@ class Compiler(ContextEngine):
                 focus_topic=focus_topic,
                 allow_compiled_fallback=allow_compiled_fallback,
                 manual=manual,
+                require_host_progress=require_host_progress,
                 window_fallback_budget=window_fallback_budget,
                 window_fallback_strict_below=window_fallback_strict_below,
                 tier2_fallback_available=True,
             )
             if tier1_committed:
-                return tier1_out
-            if (
-                manual
-                and tier1_had_summary
-                and cand_tokens <= target_budget
-                and tier1_prot_tokens < target_budget
-            ):
                 return tier1_out
 
         self.last_compaction_error = None
@@ -1608,6 +2142,7 @@ class Compiler(ContextEngine):
             focus_topic=focus_topic,
             allow_compiled_fallback=allow_compiled_fallback,
             manual=manual,
+            require_host_progress=require_host_progress,
             window_fallback_budget=window_fallback_budget,
             window_fallback_strict_below=window_fallback_strict_below,
         )
@@ -1751,6 +2286,7 @@ class Compiler(ContextEngine):
                     require_strict_reduction_below=input_tokens,
                     focus_topic=focus_topic,
                     allow_compiled_fallback=False,
+                    require_host_progress=True,
                 )
 
             # Manual /compress (force=True) always commits a compiler result even within window.
@@ -1863,6 +2399,7 @@ class Compiler(ContextEngine):
             focus_topic=focus_topic,
             allow_compiled_fallback=False,
             manual=bool(force and not bypass_cooldown),
+            require_host_progress=bool(bypass_cooldown),
             window_fallback_budget=auto_window_fallback,
             window_fallback_strict_below=input_tokens if auto_window_fallback is not None else None,
         )

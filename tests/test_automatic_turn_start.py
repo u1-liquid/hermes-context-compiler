@@ -11210,26 +11210,291 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             )
         return rows, cur_user_idx
 
+    @staticmethod
+    def _make_marked_aux_llm_stub(
+        base_summary_text: str,
+        *,
+        marker_prefix: str,
+    ) -> tuple[list[dict[str, Any]], Any]:
+        aux_calls: list[dict[str, Any]] = []
+
+        def _stub_call_llm(*args: Any, **kwargs: Any) -> Any:
+            marker = f"{marker_prefix}_{len(aux_calls) + 1:02d}"
+            response_text = f"{base_summary_text} [{marker}]"
+            aux_calls.append(
+                {
+                    "args": copy.deepcopy(args),
+                    "task": kwargs.get("task"),
+                    "messages": copy.deepcopy(kwargs.get("messages")),
+                    "max_tokens": kwargs.get("max_tokens"),
+                    "timeout": kwargs.get("timeout"),
+                    "marker": marker,
+                    "response_text": response_text,
+                }
+            )
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(
+                            content=response_text,
+                            reasoning_content=None,
+                        )
+                    )
+                ]
+            )
+
+        return aux_calls, _stub_call_llm
+
     def _assert_codex_inflight_wire_valid(
         self,
         rows_out: list[dict[str, Any]],
         to_responses_fn: Any,
         *,
+        orig_rows: list[dict[str, Any]],
+        orig_turn_start: int,
+        aux_calls: list[dict[str, Any]],
         latest_call_id: str,
         gate_prefix: str,
     ) -> None:
         import selection
 
+        # Derive eligible older in-flight steps strictly from the original fixture.
+        orig_turn_user_text = str(orig_rows[orig_turn_start].get("content", ""))
+        orig_asst_steps: list[tuple[str, dict[str, Any]]] = []
+        orig_prose_by_call_id: dict[str, str] = {}
+        orig_call_pairs_by_call_id: dict[str, list[tuple[str, str]]] = {}
+        orig_name_by_call_id: dict[str, str] = {}
+        orig_other_msg_items_by_call_id: dict[str, list[Any]] = {}
+        for row in orig_rows[orig_turn_start + 1 :]:
+            if row.get("role") != "assistant":
+                continue
+            tcs = row.get("tool_calls")
+            self.assertIsInstance(tcs, list, f"gate:{gate_prefix}_codex_orig_asst_has_tool_calls")
+            assert isinstance(tcs, list)
+            call_pairs: list[tuple[str, str]] = []
+            for tc in tcs:
+                self.assertIsInstance(tc, dict, f"gate:{gate_prefix}_codex_orig_tc_dict")
+                cid = tc.get("id")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                cname = fn.get("name")
+                self.assertIsInstance(cid, str, f"gate:{gate_prefix}_codex_orig_tc_id")
+                self.assertIsInstance(cname, str, f"gate:{gate_prefix}_codex_orig_tc_name")
+                assert isinstance(cid, str) and isinstance(cname, str)
+                call_pairs.append((cid, cname))
+                orig_name_by_call_id[cid] = cname
+            self.assertEqual(len(call_pairs), 1, f"gate:{gate_prefix}_codex_orig_single_call_step")
+            step_call_id = call_pairs[0][0]
+            step_prose = str(row.get("content", ""))
+            self.assertTrue(bool(step_prose.strip()), f"gate:{gate_prefix}_codex_orig_prose_nonempty")
+            orig_other_items: list[Any] = []
+            for item in row.get("codex_message_items") or ():
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "message"
+                    and item.get("role", "assistant") == "assistant"
+                ):
+                    continue
+                if isinstance(item, dict):
+                    orig_other_items.append(
+                        {k: copy.deepcopy(v) for k, v in item.items() if k != "id"}
+                    )
+                else:
+                    orig_other_items.append(copy.deepcopy(item))
+            orig_asst_steps.append((step_call_id, row))
+            orig_prose_by_call_id[step_call_id] = step_prose
+            orig_call_pairs_by_call_id[step_call_id] = call_pairs
+            orig_other_msg_items_by_call_id[step_call_id] = orig_other_items
+
+        self.assertGreaterEqual(len(orig_asst_steps), 2, f"gate:{gate_prefix}_codex_orig_has_older_steps")
+        self.assertEqual(
+            orig_asst_steps[-1][0],
+            latest_call_id,
+            f"gate:{gate_prefix}_codex_orig_latest_call_id_matches",
+        )
+        older_fixture_call_ids = [cid for cid, _ in orig_asst_steps[:-1]]
+
+        # Bind the actual committed summary row to its unique auxiliary request (never a union).
+        aux_markers = [call.get("marker") for call in aux_calls]
+        self.assertEqual(
+            len(aux_markers),
+            len(set(aux_markers)),
+            f"gate:{gate_prefix}_codex_aux_markers_distinct",
+        )
+        summary_rows = [
+            row
+            for row in rows_out
+            if row.get("role") == "assistant"
+            and str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]")
+        ]
+        self.assertEqual(
+            len(summary_rows),
+            1,
+            f"gate:{gate_prefix}_codex_single_committed_summary_row",
+        )
+        committed_summary_text = str(summary_rows[0].get("content", ""))
+        matched_aux_calls = [
+            call
+            for call in aux_calls
+            if isinstance(call.get("marker"), str)
+            and bool(call["marker"])
+            and call["marker"] in committed_summary_text
+            and isinstance(call.get("response_text"), str)
+            and call["response_text"] in committed_summary_text
+        ]
+        self.assertEqual(
+            len(matched_aux_calls),
+            1,
+            f"gate:{gate_prefix}_codex_committed_summary_binds_unique_aux_request",
+        )
+        committed_aux_messages = matched_aux_calls[0].get("messages")
+        self.assertIsInstance(
+            committed_aux_messages,
+            list,
+            f"gate:{gate_prefix}_codex_committed_aux_messages_list",
+        )
+        self.assertTrue(
+            bool(committed_aux_messages),
+            f"gate:{gate_prefix}_codex_committed_aux_messages_nonempty",
+        )
+        committed_aux_flat = _flatten_rows(committed_aux_messages)
+        self.assertNotIn(
+            "enc_inflight_codex_",
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_committed_aux_no_enc",
+        )
+        self.assertNotIn(
+            orig_prose_by_call_id[latest_call_id],
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_latest_prose_not_in_committed_aux",
+        )
+        self.assertNotIn(
+            orig_turn_user_text,
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_turn_user_not_in_committed_aux",
+        )
+
+        # Prove covered older non-protected call IDs against that unique committed request alone.
+        covered_older_call_ids = [
+            cid
+            for cid in older_fixture_call_ids
+            if orig_prose_by_call_id[cid] in committed_aux_flat
+        ]
+        self.assertGreaterEqual(
+            len(covered_older_call_ids),
+            1,
+            f"gate:{gate_prefix}_codex_at_least_one_older_step_covered_by_committed_aux",
+        )
+        self.assertEqual(
+            covered_older_call_ids,
+            older_fixture_call_ids[: len(covered_older_call_ids)],
+            f"gate:{gate_prefix}_codex_covered_older_steps_oldest_first_prefix",
+        )
+        covered_older_set = frozenset(covered_older_call_ids)
+
+        # Globally on rows_out, no assistant message item may have all-blank text parts.
+        for row_i, row in enumerate(rows_out):
+            msg_items = row.get("codex_message_items")
+            if not isinstance(msg_items, list):
+                continue
+            for item_i, item in enumerate(msg_items):
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "message"
+                    and item.get("role", "assistant") == "assistant"
+                ):
+                    item_content = item.get("content")
+                    if isinstance(item_content, list):
+                        text_parts = [
+                            p.get("text")
+                            for p in item_content
+                            if isinstance(p, dict) and isinstance(p.get("text"), str)
+                        ]
+                        self.assertTrue(
+                            any(bool(t.strip()) for t in text_parts),
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_no_blank_asst_message_item",
+                        )
+                    elif isinstance(item_content, str):
+                        self.assertTrue(
+                            bool(item_content.strip()),
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_no_blank_asst_message_str",
+                        )
+                    else:
+                        self.fail(
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_unexpected_asst_message_content"
+                        )
+
         out_turn_start = selection._current_turn_start_index(rows_out)
         self.assertGreaterEqual(out_turn_start, 0, f"gate:{gate_prefix}_codex_turn_start")
         turn_rows = rows_out[out_turn_start:]
         checked_msg_items = 0
+        checked_summarized_emptied = 0
+        seen_latest_preserved = False
         for rel_i, row in enumerate(turn_rows):
             if row.get("role") != "assistant":
                 continue
             if str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]"):
                 continue
+            tcs = row.get("tool_calls")
+            self.assertIsInstance(
+                tcs,
+                list,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_keeps_tool_calls",
+            )
+            assert isinstance(tcs, list)
+            row_call_pairs: list[tuple[str, str]] = []
+            for tc in tcs:
+                self.assertIsInstance(tc, dict, f"gate:{gate_prefix}_codex_turn_row_{rel_i}_tc_dict")
+                cid = tc.get("id")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                cname = fn.get("name")
+                self.assertIn(
+                    cid,
+                    orig_call_pairs_by_call_id,
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_known_call_id",
+                )
+                assert isinstance(cid, str) and isinstance(cname, str)
+                row_call_pairs.append((cid, cname))
+            self.assertEqual(
+                len(row_call_pairs),
+                1,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_single_call",
+            )
+            row_call_id = row_call_pairs[0][0]
+            self.assertEqual(
+                row_call_pairs,
+                orig_call_pairs_by_call_id[row_call_id],
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_call_id_and_name_unchanged",
+            )
             msg_items = row.get("codex_message_items")
+            if row_call_id in covered_older_set:
+                checked_summarized_emptied += 1
+                self.assertEqual(
+                    row.get("content"),
+                    "",
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_prose_empty",
+                )
+                expected_other = orig_other_msg_items_by_call_id[row_call_id]
+                self.assertEqual(
+                    msg_items,
+                    expected_other if expected_other else None,
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_message_items_match_retained_other",
+                )
+                if not expected_other:
+                    self.assertNotIn(
+                        "codex_message_items",
+                        row,
+                        f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_drops_empty_message_items_key",
+                    )
+                continue
+
+            if row_call_id == latest_call_id:
+                seen_latest_preserved = True
+            expected_prose = orig_prose_by_call_id[row_call_id]
+            self.assertEqual(
+                row.get("content"),
+                expected_prose,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_unsummarized_prose_preserved",
+            )
             self.assertIsInstance(
                 msg_items,
                 list,
@@ -11254,13 +11519,22 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 self.assertEqual(
                     item.get("content"),
-                    [{"type": "output_text", "text": row.get("content")}],
+                    [{"type": "output_text", "text": expected_prose}],
                     f"gate:{gate_prefix}_codex_turn_row_{rel_i}_item_{item_i}_content_unchanged",
                 )
+        self.assertTrue(
+            seen_latest_preserved,
+            f"gate:{gate_prefix}_codex_latest_preserved_checked",
+        )
         self.assertGreaterEqual(
             checked_msg_items,
             1,
             f"gate:{gate_prefix}_codex_checked_at_least_one_message_item",
+        )
+        self.assertGreaterEqual(
+            checked_summarized_emptied,
+            1,
+            f"gate:{gate_prefix}_codex_checked_at_least_one_summarized_emptied",
         )
 
         wire_items = to_responses_fn(
@@ -11287,6 +11561,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             [c.get("call_id") for c in fn_calls],
             f"gate:{gate_prefix}_codex_wire_latest_call_present",
         )
+        for c in fn_calls:
+            cid = c.get("call_id")
+            if cid in orig_name_by_call_id:
+                self.assertEqual(
+                    c.get("name"),
+                    orig_name_by_call_id[cid],
+                    f"gate:{gate_prefix}_codex_wire_call_name_unchanged_{cid}",
+                )
         reasoning_items = [
             it for it in wire_items if isinstance(it, dict) and it.get("type") == "reasoning"
         ]
@@ -11302,6 +11584,46 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             current_issuer_model="gpt-5.4",
             replay_encrypted_reasoning=True,
         )
+        for wire_label, items in (("full_wire", wire_items), ("turn_wire", turn_wire_items)):
+            output_texts: list[str] = []
+            for it_i, it in enumerate(items):
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") == "output_text":
+                    txt = it.get("text")
+                    self.assertTrue(
+                        isinstance(txt, str) and bool(txt.strip()),
+                        f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_no_blank_output_text",
+                    )
+                    output_texts.append(txt)
+                    continue
+                if it.get("type") != "message":
+                    continue
+                content = it.get("content")
+                if it.get("role") == "assistant" and isinstance(content, str):
+                    self.assertTrue(
+                        bool(content.strip()),
+                        f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_no_blank_asst_text",
+                    )
+                if isinstance(content, list):
+                    if it.get("role") == "assistant":
+                        self.assertTrue(
+                            bool(content),
+                            f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_asst_content_nonempty",
+                        )
+                    for part_i, part in enumerate(content):
+                        if isinstance(part, dict) and part.get("type") == "output_text":
+                            txt = part.get("text")
+                            self.assertTrue(
+                                isinstance(txt, str) and bool(txt.strip()),
+                                f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_part_{part_i}_no_blank_output_text",
+                            )
+                            output_texts.append(txt)
+            self.assertIn(
+                orig_prose_by_call_id[latest_call_id],
+                output_texts,
+                f"gate:{gate_prefix}_codex_{wire_label}_latest_output_text_present",
+            )
         turn_wire_asst_ids = [
             it.get("id")
             for it in turn_wire_items
@@ -11399,8 +11721,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertGreater(raw_tok, eng.context_length, "gate:inflight_codex_auto_over_window")
 
                 _admit_agent_turn(agent, admission_ts=time.time())
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact summary of earlier Codex in-flight tool steps."
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_AUTO_AUX_ATTEMPT",
                 )
                 raised_timeout = False
                 out_msgs: list[dict[str, Any]] | None = None
@@ -11449,6 +11772,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     out_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_auto",
                 )
@@ -11549,8 +11875,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 if "wrapped_output_cap_budget" in kw_args:
                     kw_args["wrapped_output_cap_budget"] = None
 
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact recovery summary of earlier Codex in-flight tool steps."
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact recovery summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_REC_AUX_ATTEMPT",
                 )
                 with (
                     mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
@@ -11581,6 +11908,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     verdict_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_rec",
                 )
@@ -11635,8 +11965,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
                 raw_tok = selection.count_messages_tokens(live_rows)[0]
                 _admit_agent_turn(agent, admission_ts=time.time())
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact manual summary of earlier Codex in-flight tool steps."
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact manual summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_MANUAL_AUX_ATTEMPT",
                 )
                 req = agent_manual_comp.parse_compress_args("")
                 prev_sid = agent.session_id
@@ -11685,6 +12016,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     after_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_manual",
                 )
@@ -12129,8 +12463,10 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 _install_candidate_plugin(home_dir)
                 hermes_src = _require_isolated_offline_host_env()
                 from agent import auxiliary_client as agent_auxiliary_client
+                from agent import model_metadata as agent_model_metadata
 
                 _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
                 _write_config(
                     home_dir,
                     (
@@ -12216,13 +12552,24 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:latest_step_{label}_stock_zero")
                 if expect_commit:
                     self.assertIsNot(out, inp, f"gate:latest_step_{label}_committed")
-                    self.assertLess(len(out), len(inp), f"gate:latest_step_{label}_fewer_rows")
                     out_tok = selection.count_messages_tokens(out)[0]
+                    self.assertLess(out_tok, raw_tok, f"gate:latest_step_{label}_fewer_tokens")
                     self.assertLessEqual(
                         out_tok,
                         eng.threshold_tokens,
                         f"gate:latest_step_{label}_fits_target",
                     )
+                    if leg == "recovery":
+                        host_in = agent_model_metadata.estimate_messages_tokens_rough(frozen)
+                        host_out = agent_model_metadata.estimate_messages_tokens_rough(out)
+                        self.assertTrue(
+                            len(out) < len(frozen) or host_out * 100 <= host_in * 90,
+                            f"gate:latest_step_{label}_recovery_host_progress_margin",
+                        )
+                        self.assertTrue(
+                            len(out) < len(frozen) or host_out < host_in * 0.95,
+                            f"gate:latest_step_{label}_recovery_host_progress_floor",
+                        )
                     self.assertGreaterEqual(len(aux_calls), 1, f"gate:latest_step_{label}_aux_called")
                     self.assertEqual(
                         out[0].get("role"),
@@ -12558,9 +12905,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 hermes_src = _require_isolated_offline_host_env()
                 from agent import anthropic_message_convert as agent_anth_conv
                 from agent import auxiliary_client as agent_auxiliary_client
+                from agent import model_metadata as agent_model_metadata
 
                 _assert_hermes_module_identity(agent_anth_conv, hermes_src)
                 _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
                 _write_config(
                     home_dir,
                     (
@@ -12604,24 +12953,114 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:short_loop_{leg}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:short_loop_{leg}_aux_once")
                 self.assertIsNot(out, inp, f"gate:short_loop_{leg}_committed")
-                self.assertLess(len(out), len(inp), f"gate:short_loop_{leg}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:short_loop_{leg}_fewer_tokens")
                 self.assertLessEqual(
                     out_tok,
                     eng.threshold_tokens,
                     f"gate:short_loop_{leg}_fits_target",
                 )
+                if leg == "recovery":
+                    host_in = agent_model_metadata.estimate_messages_tokens_rough(rows)
+                    host_out = agent_model_metadata.estimate_messages_tokens_rough(out)
+                    self.assertTrue(
+                        len(out) < len(rows) or host_out * 100 <= host_in * 90,
+                        f"gate:short_loop_{leg}_recovery_host_progress_margin",
+                    )
+                    self.assertTrue(
+                        len(out) < len(rows) or host_out < host_in * 0.95,
+                        f"gate:short_loop_{leg}_recovery_host_progress_floor",
+                    )
                 flat_out = _flatten_rows(out)
                 self.assertIn(
                     "[HCC COMPACTED SUMMARY]",
                     flat_out,
                     f"gate:short_loop_{leg}_summary_present",
                 )
-                self.assertNotIn(
-                    "SHORT_LOOP_MARKER_00",
-                    flat_out,
-                    f"gate:short_loop_{leg}_oldest_step_summarized",
+                input_loop_tools = [
+                    r
+                    for r in rows
+                    if r.get("role") == "tool"
+                    and str(r.get("tool_call_id", "")).startswith("toolu_short_loop_")
+                ]
+                for aux_idx, aux_call in enumerate(aux_calls):
+                    aux_flat = _flatten_rows(aux_call["messages"])
+                    self.assertNotIn(
+                        "SHORT_LOOP_MARKER_00",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_step0_marker",
+                    )
+                    self.assertNotIn(
+                        "toolu_short_loop_",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_call_id",
+                    )
+                    self.assertNotIn(
+                        "[tool",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_header",
+                    )
+                    self.assertNotIn(
+                        "tool_calls=",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_calls",
+                    )
+                    for t_idx, trow in enumerate(input_loop_tools):
+                        tcontent = str(trow.get("content", "")).strip()
+                        if tcontent:
+                            self.assertNotIn(
+                                tcontent,
+                                aux_flat,
+                                f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_output_{t_idx}",
+                            )
+                step0_in_tool = next(
+                    r
+                    for r in rows
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
                 )
+                step0_tools = [
+                    r
+                    for r in out
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
+                ]
+                step0_calls = [
+                    r
+                    for r in out
+                    if r.get("role") == "assistant"
+                    and any(
+                        isinstance(tc, dict) and tc.get("id") == "toolu_short_loop_00"
+                        for tc in (r.get("tool_calls") or [])
+                    )
+                ]
+                if step0_tools:
+                    self.assertEqual(
+                        len(step0_tools),
+                        1,
+                        f"gate:short_loop_{leg}_step0_single_tool_row",
+                    )
+                    self.assertEqual(
+                        len(step0_calls),
+                        1,
+                        f"gate:short_loop_{leg}_step0_pair_present",
+                    )
+                    step0_out_content = str(step0_tools[0].get("content", ""))
+                    step0_in_content = str(step0_in_tool.get("content", ""))
+                    is_byte_identical = step0_tools[0] == step0_in_tool
+                    is_single_line_reduced = (
+                        bool(step0_out_content.strip())
+                        and "\n" not in step0_out_content
+                        and len(step0_out_content) < len(step0_in_content)
+                    )
+                    self.assertTrue(
+                        is_byte_identical or is_single_line_reduced,
+                        f"gate:short_loop_{leg}_step0_intact_or_single_line_stub",
+                    )
+                else:
+                    self.assertEqual(
+                        len(step0_calls),
+                        0,
+                        f"gate:short_loop_{leg}_step0_pair_dropped_together",
+                    )
                 self.assertEqual(
                     out[-2].get("tool_calls"),
                     rows[-2]["tool_calls"],
@@ -13000,8 +13439,8 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             "gate:inflight_strip_keeps_tool_nonreasoning_blocks",
         )
 
-    def test_inflight_manual_noop_moderate_summary_stays_unchanged_and_warns(self) -> None:
-        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, compression returns the input unchanged without narrowing the in-flight turn, logs a WARNING containing 'returning input unchanged', and records the rejection in last_compaction_error."""
+    def test_inflight_manual_moderate_summary_falls_back_to_mechanical_drop_and_warns(self) -> None:
+        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, tier 1 falls back to mechanical drop of those older history rows without narrowing the in-flight turn, logs a WARNING naming 'falling back to mechanical drop', and records the rejection in last_compaction_error."""
         import selection
 
         rows: list[dict[str, Any]] = []
@@ -13075,17 +13514,20 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 stock_calls = stock_spy.call_count
 
             self.assertEqual(stock_calls, 0, "gate:manual_noop_mod_sum_stock_zero")
-            self.assertIs(out, inp, "gate:manual_noop_mod_sum_returns_same_list")
-            self.assertEqual(out, frozen, "gate:manual_noop_mod_sum_content_unchanged")
+            self.assertIsNot(out, inp, "gate:manual_noop_mod_sum_commits_drop")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:manual_noop_mod_sum_fewer_tokens")
             self.assertEqual(len(aux_calls), 1, "gate:manual_noop_mod_sum_aux_once")
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:manual_noop_mod_sum_turn_start")
             self.assertEqual(
-                out[cur_user_idx:],
+                out[out_turn_start:],
                 frozen[cur_user_idx:],
                 "gate:manual_noop_mod_sum_turn_byte_identical",
             )
             self.assertTrue(
-                any("returning input unchanged" in rec for rec in warn_logs.output),
-                "gate:manual_noop_mod_sum_warns_returning_unchanged",
+                any("falling back to mechanical drop" in rec for rec in warn_logs.output),
+                "gate:manual_noop_mod_sum_warns_mechanical_drop",
             )
             self.assertIsNotNone(
                 eng.last_compaction_error,
@@ -13097,13 +13539,13 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 "gate:manual_noop_mod_sum_last_error_names_rejection",
             )
             self.assertIn(
-                "returning input unchanged",
+                "falling back to mechanical drop",
                 str(eng.last_compaction_error),
-                "gate:manual_noop_mod_sum_last_error_names_unchanged",
+                "gate:manual_noop_mod_sum_last_error_names_mechanical_drop",
             )
 
     def test_inflight_turn_only_in_window_manual_narrows_turn(self) -> None:
-        """On the manual leg for an in-window session containing only the in-flight turn, compaction narrows in-turn protection to commit a strictly shorter result: summarizing older steps when the auxiliary summarizer succeeds or dropping at least one older step when it fails, while keeping the turn user row and latest step intact and removing reasoning from every surviving turn row."""
+        """On the manual leg for an in-window session containing only the in-flight turn, compaction narrows in-turn protection to commit a strictly shorter result: summarizing older steps' prose alongside rule-based tool reduction when the auxiliary summarizer succeeds, or reducing older steps by rules (stubbing or oldest-first pair drop) when it fails, while keeping the turn user row and latest step intact and removing reasoning from every surviving turn row."""
         import selection
 
         rows: list[dict[str, Any]] = [
@@ -13179,7 +13621,6 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:turn_only_manual_{mode}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:turn_only_manual_{mode}_aux_once")
                 self.assertIsNot(out, inp, f"gate:turn_only_manual_{mode}_committed")
-                self.assertLess(len(out), len(inp), f"gate:turn_only_manual_{mode}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
                 self.assertLess(out_tok, raw_tok, f"gate:turn_only_manual_{mode}_fewer_tokens")
                 self.assertLessEqual(
@@ -13190,16 +13631,25 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
 
                 flat_out = _flatten_rows(out)
                 self.assertNotIn(
-                    "OLDER_STEP_00",
-                    flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_step_removed",
-                )
-                self.assertNotIn(
                     "step_00_detail",
                     flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_tool_removed",
+                    f"gate:turn_only_manual_{mode}_oldest_tool_reduced",
                 )
+                step0_tools = [
+                    r for r in out if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_older_step_00"
+                ]
+                if step0_tools:
+                    self.assertIn(
+                        "read_file",
+                        str(step0_tools[0].get("content", "")),
+                        f"gate:turn_only_manual_{mode}_oldest_tool_stubbed",
+                    )
                 if summary_text is not None:
+                    self.assertNotIn(
+                        "OLDER_STEP_00",
+                        flat_out,
+                        f"gate:turn_only_manual_{mode}_oldest_step_prose_summarized",
+                    )
                     self.assertIn(
                         "[HCC COMPACTED SUMMARY]",
                         flat_out,
