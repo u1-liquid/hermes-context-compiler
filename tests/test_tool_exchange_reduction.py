@@ -8,6 +8,7 @@ tier-2 narrowing using offline synthetic fixtures and stubbed auxiliary calls.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -305,12 +306,15 @@ class TestToolExchangeReduction(unittest.TestCase):
             ),
             (
                 "terminal",
-                {"command": "pytest -q tests/test_tokens_ARG_SENTINEL_CMD.py"},
+                {"command": "echo check_tokens_ARG_SENTINEL_CMD"},
                 "ARG_SENTINEL_CMD",
                 "OUT_SENTINEL_TERM_OK",
-                lambda lines, tag: (
-                    "exit_code=0\n"
-                    + "".join(f"ok step {k}: {tag}_line_{k}\n" for k in range(lines))
+                lambda lines, tag: json.dumps(
+                    {
+                        "output": "".join(f"ok step {k}: {tag}_line_{k}\n" for k in range(lines)),
+                        "exit_code": 0,
+                        "error": None,
+                    }
                 ),
             ),
             (
@@ -324,17 +328,22 @@ class TestToolExchangeReduction(unittest.TestCase):
                 ),
             ),
             (
-                "write_file",
+                "patch",
                 {
                     "path": "src/auth/notes_ARG_SENTINEL_WRITE.txt",
                     "content": "ARG_SENTINEL_WRITE_BODY\n" * 6,
                 },
                 "ARG_SENTINEL_WRITE",
                 "OUT_SENTINEL_WRITE",
-                lambda lines, tag: (
-                    "exit_code=0\n"
-                    f"wrote src/auth/notes_ARG_SENTINEL_WRITE.txt ({tag})\n"
-                    + "".join(f"write_log_{k}: {tag}\n" for k in range(max(4, lines // 2)))
+                lambda lines, tag: json.dumps(
+                    {
+                        "success": True,
+                        "error": None,
+                        "diff": (
+                            f"wrote src/auth/notes_ARG_SENTINEL_WRITE.txt ({tag})\n"
+                            + "".join(f"write_log_{k}: {tag}\n" for k in range(max(4, lines // 2)))
+                        ),
+                    }
                 ),
             ),
             (
@@ -361,7 +370,7 @@ class TestToolExchangeReduction(unittest.TestCase):
 
         for idx, (tname, targs, arg_s, out_s, body_fn) in enumerate(tool_specs):
             sentinels.extend([arg_s, out_s])
-            if tname == "write_file":
+            if tname in ("write_file", "patch"):
                 sentinels.append("ARG_SENTINEL_WRITE_BODY")
             rows.append(
                 {
@@ -395,7 +404,7 @@ class TestToolExchangeReduction(unittest.TestCase):
             eff_lines = (
                 trimmable_tool_lines
                 if trimmable_tool_lines is not None
-                and tname in ("terminal", "search_files", "write_file")
+                and tname in ("terminal", "search_files", "write_file", "patch")
                 else tool_output_lines
             )
             rows.append(
@@ -436,9 +445,14 @@ class TestToolExchangeReduction(unittest.TestCase):
         *,
         prose_repeats: int,
         tool_output_lines: int,
+        user_prose_repeats: int | None = None,
+        asst0_prose_repeats: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         """Build an over-window mixed session with a passing test_run unit that survives compilation."""
         import summarizer
+
+        u_rep = prose_repeats if user_prose_repeats is None else user_prose_repeats
+        a0_rep = prose_repeats if asst0_prose_repeats is None else asst0_prose_repeats
 
         surviving_sentinels = [
             "ARG_SENTINEL_TESTRUN",
@@ -484,7 +498,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                     "role": "user",
                     "content": (
                         "MIXED_USER_PROSE_00: review finding 00 "
-                        + ("user_audit_detail_00 " * prose_repeats)
+                        + ("user_audit_detail_00 " * u_rep)
                     ),
                 },
                 {
@@ -526,7 +540,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                     "role": "assistant",
                     "content": (
                         "MIXED_ASST_PROSE_00: recorded test run observation 00 "
-                        + ("asst_prose_detail_00 " * prose_repeats)
+                        + ("asst_prose_detail_00 " * a0_rep)
                     ),
                 },
             ]
@@ -592,14 +606,14 @@ class TestToolExchangeReduction(unittest.TestCase):
 
         for offset, (tname, targs, arg_s, out_s, body_fn) in enumerate(tool_specs, start=1):
             sentinels.extend([arg_s, out_s])
-            if tname == "write_file":
+            if tname in ("write_file", "patch"):
                 sentinels.append("ARG_SENTINEL_WRITE_BODY")
             rows.append(
                 {
                     "role": "user",
                     "content": (
                         f"MIXED_USER_PROSE_{offset:02d}: review finding {offset:02d} "
-                        + (f"user_audit_detail_{offset:02d} " * prose_repeats)
+                        + (f"user_audit_detail_{offset:02d} " * u_rep)
                     ),
                 }
             )
@@ -887,17 +901,14 @@ class TestToolExchangeReduction(unittest.TestCase):
                 surviving_tool_sentinels: list[str] = []
                 if shape == "mixed":
                     if not force_flag:
-                        user_goal = max(eng.context_length, eff_budget) + 4000
                         prose_rep = self._repeat_count_for_token_goal(
-                            lambda rep: [
-                                r
-                                for r in self._build_mixed_over_window_session(
-                                    prose_repeats=rep,
-                                    tool_output_lines=p2,
-                                )[0]
-                                if r.get("role") == "user"
-                            ],
-                            user_goal,
+                            lambda rep: self._build_mixed_over_window_session(
+                                prose_repeats=rep,
+                                tool_output_lines=p2,
+                                user_prose_repeats=10,
+                                asst0_prose_repeats=10,
+                            )[0],
+                            max(eng.context_length, eff_budget) + 4000,
                             lo=100,
                             hi=20000,
                         )
@@ -905,6 +916,8 @@ class TestToolExchangeReduction(unittest.TestCase):
                             self._build_mixed_over_window_session(
                                 prose_repeats=prose_rep,
                                 tool_output_lines=p2,
+                                user_prose_repeats=10,
+                                asst0_prose_repeats=10,
                             )
                         )
                     else:
@@ -999,6 +1012,67 @@ class TestToolExchangeReduction(unittest.TestCase):
                 )
                 self._assert_pairs_intact(out, gate_prefix=f"t1_{label}")
 
+        # Explicit D1 safe-stop control: when protected user rows alone exceed context_length,
+        # compaction fails closed without dropping protected user rows or leaking tool data to aux.
+        home_floor = self.root / "hermes_home_t1_user_floor"
+        with (
+            self.subTest(leg="automatic_over_window_protected_user_floor_safe_stop"),
+            mock.patch.dict(os.environ, self._isolated_env(home_floor)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "t1_user_floor",
+                context_length=64000,
+                compression_enabled=True,
+            )
+            user_goal = max(eng.context_length, eff_budget) + 4000
+            prose_rep = self._repeat_count_for_token_goal(
+                lambda rep: [
+                    r
+                    for r in self._build_mixed_over_window_session(
+                        prose_repeats=rep,
+                        tool_output_lines=40,
+                    )[0]
+                    if r.get("role") == "user"
+                ],
+                user_goal,
+                lo=100,
+                hi=20000,
+            )
+            rows, sentinels, _ = self._build_mixed_over_window_session(
+                prose_repeats=prose_rep,
+                tool_output_lines=40,
+            )
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            user_only_tok = selection.count_messages_tokens(
+                [r for r in inp if r.get("role") == "user"]
+            )[0]
+            self.assertGreater(
+                user_only_tok,
+                eng.context_length,
+                "gate:t1_user_floor_exceeds_window",
+            )
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            aux_calls, stub_aux = _make_aux_llm_stub("Compact prose summary for user floor.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok + 200, force=False)
+                stock_calls = stock_spy.call_count
+            self.assertEqual(stock_calls, 0, "gate:t1_user_floor_stock_zero")
+            self.assertIs(out, inp, "gate:t1_user_floor_safe_stop")
+            self.assertEqual(out, frozen, "gate:t1_user_floor_unchanged")
+            self._assert_no_tool_material_in_aux(
+                aux_calls,
+                forbidden_sentinels=sentinels,
+                gate_prefix="t1_user_floor",
+            )
+
     def test_t2_prose_free_tool_heavy_session_reduces_rule_based_with_zero_aux(self) -> None:
         """Verify prose-free tool-heavy sessions compact with zero aux calls across automatic over-window and manual legs, escalating strictly trim -> deterministic stub -> oldest-first whole-pair drop."""
         import selection
@@ -1072,8 +1146,15 @@ class TestToolExchangeReduction(unittest.TestCase):
                             "role": "tool",
                             "tool_call_id": "call_trim_cmd",
                             "name": "terminal",
-                            "content": "exit_code=0\n"
-                            + "".join(f"build ok verbose line {k}\n" for k in range(n_lines)),
+                            "content": json.dumps(
+                                {
+                                    "output": "".join(
+                                        f"build ok verbose line {k}\n" for k in range(n_lines)
+                                    ),
+                                    "exit_code": 0,
+                                    "error": None,
+                                }
+                            ),
                         },
                         {
                             "role": "assistant",
@@ -1106,7 +1187,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                                     "id": "call_trim_write",
                                     "type": "function",
                                     "function": {
-                                        "name": "write_file",
+                                        "name": "patch",
                                         "arguments": '{"path": "src/auth/out.txt"}',
                                     },
                                 }
@@ -1115,9 +1196,16 @@ class TestToolExchangeReduction(unittest.TestCase):
                         {
                             "role": "tool",
                             "tool_call_id": "call_trim_write",
-                            "name": "write_file",
-                            "content": "exit_code=0\n"
-                            + "".join(f"wrote byte block {k}\n" for k in range(n_lines)),
+                            "name": "patch",
+                            "content": json.dumps(
+                                {
+                                    "success": True,
+                                    "error": None,
+                                    "diff": "".join(
+                                        f"wrote byte block {k}\n" for k in range(n_lines)
+                                    ),
+                                }
+                            ),
                         },
                         {
                             "role": "assistant",
@@ -1245,15 +1333,21 @@ class TestToolExchangeReduction(unittest.TestCase):
                     f"gate:t2_{leg_label}_zero_pairs_dropped",
                 )
                 out_flat = _flatten_rows(out)
-                self.assertNotIn(
-                    "[tool:",
-                    out_flat,
-                    f"gate:t2_{leg_label}_no_deterministic_stubs_when_trim_suffices",
-                )
+                tool_by_id_trim = {
+                    r["tool_call_id"]: r.get("content")
+                    for r in out
+                    if r.get("role") == "tool"
+                }
+                if not force_flag:
+                    self.assertIn(
+                        "DUP_LINE_0",
+                        str(tool_by_id_trim["call_trim_dup_2"]),
+                        f"gate:t2_{leg_label}_no_deterministic_stubs_when_trim_suffices",
+                    )
                 self.assertIn("duplicate read omitted", out_flat, f"gate:t2_{leg_label}_dup_trimmed")
-                self.assertIn("verbose success omitted", out_flat, f"gate:t2_{leg_label}_cmd_trimmed")
+                self.assertIn("verbose output omitted", out_flat, f"gate:t2_{leg_label}_cmd_trimmed")
                 self.assertIn("old search omitted", out_flat, f"gate:t2_{leg_label}_search_trimmed")
-                self.assertIn("completed write omitted", out_flat, f"gate:t2_{leg_label}_write_trimmed")
+                self.assertIn("patch output omitted", out_flat, f"gate:t2_{leg_label}_write_trimmed")
                 self.assertIn("[spent image omitted]", out_flat, f"gate:t2_{leg_label}_img_trimmed")
 
         # Sub-case 2: deterministic stubs alone suffice (zero drops, zero aux, carries tool name/args/status/exit/error line).
@@ -1293,14 +1387,18 @@ class TestToolExchangeReduction(unittest.TestCase):
                         if i == 1:
                             tname = "terminal"
                             targs = {"command": "pytest tests/test_core_expiry.py"}
-                            # Keep <=10 lines so Stage-2 neighborhood extractor returns unchanged and Stage (b) stub runs.
-                            tcontent = (
-                                "exit_code=1\n"
-                                "Traceback (most recent call last):\n"
-                                '  File "src/core/expiry.py", line 88, in verify_clock\n'
-                                "    raise RuntimeError('token_clock_skew_detected')\n"
-                                "RuntimeError: token_clock_skew_detected\n"
-                                + ("detail_context_line " * n_words)
+                            tcontent = json.dumps(
+                                {
+                                    "output": (
+                                        "Traceback (most recent call last):\n"
+                                        '  File "src/core/expiry.py", line 88, in verify_clock\n'
+                                        "    raise RuntimeError('token_clock_skew_detected')\n"
+                                        "RuntimeError: token_clock_skew_detected\n"
+                                        + ("detail_context_line " * n_words)
+                                    ),
+                                    "exit_code": 1,
+                                    "error": None,
+                                }
                             )
                         elif i == 7:
                             tname = "read_file"
@@ -1416,23 +1514,21 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self.assertNotIn("\n", read_stub, f"gate:t2_{leg_label}_read_stub_one_line")
                 self.assertIn("read_file", read_stub, f"gate:t2_{leg_label}_read_stub_tool_name")
                 self.assertIn("src/core/mod_0.py", read_stub, f"gate:t2_{leg_label}_read_stub_path")
-                self.assertIn("exit=0", read_stub, f"gate:t2_{leg_label}_read_stub_exit")
-                self.assertIn("status=ok", read_stub, f"gate:t2_{leg_label}_read_stub_status")
+                self.assertIn("status=unknown", read_stub, f"gate:t2_{leg_label}_read_stub_status")
+                self.assertNotIn("exit=0", read_stub, f"gate:t2_{leg_label}_read_stub_no_inferred_exit")
+                self.assertNotIn("status=ok", read_stub, f"gate:t2_{leg_label}_read_stub_no_inferred_ok")
 
-                err_stub = tool_by_id["call_stub_01"]
-                self.assertNotIn("\n", err_stub, f"gate:t2_{leg_label}_err_stub_one_line")
-                self.assertIn("terminal", err_stub, f"gate:t2_{leg_label}_err_stub_tool_name")
-                self.assertIn(
-                    "pytest tests/test_core_expiry.py",
-                    err_stub,
-                    f"gate:t2_{leg_label}_err_stub_cmd",
+                # Unresolved failing test_run is hard-protected before tier-2 narrowing (R2-P).
+                err_out = tool_by_id["call_stub_01"]
+                self.assertEqual(
+                    err_out,
+                    frozen[4]["content"],
+                    f"gate:t2_{leg_label}_unresolved_test_run_protected_intact",
                 )
-                self.assertIn("exit=1", err_stub, f"gate:t2_{leg_label}_err_stub_exit")
-                self.assertIn("status=error", err_stub, f"gate:t2_{leg_label}_err_stub_status")
                 self.assertIn(
                     "RuntimeError: token_clock_skew_detected",
-                    err_stub,
-                    f"gate:t2_{leg_label}_err_stub_error_line",
+                    err_out,
+                    f"gate:t2_{leg_label}_err_protected_error_line",
                 )
 
                 self.assertEqual(
@@ -1603,7 +1699,8 @@ class TestToolExchangeReduction(unittest.TestCase):
                     stub_text = tool_by_id[cid]
                     self.assertNotIn("\n", stub_text, f"gate:t2_{leg_label}_{cid}_one_line_stub")
                     self.assertIn("read_file", stub_text, f"gate:t2_{leg_label}_{cid}_tool_name")
-                    self.assertIn("exit=0", stub_text, f"gate:t2_{leg_label}_{cid}_exit")
+                    self.assertIn("status=unknown", stub_text, f"gate:t2_{leg_label}_{cid}_status")
+                    self.assertNotIn("exit=0", stub_text, f"gate:t2_{leg_label}_{cid}_no_inferred_exit")
 
     def test_t3_manual_fitting_single_turn_session_shrinks_and_strips_reasoning(self) -> None:
         """T3: manual /compress on a fitting single-turn tool loop shrinks strictly, keeps user request byte-identical and latest step intact, preserves pairs, and strips reasoning across Anthropic-signed and Codex-encrypted shapes."""
@@ -1986,10 +2083,10 @@ class TestToolExchangeReduction(unittest.TestCase):
                     context_length=64000,
                     compression_enabled=not force_flag,
                 )
-                eng.protect_first_n = 3
+                eng.protect_first_n = 2
                 eng.protect_last_n = 2
                 if eng._stock is not None:
-                    eng._stock.protect_first_n = 3
+                    eng._stock.protect_first_n = 2
                     eng._stock.protect_last_n = 2
 
                 if force_flag:
@@ -2074,9 +2171,11 @@ class TestToolExchangeReduction(unittest.TestCase):
                 self.assertEqual(len(aux_calls), 1, f"gate:t4_{leg_label}_aux_once")
                 aux_flat = _flatten_rows(aux_calls[0]["messages"])
 
-                # Aux MUST receive user prose, assistant prose, assistant text beside tool calls, and prior summary.
+                # Aux receives eligible assistant prose (including text beside tool calls and
+                # out-of-head prior summary) while D1 keeps user rows verbatim outside aux.
                 self.assertIn("PRIOR_SUMMARY_PROSE_MARKER", aux_flat, f"gate:t4_{leg_label}_aux_has_prior_summary")
-                self.assertIn("MIXED_USER_PROSE_00", aux_flat, f"gate:t4_{leg_label}_aux_has_user_prose")
+                self.assertNotIn("MIXED_USER_PROSE_00", aux_flat, f"gate:t4_{leg_label}_user_verbatim_not_in_aux")
+                self.assertIn("MIXED_USER_PROSE_00", _flatten_rows(out), f"gate:t4_{leg_label}_user_preserved_verbatim")
                 self.assertIn("MIXED_ASST_BESIDE_TOOL_00", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_beside_tool")
                 self.assertIn("MIXED_ASST_BESIDE_TOOL_04", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_beside_tool_04")
                 self.assertIn("MIXED_ASST_PROSE_00", aux_flat, f"gate:t4_{leg_label}_aux_has_asst_prose")
@@ -2151,6 +2250,153 @@ class TestToolExchangeReduction(unittest.TestCase):
                     f"gate:t4_{leg_label}_write_trimmed_or_stubbed",
                 )
                 self._assert_pairs_intact(out, gate_prefix=f"t4_{leg_label}")
+
+        # Explicit D1 head-protection control: with protect_first_n=3, ambiguous standalone
+        # assistant rows inside the head do not displace following originals and stay protected.
+        home_d1_head = self.root / "hermes_home_t4_d1_head"
+        with (
+            self.subTest(leg="manual_mixed_d1_head_control"),
+            mock.patch.dict(os.environ, self._isolated_env(home_d1_head)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "t4_d1_head",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 3
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 3
+                eng._stock.protect_last_n = 2
+            rows, sentinels = self._build_mixed_session(
+                prose_repeats=30,
+                tool_output_lines=30,
+            )
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            aux_calls, stub_aux = _make_aux_llm_stub("NEW_MIXED_SUMMARY_d1_head: compacted prose notes.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+            self.assertEqual(stock_calls, 0, "gate:t4_d1_head_stock_zero")
+            self.assertEqual(len(aux_calls), 1, "gate:t4_d1_head_aux_once")
+            aux_d1_flat = _flatten_rows(aux_calls[0]["messages"])
+            self.assertNotIn(
+                "PRIOR_SUMMARY_PROSE_MARKER",
+                aux_d1_flat,
+                "gate:t4_d1_head_protected_prior_not_in_aux",
+            )
+            self.assertNotIn(
+                "Starting the audit of the auth modules.",
+                aux_d1_flat,
+                "gate:t4_d1_head_first_ambiguous_asst_not_in_aux",
+            )
+            self.assertNotIn(
+                "Focus on token expiry handling and session lookup paths.",
+                aux_d1_flat,
+                "gate:t4_d1_head_following_user1_not_in_aux",
+            )
+            self.assertNotIn(
+                "MIXED_USER_PROSE_00",
+                aux_d1_flat,
+                "gate:t4_d1_head_following_user2_not_in_aux",
+            )
+            self.assertIn(
+                "PRIOR_SUMMARY_PROSE_MARKER",
+                _flatten_rows(out),
+                "gate:t4_d1_head_protected_prior_retained",
+            )
+            self.assertEqual(
+                out[:6],
+                frozen[:6],
+                "gate:t4_d1_head_preserves_ambiguous_and_following_originals_verbatim",
+            )
+            self.assertIn(
+                "MIXED_ASST_BESIDE_TOOL_00",
+                aux_d1_flat,
+                "gate:t4_d1_head_post_head_prose_still_summarized",
+            )
+            self.assertLess(selection.count_messages_tokens(out)[0], raw_tok, "gate:t4_d1_head_fewer_tokens")
+            self._assert_no_tool_material_in_aux(
+                aux_calls,
+                forbidden_sentinels=sentinels,
+                gate_prefix="t4_d1_head",
+            )
+            self._assert_pairs_intact(out, gate_prefix="t4_d1_head")
+
+        # Verify ambiguous standalone rows inside the head never displace a following
+        # non-user original (protect_first_n=4 protects call_mixed_00 at rows 6..7).
+        home_d1_follow = self.root / "hermes_home_t4_d1_head_follow"
+        with (
+            self.subTest(leg="manual_mixed_d1_head_non_user_following_original"),
+            mock.patch.dict(os.environ, self._isolated_env(home_d1_follow)),
+        ):
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _, _agent, eng, eff_budget = self._build_engine(
+                "t4_d1_head_follow",
+                context_length=64000,
+                compression_enabled=False,
+            )
+            eng.protect_first_n = 4
+            eng.protect_last_n = 2
+            if eng._stock is not None:
+                eng._stock.protect_first_n = 4
+                eng._stock.protect_last_n = 2
+            rows, sentinels = self._build_mixed_session(
+                prose_repeats=30,
+                tool_output_lines=30,
+            )
+            inp = copy.deepcopy(rows)
+            frozen = copy.deepcopy(rows)
+            raw_tok = selection.count_messages_tokens(inp)[0]
+            aux_calls, stub_aux = _make_aux_llm_stub("NEW_MIXED_SUMMARY_d1_follow: compacted prose notes.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+            ):
+                out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                stock_calls = stock_spy.call_count
+            self.assertEqual(stock_calls, 0, "gate:t4_d1_follow_stock_zero")
+            self.assertEqual(len(aux_calls), 1, "gate:t4_d1_follow_aux_once")
+            aux_follow_flat = _flatten_rows(aux_calls[0]["messages"])
+            self.assertNotIn(
+                "PRIOR_SUMMARY_PROSE_MARKER",
+                aux_follow_flat,
+                "gate:t4_d1_follow_prior_not_in_aux",
+            )
+            self.assertNotIn(
+                "MIXED_ASST_BESIDE_TOOL_00",
+                aux_follow_flat,
+                "gate:t4_d1_follow_following_non_user_not_displaced",
+            )
+            self.assertIn(
+                "MIXED_ASST_PROSE_00",
+                aux_follow_flat,
+                "gate:t4_d1_follow_later_prose_still_summarized",
+            )
+            self.assertEqual(
+                out[:8],
+                frozen[:8],
+                "gate:t4_d1_follow_preserves_head_and_following_tool_original_verbatim",
+            )
+            self.assertLess(selection.count_messages_tokens(out)[0], raw_tok, "gate:t4_d1_follow_fewer_tokens")
+            self._assert_no_tool_material_in_aux(
+                aux_calls,
+                forbidden_sentinels=sentinels,
+                gate_prefix="t4_d1_follow",
+            )
+            self._assert_pairs_intact(out, gate_prefix="t4_d1_follow")
 
     def test_t6_negative_controls_preserve_deferral_direct_commit_and_protected_evidence(self) -> None:
         """Verify negative controls: in-window automatic defers unchanged, direct compiled commit runs with zero aux, and protected error/diff tool units and the latest in-turn step stay byte-identical."""
@@ -2318,7 +2564,11 @@ class TestToolExchangeReduction(unittest.TestCase):
                 "content": "FILE src/auth/session.py exit=0\nPROTECTED_LATEST_STEP_BODY\n",
             }
 
-            def _build_prot_rows(bulk_repeats: int) -> list[dict[str, Any]]:
+            def _build_prot_rows(
+                bulk_repeats: int,
+                *,
+                bulk_on_user: bool = False,
+            ) -> list[dict[str, Any]]:
                 built = [
                     {"role": "system", "content": "You are an audit assistant."},
                     {"role": "user", "content": "Fix src/auth/session.py test failure."},
@@ -2327,19 +2577,34 @@ class TestToolExchangeReduction(unittest.TestCase):
                     copy.deepcopy(protected_err_tool),
                 ]
                 for i in range(12):
-                    built.append(
-                        {
-                            "role": "user",
-                            "content": f"T6_BULK_USER_{i:02d}: "
-                            + (f"bulk_note_{i:02d} " * bulk_repeats),
-                        }
-                    )
-                    built.append(
-                        {
-                            "role": "assistant",
-                            "content": f"T6_BULK_ASST_{i:02d}: acknowledged.",
-                        }
-                    )
+                    if bulk_on_user:
+                        built.append(
+                            {
+                                "role": "user",
+                                "content": f"T6_BULK_USER_{i:02d}: "
+                                + (f"bulk_note_{i:02d} " * bulk_repeats),
+                            }
+                        )
+                        built.append(
+                            {
+                                "role": "assistant",
+                                "content": f"T6_BULK_ASST_{i:02d}: acknowledged.",
+                            }
+                        )
+                    else:
+                        built.append(
+                            {
+                                "role": "user",
+                                "content": f"T6_BULK_USER_{i:02d}: review note {i:02d}.",
+                            }
+                        )
+                        built.append(
+                            {
+                                "role": "assistant",
+                                "content": f"T6_BULK_ASST_{i:02d}: "
+                                + (f"bulk_note_{i:02d} " * bulk_repeats),
+                            }
+                        )
                 built.extend(
                     [
                         {"role": "user", "content": "T6_CURRENT_USER: verify the latest read."},
@@ -2348,6 +2613,36 @@ class TestToolExchangeReduction(unittest.TestCase):
                     ]
                 )
                 return built
+
+            # Explicit D1 safe-stop control when protected user rows alone exceed context_length.
+            user_bulk_repeats = self._repeat_count_for_token_goal(
+                lambda r: [
+                    row
+                    for row in _build_prot_rows(r, bulk_on_user=True)
+                    if row.get("role") == "user"
+                ],
+                eng.context_length + 4000,
+                lo=350,
+                hi=20000,
+            )
+            user_floor_rows = _build_prot_rows(user_bulk_repeats, bulk_on_user=True)
+            uf_inp = copy.deepcopy(user_floor_rows)
+            uf_frozen = copy.deepcopy(user_floor_rows)
+            uf_user_tok = selection.count_messages_tokens(
+                [r for r in uf_inp if r.get("role") == "user"]
+            )[0]
+            self.assertGreater(uf_user_tok, eng.context_length, "gate:t6_user_floor_exceeds_window")
+            uf_raw_tok = selection.count_messages_tokens(uf_inp)[0]
+            uf_aux_calls, uf_stub_aux = _make_aux_llm_stub("Compact summary of bulk notes.")
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as uf_stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=uf_stub_aux),
+            ):
+                uf_out = eng.compress(uf_inp, current_tokens=uf_raw_tok + 100, force=False)
+                uf_stock_calls = uf_stock_spy.call_count
+            self.assertEqual(uf_stock_calls, 0, "gate:t6_user_floor_stock_zero")
+            self.assertIs(uf_out, uf_inp, "gate:t6_user_floor_safe_stop")
+            self.assertEqual(uf_out, uf_frozen, "gate:t6_user_floor_unchanged")
 
             bulk_repeats = self._repeat_count_for_token_goal(
                 _build_prot_rows,
@@ -2952,8 +3247,15 @@ class TestToolExchangeReduction(unittest.TestCase):
                     "role": "tool",
                     "tool_call_id": "call_man_trim_log",
                     "name": "terminal",
-                    "content": "exit_code=0\n"
-                    + "".join(f"ok build step {k}: MAN_TRIM_SENTINEL_{k}\n" for k in range(30)),
+                    "content": json.dumps(
+                        {
+                            "output": "".join(
+                                f"ok build step {k}: MAN_TRIM_SENTINEL_{k}\n" for k in range(30)
+                            ),
+                            "exit_code": 0,
+                            "error": None,
+                        }
+                    ),
                 },
             ]
             tool_sentinels = ["MAN_TRIM_SENTINEL_0"]
@@ -3043,7 +3345,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 if r.get("role") == "tool"
             }
             self.assertIn(
-                "verbose success omitted",
+                "verbose output omitted",
                 tool_by_id["call_man_trim_log"],
                 "gate:man_stub_mixed_retains_stage1_trim",
             )
@@ -3822,10 +4124,11 @@ class TestToolExchangeReduction(unittest.TestCase):
                 )
 
     def test_nonzero_exit_error_neighborhood_and_successful_diff_stub_status(self) -> None:
-        """Verify Stage-2 trim keeps error neighborhoods for nonzero exit tool outputs (without escalating to stubs when trim suffices) and that successful unified diff markers alone do not label a deterministic stub as status=error."""
+        """Verify structured nonzero exit tool outputs are protected verbatim without regex slicing (failing closed when alone over window) and that structured exit=0 diff outputs are not mislabeled as status=error or status=ok."""
         import selection
 
-        # 1. Nonzero exit tool output with verbose padding trimmed at rung (a) keeps error neighborhood.
+        # 1. Structured nonzero exit tool output is hard-protected verbatim when siblings shrink,
+        # and fails closed safely when alone over window (no regex error-neighborhood slicing).
         home_err = self.root / "hermes_home_nonzero_neighborhood"
         with (
             self.subTest(case="nonzero_exit_trim_preserves_error_neighborhood"),
@@ -3841,25 +4144,51 @@ class TestToolExchangeReduction(unittest.TestCase):
                 compression_enabled=True,
             )
 
+            err_body = json.dumps(
+                {
+                    "output": (
+                        "CONTEXT_BEFORE_ERR_MINUS_1: preparing auth assertion\n"
+                        "AssertionError: NONZERO_NEIGHBORHOOD_ERROR_SENTINEL expected 401 got 200\n"
+                        "CONTEXT_AFTER_ERR_PLUS_1: teardown completed\n"
+                    ),
+                    "exit_code": 1,
+                    "error": None,
+                }
+            )
+
             def _build_nonzero_rows(pad_lines: int) -> list[dict[str, Any]]:
-                pad_top = "".join(
-                    f"noise_before_line_{k:04d}: neutral padding words alpha beta gamma\n"
-                    for k in range(pad_lines)
-                )
-                pad_bot = "".join(
-                    f"noise_after_line_{k:04d}: neutral padding words delta epsilon zeta\n"
-                    for k in range(pad_lines)
-                )
-                err_body = (
-                    "exit_code=1\n"
-                    + pad_top
-                    + "CONTEXT_BEFORE_ERR_MINUS_1: preparing auth assertion\n"
-                    + "AssertionError: NONZERO_NEIGHBORHOOD_ERROR_SENTINEL expected 401 got 200\n"
-                    + "CONTEXT_AFTER_ERR_PLUS_1: teardown completed\n"
-                    + pad_bot
+                removable_body = json.dumps(
+                    {
+                        "output": "".join(
+                            f"noise_before_line_{k:04d}: neutral padding words alpha beta gamma\n"
+                            for k in range(pad_lines)
+                        ),
+                        "exit_code": 0,
+                        "error": None,
+                    }
                 )
                 return [
                     {"role": "user", "content": "Run the auth check and inspect the failure."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_nonzero_pad_00",
+                                "type": "function",
+                                "function": {
+                                    "name": "terminal",
+                                    "arguments": '{"command": "echo prep_log"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_nonzero_pad_00",
+                        "name": "terminal",
+                        "content": removable_body,
+                    },
                     {
                         "role": "assistant",
                         "content": "",
@@ -3933,30 +4262,108 @@ class TestToolExchangeReduction(unittest.TestCase):
                 for r in out
                 if r.get("role") == "tool"
             }
-            trimmed_err = tool_by_id["call_nonzero_err_00"]
-            self.assertNotIn("[tool:", trimmed_err, "gate:nonzero_nh_trimmed_not_stubbed")
+            kept_err = tool_by_id["call_nonzero_err_00"]
+            self.assertEqual(kept_err, err_body, "gate:nonzero_nh_protected_verbatim")
+            self.assertNotIn("[tool:", kept_err, "gate:nonzero_nh_trimmed_not_stubbed")
             self.assertIn(
                 "NONZERO_NEIGHBORHOOD_ERROR_SENTINEL",
-                trimmed_err,
+                kept_err,
                 "gate:nonzero_nh_keeps_error_line",
             )
             self.assertIn(
                 "CONTEXT_BEFORE_ERR_MINUS_1",
-                trimmed_err,
+                kept_err,
                 "gate:nonzero_nh_keeps_minus1_context",
             )
             self.assertIn(
                 "CONTEXT_AFTER_ERR_PLUS_1",
-                trimmed_err,
+                kept_err,
                 "gate:nonzero_nh_keeps_plus1_context",
             )
             self.assertNotIn(
                 "noise_before_line_0005",
-                trimmed_err,
+                tool_by_id["call_nonzero_pad_00"],
                 "gate:nonzero_nh_drops_distant_padding",
             )
 
-        # 2. Successful git diff (exit=0, diff markers only, no error text) is stubbed as status=ok, not status=error.
+            # Safe-stop control: single oversized structured nonzero-exit output exceeding window alone
+            # returns unchanged without regex slicing or data loss.
+            def _build_oversized_nonzero_rows(ov_pad_lines: int) -> list[dict[str, Any]]:
+                oversized_err_body = json.dumps(
+                    {
+                        "output": (
+                            ("oversized_err_pad_line alpha beta gamma\n" * ov_pad_lines)
+                            + "AssertionError: NONZERO_NEIGHBORHOOD_ERROR_SENTINEL expected 401 got 200\n"
+                        ),
+                        "exit_code": 1,
+                        "error": None,
+                    }
+                )
+                return [
+                    {"role": "user", "content": "Inspect the oversized failure."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_nonzero_oversized",
+                                "type": "function",
+                                "function": {
+                                    "name": "terminal",
+                                    "arguments": '{"command": "python scripts/check_auth.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_nonzero_oversized",
+                        "name": "terminal",
+                        "content": oversized_err_body,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_nonzero_latest_ctrl",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/auth/latest.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_nonzero_latest_ctrl",
+                        "name": "read_file",
+                        "content": "LATEST_OK = True\n",
+                    },
+                ]
+
+            ov_pad_lines = self._repeat_count_for_token_goal(
+                _build_oversized_nonzero_rows,
+                eng.context_length + 4000,
+                lo=1000,
+                hi=40000,
+            )
+            oversized_rows = _build_oversized_nonzero_rows(ov_pad_lines)
+            ov_inp = copy.deepcopy(oversized_rows)
+            ov_frozen = copy.deepcopy(oversized_rows)
+            ov_tok = selection.count_messages_tokens(ov_inp)[0]
+            self.assertGreater(ov_tok, eng.context_length, "gate:nonzero_oversized_over_window")
+            with mock.patch.object(
+                eng._stock, "compress", wraps=eng._stock.compress
+            ) as ov_stock_spy:
+                ov_out = eng.compress(ov_inp, current_tokens=ov_tok + 200, force=False)
+                ov_stock_calls = ov_stock_spy.call_count
+            self.assertEqual(ov_stock_calls, 0, "gate:nonzero_oversized_stock_zero")
+            self.assertIs(ov_out, ov_inp, "gate:nonzero_oversized_safe_stop")
+            self.assertEqual(ov_out, ov_frozen, "gate:nonzero_oversized_unchanged")
+
+        # 2. Structured exit=0 git diff (diff markers only, no error) is stubbed with exit=0, not status=error or inferred status=ok.
         home_diff = self.root / "hermes_home_diff_stub_ok"
         with (
             self.subTest(case="successful_diff_stub_not_mislabeled_error"),
@@ -3992,15 +4399,20 @@ class TestToolExchangeReduction(unittest.TestCase):
                     "role": "tool",
                     "tool_call_id": "call_clean_diff_00",
                     "name": "terminal",
-                    "content": (
-                        "exit_code=0\n"
-                        "diff --git a/src/clean.py b/src/clean.py\n"
-                        "--- a/src/clean.py\n"
-                        "+++ b/src/clean.py\n"
-                        "@@ -10,2 +10,2 @@\n"
-                        "-old_value = 1\n"
-                        "+new_value = 2\n"
-                        + ("+added_context_line = True\n" * 40)
+                    "content": json.dumps(
+                        {
+                            "output": (
+                                "diff --git a/src/clean.py b/src/clean.py\n"
+                                "--- a/src/clean.py\n"
+                                "+++ b/src/clean.py\n"
+                                "@@ -10,2 +10,2 @@\n"
+                                "-old_value = 1\n"
+                                "+new_value = 2\n"
+                                + ("+added_context_line = True\n" * 40)
+                            ),
+                            "exit_code": 0,
+                            "error": None,
+                        }
                     ),
                 },
                 {
@@ -4046,8 +4458,8 @@ class TestToolExchangeReduction(unittest.TestCase):
                 if r.get("role") == "tool" and r.get("tool_call_id") == "call_clean_diff_00"
             )
             self.assertIn("[tool:terminal]", diff_stub, "gate:diff_stub_ok_is_stub")
-            self.assertIn("status=ok", diff_stub, "gate:diff_stub_ok_status_ok")
             self.assertIn("exit=0", diff_stub, "gate:diff_stub_ok_exit_0")
+            self.assertNotIn("status=ok", diff_stub, "gate:diff_stub_ok_no_inferred_status_ok")
             self.assertNotIn("status=error", diff_stub, "gate:diff_stub_ok_not_mislabeled_error")
 
     def test_no_summary_fallback_drops_older_history_before_in_turn_steps(self) -> None:
@@ -4173,10 +4585,10 @@ class TestToolExchangeReduction(unittest.TestCase):
                     or r["content"].startswith("FB_HIST_ASST_")
                 )
             ]
-            self.assertLess(
+            self.assertEqual(
                 len(surviving_hist_prose),
                 40,
-                "gate:fb_q13_older_history_prose_dropped_first",
+                "gate:fb_q13_no_forbidden_prose_deletion_under_d1",
             )
             out_turn_start = selection._current_turn_start_index(out)
             self.assertGreaterEqual(out_turn_start, 0, "gate:fb_q13_turn_start")
@@ -4349,10 +4761,9 @@ class TestToolExchangeReduction(unittest.TestCase):
                 hist_prose_uis = [
                     u.unit_idx
                     for u in t2_units
-                    if u.unit_idx not in t2_prot
-                    and u.kind != "tool_group"
+                    if u.kind != "tool_group"
                     and u.priority >= 0
-                    and not engine._unit_has_summary_row(u, inp)
+                    and "FBMIX_HIST_PROSE_" in selection._extract_plain_text(inp[u.indices[0]])
                 ]
                 turn_tool_uis = [
                     u.unit_idx
@@ -4372,11 +4783,38 @@ class TestToolExchangeReduction(unittest.TestCase):
                     # Rejected oversized summary exercises truthful tool-pair-drop fallback label.
                     aux_calls, aux_fn = _make_aux_llm_stub("OVERSIZED_SUMMARY_PAD " * 4000)
                 else:
-                    # Budget below dropping all history, equal to dropping all history + oldest in-turn pair.
+                    # Explicit D1 safe-stop control: budget requiring mechanical deletion of history
+                    # user/standalone-assistant prose lies below the D1 floor and fails closed.
                     all_hist = set(hist_tool_uis) | set(hist_prose_uis)
-                    tok_all_hist = _tok_without(all_hist)
-                    tok_plus_turn0 = _tok_without(all_hist | {turn_tool_uis[0]})
-                    self.assertLess(tok_plus_turn0, tok_all_hist, f"gate:{sub_case}_monotonic_turn_drop")
+                    impossible_target_b = _tok_without(all_hist | {turn_tool_uis[0]})
+                    d1_floor_tok = _tok_without(set(hist_tool_uis) | set(turn_tool_uis))
+                    self.assertGreater(
+                        d1_floor_tok,
+                        impossible_target_b,
+                        "gate:fbmix_d1_floor_exceeds_impossible_target",
+                    )
+                    imp_req_tokens = raw_tok + (eng.context_length - impossible_target_b)
+                    imp_inp = copy.deepcopy(inp)
+                    imp_frozen = copy.deepcopy(inp)
+                    imp_aux_calls, imp_aux_fn = _make_failing_aux_llm_stub(
+                        RuntimeError("synthetic aux failure")
+                    )
+                    with (
+                        mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as imp_stock_spy,
+                        mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=imp_aux_fn),
+                    ):
+                        imp_out = eng.compress(imp_inp, current_tokens=imp_req_tokens, force=True)
+                        imp_stock_calls = imp_stock_spy.call_count
+                    self.assertEqual(imp_stock_calls, 0, "gate:fbmix_impossible_stock_zero")
+                    self.assertGreaterEqual(len(imp_aux_calls), 1, "gate:fbmix_impossible_aux_called")
+                    self.assertIs(imp_out, imp_inp, "gate:fbmix_impossible_safe_stop")
+                    self.assertEqual(imp_out, imp_frozen, "gate:fbmix_impossible_unchanged")
+
+                    # Paired feasible success case: budget below dropping all eligible history tool pairs,
+                    # equal to dropping all history tool pairs + oldest in-turn pair (retaining prose & prior summary).
+                    tok_all_hist_tools = _tok_without(set(hist_tool_uis))
+                    tok_plus_turn0 = _tok_without(set(hist_tool_uis) | {turn_tool_uis[0]})
+                    self.assertLess(tok_plus_turn0, tok_all_hist_tools, f"gate:{sub_case}_monotonic_turn_drop")
                     target_b = tok_plus_turn0
                     aux_calls, aux_fn = _make_failing_aux_llm_stub(
                         RuntimeError("synthetic aux failure")
@@ -4433,10 +4871,15 @@ class TestToolExchangeReduction(unittest.TestCase):
                         [],
                         "gate:fbmix_exhausted_all_hist_pairs_dropped",
                     )
-                    self.assertNotIn(
+                    self.assertIn(
                         "FBMIX_HIST_PROSE_USER_00",
                         flat_out,
-                        "gate:fbmix_exhausted_all_hist_prose_dropped",
+                        "gate:fbmix_d1_retains_hist_user_prose",
+                    )
+                    self.assertIn(
+                        "FBMIX_HIST_PROSE_ASST_00",
+                        flat_out,
+                        "gate:fbmix_d1_retains_hist_asst_prose",
                     )
                     self.assertNotIn(
                         "toolu_fbmix_turn_00",
@@ -4645,9 +5088,12 @@ class TestToolExchangeReduction(unittest.TestCase):
 
             short_str_body = "ok"
             short_list_body = [{"type": "text", "text": "ok"}]
-            protected_err_body = (
-                "FILE src/img_ctrl/err_note.py exit=0\n"
-                "ERROR: keep this protected failure\n"
+            protected_err_body = json.dumps(
+                {
+                    "output": "ERROR: keep this protected failure\n",
+                    "exit_code": 1,
+                    "error": None,
+                }
             )
             rows = [
                 {"role": "system", "content": "You are a code auditing assistant."},
@@ -4773,8 +5219,8 @@ class TestToolExchangeReduction(unittest.TestCase):
                             "id": "call_img_ctrl_err",
                             "type": "function",
                             "function": {
-                                "name": "read_file",
-                                "arguments": '{"path": "src/img_ctrl/err_note.py"}',
+                                "name": "terminal",
+                                "arguments": '{"command": "python scripts/check_err_note.py"}',
                             },
                         }
                     ],
@@ -4782,7 +5228,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 {
                     "role": "tool",
                     "tool_call_id": "call_img_ctrl_err",
-                    "name": "read_file",
+                    "name": "terminal",
                     "content": protected_err_body,
                 },
                 {"role": "user", "content": "Proceed."},
@@ -5240,8 +5686,7 @@ class TestToolExchangeReduction(unittest.TestCase):
             older_user_ui = next(
                 u.unit_idx
                 for u in p_units
-                if u.unit_idx not in p_prot
-                and u.kind == "user"
+                if u.kind == "user"
                 and "PRIO_HIST_USER_OLDER" in selection._extract_plain_text(inp[u.indices[0]])
             )
             newer_asst_ui = next(
@@ -5251,6 +5696,7 @@ class TestToolExchangeReduction(unittest.TestCase):
                 and u.kind == "assistant"
                 and "PRIO_HIST_ASST_NEWER" in selection._extract_plain_text(inp[u.indices[0]])
             )
+            self.assertIn(older_user_ui, p_prot, "gate:prio_ctrl_user_d1_hard_protected")
             self.assertLess(older_user_ui, newer_asst_ui, "gate:prio_ctrl_user_older_than_asst")
             self.assertEqual(p_units[older_user_ui].priority, 0, "gate:prio_ctrl_user_prio_0")
             self.assertEqual(p_units[newer_asst_ui].priority, 2, "gate:prio_ctrl_asst_prio_2")
@@ -5267,7 +5713,27 @@ class TestToolExchangeReduction(unittest.TestCase):
             tok_drop_tool = _tok_without_prio({hist_tool_ui})
             tok_drop_tool_and_asst = _tok_without_prio({hist_tool_ui, newer_asst_ui})
             self.assertLess(tok_drop_tool_and_asst, tok_drop_tool, "gate:prio_ctrl_monotonic")
-            target_b = tok_drop_tool_and_asst
+
+            # Explicit D1 safe-stop control: budget requiring mechanical deletion of standalone
+            # assistant row PRIO_HIST_ASST_NEWER lies below the D1 floor and fails closed.
+            imp_req_tokens = raw_tok + (eng.context_length - tok_drop_tool_and_asst)
+            imp_inp = copy.deepcopy(inp)
+            imp_frozen = copy.deepcopy(inp)
+            imp_aux_calls, imp_fail_aux = _make_failing_aux_llm_stub(RuntimeError("offline"))
+            with (
+                mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as imp_stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=imp_fail_aux),
+            ):
+                imp_out = eng.compress(imp_inp, current_tokens=imp_req_tokens, force=True)
+                imp_stock_calls = imp_stock_spy.call_count
+            self.assertEqual(imp_stock_calls, 0, "gate:prio_ctrl_impossible_stock_zero")
+            self.assertGreaterEqual(len(imp_aux_calls), 1, "gate:prio_ctrl_impossible_aux_called")
+            self.assertIs(imp_out, imp_inp, "gate:prio_ctrl_impossible_safe_stop")
+            self.assertEqual(imp_out, imp_frozen, "gate:prio_ctrl_impossible_unchanged")
+
+            # Paired feasible success control: drops eligible tool pair while preserving
+            # protected error evidence, prior summary, user row, and standalone assistant row.
+            target_b = tok_drop_tool
             req_tokens = raw_tok + (eng.context_length - target_b)
 
             aux_calls, fail_aux = _make_failing_aux_llm_stub(RuntimeError("offline"))
@@ -5299,7 +5765,7 @@ class TestToolExchangeReduction(unittest.TestCase):
             flat_out = _flatten_rows(out)
             self.assertIn(prior_marker, flat_out, "gate:prio_ctrl_prior_summary_kept")
             self.assertIn("PRIO_HIST_USER_OLDER", flat_out, "gate:prio_ctrl_older_user_kept")
-            self.assertNotIn("PRIO_HIST_ASST_NEWER", flat_out, "gate:prio_ctrl_newer_asst_dropped_first")
+            self.assertIn("PRIO_HIST_ASST_NEWER", flat_out, "gate:prio_ctrl_d1_standalone_asst_kept")
             joined_warn = "\n".join(warn_logs.output)
             self.assertIn(
                 "Compaction summarizer unavailable (SummarizerUnavailableError)",
@@ -5307,9 +5773,9 @@ class TestToolExchangeReduction(unittest.TestCase):
                 "gate:prio_ctrl_logs_exception_cause",
             )
             self.assertIn(
-                "falling back to mechanical drop",
+                "falling back to rule-based tool pair drop",
                 joined_warn,
-                "gate:prio_ctrl_truthful_mechanical_drop_when_prose_dropped",
+                "gate:prio_ctrl_truthful_tool_pair_drop_label",
             )
 
     def test_summarizer_failure_warnings_report_actual_selected_action(self) -> None:
@@ -5898,6 +6364,1330 @@ class TestToolExchangeReduction(unittest.TestCase):
                 warn_messages[0],
                 "gate:tpw_no_false_mechanical_drop",
             )
+
+    def test_manual_structural_outcome_and_wording_invariance(self) -> None:
+        import selection
+        pad = "neutral padding token " * 90
+        cases = (
+            ("opaque_x", json.dumps({"output": f"XXXXX DECEPTIVE_OPAQUE_LINE\n{pad}"}), "unknown", ("status=ok", "status=error", "exit=0", "exit=7", "DECEPTIVE_OPAQUE_LINE"), False),
+            ("opaque_err", json.dumps({"output": f"ERROR DECEPTIVE_OPAQUE_LINE\n{pad}"}), "unknown", ("status=ok", "status=error", "exit=0", "exit=7", "DECEPTIVE_OPAQUE_LINE"), False),
+            ("exit_0_deceptive", json.dumps({"output": f"ERROR AssertionError: DECEPTIVE_ERR_LINE\n{pad}", "exit_code": 0, "error": None}), "exit=0", ("status=error", "exit=7", "DECEPTIVE_ERR_LINE"), False),
+            ("exit_7_deceptive", json.dumps({"output": f"{pad}\nALL TESTS PASSED OK DECEPTIVE_OK_LINE", "exit_code": 7, "error": None}), "exit=7", ("status=ok", "exit=0", "DECEPTIVE_OK_LINE"), True),
+        )
+        raw_tokens: dict[str, int] = {}
+        reduced: dict[str, str] = {}
+        for name, content, want, forbid, expect_protected in cases:
+            home_dir = self.root / f"hermes_home_struct_{name}"
+            with self.subTest(case=name), mock.patch.dict(os.environ, self._isolated_env(home_dir)):
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _, _agent, eng, eff_budget = self._build_engine(f"struct_{name}", context_length=64000, compression_enabled=False)
+                inp = [
+                    {"role": "user", "content": "Inspect the command output and latest file."},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c_old", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "printf sample"}'}}]},
+                    {"role": "tool", "tool_call_id": "c_old", "name": "terminal", "tool_name": "terminal", "content": content},
+                ]
+                if expect_protected:
+                    inp.extend([
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "c_sib", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "src/sibling.py"}'}}]},
+                        {"role": "tool", "tool_call_id": "c_sib", "name": "read_file", "tool_name": "read_file", "content": "sibling_line = 1\n" * 120},
+                    ])
+                inp.extend([
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c_cur", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "src/latest.py"}'}}]},
+                    {"role": "tool", "tool_call_id": "c_cur", "name": "read_file", "tool_name": "read_file", "content": "latest = True\n"},
+                ])
+                raw_tokens[name] = raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertLess(raw_tok, eff_budget)
+                aux_calls, stub_aux = _make_aux_llm_stub("unused")
+                with mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy, mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux):
+                    out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                self.assertEqual(stock_spy.call_count, 0)
+                self.assertEqual(len(aux_calls), 0)
+                self.assertIsNot(out, inp)
+                self.assertLess(selection.count_messages_tokens(out)[0], raw_tok)
+                self.assertEqual(out[-1]["content"], "latest = True\n")
+                self._assert_pairs_intact(out, gate_prefix=f"struct_{name}")
+                out_c_old = next(str(r.get("content", "")) for r in out if r.get("role") == "tool" and r.get("tool_call_id") == "c_old")
+                if expect_protected:
+                    # Nonzero structured exit=7 is hard-protected before tier-2 narrowing (R2-P)
+                    # despite deceptive "ALL TESTS PASSED OK" text; bounded stub also preserves exit=7.
+                    self.assertEqual(out_c_old, content)
+                    units, ok = selection._group_turns(inp)
+                    self.assertTrue(ok)
+                    c_old_item = next(it for u in units for it in u.tools if it.tool_call_id == "c_old")
+                    stub = selection._deterministic_tool_stub(c_old_item)
+                else:
+                    stub = out_c_old
+                reduced[name] = stub
+                self.assertIn(want, stub)
+                for bad in forbid:
+                    self.assertNotIn(bad, stub)
+        self.assertEqual(raw_tokens["opaque_x"], raw_tokens["opaque_err"])
+        self.assertEqual(reduced["opaque_x"], reduced["opaque_err"])
+
+    @staticmethod
+    def _make_scoped_test_run_pair(
+        call_id: str,
+        *,
+        target: str,
+        content: str,
+        scope: str | None = None,
+        revision: str | None = None,
+        condition: str | None = None,
+        command: str | None = None,
+        extra_args: dict[str, Any] | None = None,
+        call_name: str = "terminal",
+        tool_name: str = "terminal",
+    ) -> list[dict[str, Any]]:
+        """Build a paired tool call/result for foreground terminal test runs or explicit negative controls."""
+        args: dict[str, Any] = {}
+        if call_name == "terminal":
+            args["command"] = command if command is not None else f"pytest {target}"
+        if scope is not None:
+            args["scope"] = scope
+        if target:
+            args["target"] = target
+        if revision is not None:
+            args["revision"] = revision
+        if condition is not None:
+            args["condition"] = condition
+        if extra_args:
+            args.update(extra_args)
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": call_name,
+                            "arguments": json.dumps(args),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": tool_name,
+                "tool_name": tool_name,
+                "content": content,
+            },
+        ]
+
+    def test_scoped_test_run_levels_and_work_state_bind_revisions_and_prioritize_unresolved(
+        self,
+    ) -> None:
+        """Bind matched foreground terminal test-run exits to their own structured scopes, keep unknown/unsupported/background/mismatched provenance unknown or ignored, and prioritize unresolved evidence under 32-entry and L2 run budgets."""
+        import selection
+        import session_files
+
+        mixed_rows: list[dict[str, Any]] = [
+            {"role": "user", "content": "Run auth tests across revisions."},
+            *self._make_scoped_test_run_pair(
+                "call_rev1_fail",
+                target="tests/test_auth.py",
+                scope="full",
+                revision="rev1",
+                condition="os=linux",
+                content=json.dumps({"output": "failed check", "exit_code": 1, "error": None}),
+            ),
+            *self._make_scoped_test_run_pair(
+                "call_unk_exit",
+                target="tests/test_auth.py",
+                content=json.dumps({"output": "opaque output without exit_code"}),
+            ),
+            *self._make_scoped_test_run_pair(
+                "call_unsupported_run_tests",
+                target="tests/test_auth.py",
+                scope="full",
+                revision="rev_unsupported",
+                condition="os=linux",
+                content=json.dumps({"output": "unsupported tool zero", "exit_code": 0, "error": None}),
+                call_name="run_tests",
+                tool_name="run_tests",
+            ),
+            *self._make_scoped_test_run_pair(
+                "call_bg_terminal",
+                target="tests/test_auth.py",
+                scope="full",
+                revision="rev_bg",
+                condition="os=linux",
+                extra_args={"background": True},
+                content=json.dumps({"output": "background zero", "exit_code": 0, "error": None}),
+            ),
+            *self._make_scoped_test_run_pair(
+                "call_name_mismatch",
+                target="tests/test_auth.py",
+                scope="full",
+                revision="rev_mismatch",
+                condition="os=linux",
+                content=json.dumps({"output": "mismatched tool name", "exit_code": 0, "error": None}),
+                call_name="terminal",
+                tool_name="other_tool",
+            ),
+            *self._make_scoped_test_run_pair(
+                "call_rev2_zero",
+                target="tests/test_auth.py",
+                scope="full",
+                revision="rev2",
+                condition="os=linux",
+                content=json.dumps({"output": "foreground zero", "exit_code": 0, "error": None}),
+            ),
+            {"role": "user", "content": "Report status."},
+        ]
+        mixed_res = selection.compile_for_budget(mixed_rows, window=64000)
+
+        # 1a. Levels check for mixed revisions + unknown/unsupported/background/mismatch negatives.
+        with self.subTest(case="levels_mixed_revisions_unknown_and_mismatch_same_target"):
+            self.assertIn(mixed_res.status, ("fit_unchanged", "fit_changed"), "gate:scoped_mixed_compiled")
+            levels = mixed_res.levels
+            for lvl in ("l0", "l1", "l2"):
+                self.assertTrue(levels.get(lvl), f"gate:scoped_mixed_{lvl}_nonempty")
+                lvl_lines = levels[lvl].splitlines()
+                for line in lvl_lines:
+                    if "rev=rev2" in line:
+                        self.assertNotIn("exit=1", line, f"gate:scoped_mixed_{lvl}_rev2_no_rev1_exit")
+                        self.assertNotIn("未解決", line, f"gate:scoped_mixed_{lvl}_rev2_no_unresolved")
+                        self.assertNotIn("結果未確認", line, f"gate:scoped_mixed_{lvl}_rev2_not_unknown")
+                        self.assertNotIn("完了", line, f"gate:scoped_mixed_{lvl}_rev2_no_inferred_complete")
+                        self.assertIn("exit=0", line, f"gate:scoped_mixed_{lvl}_rev2_own_exit0")
+                    if "rev=rev_unsupported" in line:
+                        self.assertIn("exit=unknown", line, f"gate:scoped_mixed_{lvl}_unsupported_stays_unknown")
+                        self.assertIn("結果未確認", line, f"gate:scoped_mixed_{lvl}_unsupported_unverified")
+                        self.assertNotIn("exit=0", line, f"gate:scoped_mixed_{lvl}_unsupported_not_exit0")
+                    if "rev=rev_bg" in line:
+                        self.assertIn("exit=unknown", line, f"gate:scoped_mixed_{lvl}_bg_stays_unknown")
+                        self.assertIn("結果未確認", line, f"gate:scoped_mixed_{lvl}_bg_unverified")
+                        self.assertNotIn("exit=0", line, f"gate:scoped_mixed_{lvl}_bg_not_exit0")
+                    self.assertNotIn(
+                        "rev=rev_mismatch",
+                        line,
+                        f"gate:scoped_mixed_{lvl}_mismatch_ignored",
+                    )
+                self.assertTrue(
+                    any("rev=rev1" in ln and "未解決" in ln and "exit=1" in ln for ln in lvl_lines),
+                    f"gate:scoped_mixed_{lvl}_rev1_bound_to_exit1",
+                )
+                self.assertTrue(
+                    any(
+                        "exit=unknown" in ln
+                        and "結果未確認" in ln
+                        and "scope=unknown" in ln
+                        and "rev=rev1" not in ln
+                        and "rev=rev2" not in ln
+                        for ln in lvl_lines
+                    ),
+                    f"gate:scoped_mixed_{lvl}_unknown_bound_without_rev_attribution",
+                )
+                self.assertTrue(
+                    any("rev=rev_unsupported" in ln and "exit=unknown" in ln for ln in lvl_lines),
+                    f"gate:scoped_mixed_{lvl}_unsupported_retained_as_unknown",
+                )
+                self.assertTrue(
+                    any("rev=rev_bg" in ln and "exit=unknown" in ln for ln in lvl_lines),
+                    f"gate:scoped_mixed_{lvl}_bg_retained_as_unknown",
+                )
+                self.assertTrue(
+                    any("rev=rev2" in ln and "exit=0" in ln for ln in lvl_lines),
+                    f"gate:scoped_mixed_{lvl}_rev2_retained",
+                )
+
+        # 1b. Independent work-state extraction check (unmasked from levels assertions).
+        with self.subTest(case="work_state_mixed_revisions_unknown_and_mismatch_same_target"):
+            update = session_files.extract_work_state_update(mixed_rows, mixed_res.levels, is_task=True)
+            self.assertTrue(
+                any("rev=rev1" in f and "未解決" in f and "exit=1" in f for f in update.work_facts),
+                "gate:scoped_mixed_ws_keeps_rev1_unresolved",
+            )
+            self.assertTrue(
+                any(
+                    "rev=rev2" in f and "exit=0" in f and "exit=1" not in f and "未解決" not in f
+                    for f in update.work_facts
+                ),
+                "gate:scoped_mixed_ws_keeps_rev2_distinct",
+            )
+            self.assertTrue(
+                any("exit=unknown" in f and "結果未確認" in f for f in update.work_facts),
+                "gate:scoped_mixed_ws_keeps_unknown",
+            )
+            self.assertTrue(
+                any("rev=rev_unsupported" in f and "exit=unknown" in f for f in update.work_facts),
+                "gate:scoped_mixed_ws_keeps_unsupported_unknown",
+            )
+            self.assertTrue(
+                any("rev=rev_bg" in f and "exit=unknown" in f for f in update.work_facts),
+                "gate:scoped_mixed_ws_keeps_bg_unknown",
+            )
+            self.assertFalse(
+                any("rev=rev_mismatch" in f for f in update.work_facts),
+                "gate:scoped_mixed_ws_excludes_mismatch",
+            )
+            self.assertEqual(update.targets, ("tests/test_auth.py",), "gate:scoped_mixed_ws_dedup_targets")
+            self.assertEqual(
+                dict(update.progress).get("tests/test_auth.py"),
+                "unresolved",
+                "gate:scoped_mixed_ws_progress_stays_unresolved",
+            )
+
+        # 2. Budget > 32 targets: unresolved failure and unknown exit prioritized over earlier exit=0 runs.
+        rows_many: list[dict[str, Any]] = [
+            {"role": "user", "content": "Run 36 target checks."},
+        ]
+        for idx in range(34):
+            rows_many.extend(
+                self._make_scoped_test_run_pair(
+                    f"call_ok_{idx:02d}",
+                    target=f"tests/test_ok_{idx:02d}.py",
+                    scope="full",
+                    revision="rev_ok",
+                    condition="os=linux",
+                    content=json.dumps({"output": f"ok {idx}", "exit_code": 0, "error": None}),
+                )
+            )
+        rows_many.extend(
+            self._make_scoped_test_run_pair(
+                "call_late_fail",
+                target="tests/test_fail_34.py",
+                scope="full",
+                revision="rev_fail",
+                condition="os=linux",
+                content=json.dumps({"output": "failed late", "exit_code": 2, "error": None}),
+            )
+        )
+        rows_many.extend(
+            self._make_scoped_test_run_pair(
+                "call_late_unk",
+                target="tests/test_unk_35.py",
+                scope="full",
+                revision="rev_unk",
+                condition="os=linux",
+                content=json.dumps({"output": "no exit field"}),
+            )
+        )
+        rows_many.append({"role": "user", "content": "Summarize."})
+        res_many = selection.compile_for_budget(rows_many, window=64000)
+
+        # 2a. Levels budget check.
+        with self.subTest(case="levels_budget_32_prioritizes_unresolved_evidence"):
+            for lvl in ("l0", "l1", "l2"):
+                lvl_lines = res_many.levels.get(lvl, "").splitlines()
+                self.assertEqual(len(lvl_lines), 32, f"gate:scoped_budget_{lvl}_exact_32")
+                self.assertTrue(
+                    any("tests/test_fail_34.py" in ln and "未解決" in ln and "exit=2" in ln for ln in lvl_lines),
+                    f"gate:scoped_budget_{lvl}_keeps_late_failure",
+                )
+                self.assertTrue(
+                    any(
+                        "tests/test_unk_35.py" in ln and "結果未確認" in ln and "exit=unknown" in ln
+                        for ln in lvl_lines
+                    ),
+                    f"gate:scoped_budget_{lvl}_keeps_late_unknown",
+                )
+                self.assertTrue(
+                    any("tests/test_ok_00.py" in ln and "exit=0" in ln and "未解決" not in ln for ln in lvl_lines),
+                    f"gate:scoped_budget_{lvl}_keeps_exit0_entries",
+                )
+
+        # 2b. Independent session_files prioritization check (unmasked from levels check).
+        with self.subTest(case="work_state_budget_32_prioritizes_unresolved_evidence"):
+            unsorted_l2_lines = [
+                f"tests/test_ok_{i:02d}.py / exit=0 / scope=full / rev=rev_ok / cond=os=linux"
+                for i in range(34)
+            ] + [
+                "tests/test_fail_34.py / 未解決 / exit=2 / scope=full / rev=rev_fail / cond=os=linux",
+                "tests/test_unk_35.py / 結果未確認 / exit=unknown / scope=full / rev=rev_unk / cond=os=linux",
+            ]
+            ws_unsorted = session_files.extract_work_state_update(
+                rows_many,
+                {"l2": "\n".join(unsorted_l2_lines)},
+                is_task=True,
+            )
+            self.assertEqual(len(ws_unsorted.work_facts), 32, "gate:scoped_budget_ws_bounded_32")
+            self.assertTrue(
+                any("tests/test_fail_34.py" in f and "未解決" in f for f in ws_unsorted.work_facts),
+                "gate:scoped_budget_ws_prioritizes_failure",
+            )
+            self.assertTrue(
+                any("tests/test_unk_35.py" in f and "結果未確認" in f for f in ws_unsorted.work_facts),
+                "gate:scoped_budget_ws_prioritizes_unknown",
+            )
+            ws_prog = dict(ws_unsorted.progress)
+            self.assertEqual(ws_prog.get("tests/test_fail_34.py"), "unresolved", "gate:scoped_budget_ws_prog_fail")
+            self.assertEqual(ws_prog.get("tests/test_unk_35.py"), "unresolved", "gate:scoped_budget_ws_prog_unk")
+
+        # 3. Same scope with >4 runs: earlier unresolved run stays in bounded 4-run L2 summary list.
+        with self.subTest(case="same_scope_l2_run_budget_retains_unresolved"):
+            rows_flaky: list[dict[str, Any]] = [
+                {"role": "user", "content": "Re-run flaky test on rev_flaky."},
+                *self._make_scoped_test_run_pair(
+                    "call_flaky_fail",
+                    target="tests/test_flaky.py",
+                    scope="full",
+                    revision="rev_flaky",
+                    condition="os=linux",
+                    content=json.dumps({"output": "failed once", "exit_code": 1, "error": None}),
+                ),
+            ]
+            for idx in range(5):
+                rows_flaky.extend(
+                    self._make_scoped_test_run_pair(
+                        f"call_flaky_zero_{idx}",
+                        target="tests/test_flaky.py",
+                        scope="full",
+                        revision="rev_flaky",
+                        condition="os=linux",
+                        content=json.dumps({"output": f"zero {idx}", "exit_code": 0, "error": None}),
+                    )
+                )
+            rows_flaky.append({"role": "user", "content": "Check runs."})
+            res_flaky = selection.compile_for_budget(rows_flaky, window=64000)
+            l2_flaky = res_flaky.levels.get("l2", "")
+            self.assertIn("未解決", l2_flaky, "gate:scoped_flaky_l2_unresolved")
+            self.assertIn("runs=6 [", l2_flaky, "gate:scoped_flaky_l2_reports_total_runs")
+            runs_bracket = l2_flaky.split("[", 1)[1].rsplit("]", 1)[0]
+            bracket_entries = [e.strip() for e in runs_bracket.split(";") if e.strip()]
+            self.assertEqual(len(bracket_entries), 4, "gate:scoped_flaky_l2_bounded_4_runs")
+            self.assertTrue(
+                any("exit=1" in e for e in bracket_entries),
+                "gate:scoped_flaky_l2_retains_exit1_in_bounded_runs",
+            )
+            self.assertEqual(
+                sum(1 for e in bracket_entries if "exit=0" in e),
+                3,
+                "gate:scoped_flaky_l2_keeps_3_recent_exit0_alongside_exit1",
+            )
+
+    def test_scoped_test_run_raw_identity_distinguishes_slash_and_underscore_collisions(
+        self,
+    ) -> None:
+        """Group and persist scoped test runs by raw identity before lossy display: a/b vs a_b (revision and condition) and prefix-colliding truncated revisions stay distinct across selection levels and session_files work state (expected RED against R3)."""
+        import selection
+        import session_files
+
+        # 1. Revision collision: "a/b" (exit=1) vs "a_b" (exit=0) on the same target.
+        with self.subTest(case="revision_slash_vs_underscore"):
+            rows_rev = [
+                {"role": "user", "content": "Compare revisions a/b and a_b."},
+                *self._make_scoped_test_run_pair(
+                    "call_rev_slash_fail",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision="a/b",
+                    condition="os=linux",
+                    content=json.dumps({"output": "branch a/b failed", "exit_code": 1, "error": None}),
+                ),
+                *self._make_scoped_test_run_pair(
+                    "call_rev_under_zero",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision="a_b",
+                    condition="os=linux",
+                    content=json.dumps({"output": "branch a_b zero", "exit_code": 0, "error": None}),
+                ),
+                {"role": "user", "content": "Report both revisions separately."},
+            ]
+            res_rev = selection.compile_for_budget(rows_rev, window=64000)
+            for lvl in ("l0", "l1", "l2"):
+                lvl_lines = res_rev.levels.get(lvl, "").splitlines()
+                self.assertEqual(len(lvl_lines), 2, f"gate:collision_rev_{lvl}_two_distinct_entries")
+                slash_lines = [ln for ln in lvl_lines if "rev=a/b" in ln]
+                under_lines = [ln for ln in lvl_lines if "rev=a_b" in ln]
+                self.assertEqual(len(slash_lines), 1, f"gate:collision_rev_{lvl}_one_slash_entry")
+                self.assertEqual(len(under_lines), 1, f"gate:collision_rev_{lvl}_one_underscore_entry")
+                self.assertIn("未解決", slash_lines[0], f"gate:collision_rev_{lvl}_slash_unresolved")
+                self.assertIn("exit=1", slash_lines[0], f"gate:collision_rev_{lvl}_slash_exit1")
+                self.assertIn("exit=0", under_lines[0], f"gate:collision_rev_{lvl}_under_exit0")
+                self.assertNotIn("未解決", under_lines[0], f"gate:collision_rev_{lvl}_under_not_unresolved")
+                self.assertNotIn("exit=1", under_lines[0], f"gate:collision_rev_{lvl}_under_no_exit1")
+
+            ws_rev = session_files.extract_work_state_update(rows_rev, res_rev.levels, is_task=True)
+            self.assertEqual(len(ws_rev.work_facts), 2, "gate:collision_rev_ws_two_distinct_facts")
+            self.assertTrue(
+                any("rev=a/b" in f and "未解決" in f and "exit=1" in f for f in ws_rev.work_facts),
+                "gate:collision_rev_ws_keeps_slash_unresolved",
+            )
+            self.assertTrue(
+                any(
+                    "rev=a_b" in f and "exit=0" in f and "未解決" not in f and "exit=1" not in f
+                    for f in ws_rev.work_facts
+                ),
+                "gate:collision_rev_ws_keeps_underscore_distinct",
+            )
+            self.assertEqual(ws_rev.targets, ("tests/test_auth.py",), "gate:collision_rev_ws_single_target")
+            self.assertEqual(
+                dict(ws_rev.progress).get("tests/test_auth.py"),
+                "unresolved",
+                "gate:collision_rev_ws_target_unresolved",
+            )
+            doc_scope = session_files.DocumentScope(
+                home=str(self.root),
+                principal="local_user",
+                access_scope="private",
+                agent_id="agent_collision",
+                session_id="sess_collision_rev",
+            )
+            rendered = session_files.render_session_detail_doc(doc_scope, ws_rev.work_facts)
+            parsed_facts = session_files.parse_session_detail_doc(rendered, doc_scope)
+            self.assertEqual(parsed_facts, ws_rev.work_facts, "gate:collision_rev_doc_roundtrip_exact")
+
+        # 2. Condition collision: "env=a/b" (exit=1) vs "env=a_b" (exit=0).
+        with self.subTest(case="condition_slash_vs_underscore"):
+            rows_cond = [
+                {"role": "user", "content": "Compare conditions env=a/b and env=a_b."},
+                *self._make_scoped_test_run_pair(
+                    "call_cond_slash_fail",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision="rev1",
+                    condition="env=a/b",
+                    content=json.dumps({"output": "env a/b failed", "exit_code": 1, "error": None}),
+                ),
+                *self._make_scoped_test_run_pair(
+                    "call_cond_under_zero",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision="rev1",
+                    condition="env=a_b",
+                    content=json.dumps({"output": "env a_b zero", "exit_code": 0, "error": None}),
+                ),
+                {"role": "user", "content": "Report both conditions."},
+            ]
+            res_cond = selection.compile_for_budget(rows_cond, window=64000)
+            for lvl in ("l0", "l1", "l2"):
+                lvl_lines = res_cond.levels.get(lvl, "").splitlines()
+                self.assertEqual(len(lvl_lines), 2, f"gate:collision_cond_{lvl}_two_distinct_entries")
+                self.assertTrue(
+                    any("cond=env=a/b" in ln and "未解決" in ln and "exit=1" in ln for ln in lvl_lines),
+                    f"gate:collision_cond_{lvl}_slash_unresolved",
+                )
+                self.assertTrue(
+                    any(
+                        "cond=env=a_b" in ln and "exit=0" in ln and "未解決" not in ln and "exit=1" not in ln
+                        for ln in lvl_lines
+                    ),
+                    f"gate:collision_cond_{lvl}_under_exit0",
+                )
+            ws_cond = session_files.extract_work_state_update(rows_cond, res_cond.levels, is_task=True)
+            self.assertEqual(len(ws_cond.work_facts), 2, "gate:collision_cond_ws_two_distinct_facts")
+
+        # 3. Long truncated revision collision (>40 chars sharing identical prefix).
+        with self.subTest(case="long_revision_truncation_collision"):
+            shared_prefix = "rev_" + ("x" * 38)
+            rows_long = [
+                {"role": "user", "content": "Compare two long revisions sharing a 40-char prefix."},
+                *self._make_scoped_test_run_pair(
+                    "call_long_fail",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision=f"{shared_prefix}_fail_1",
+                    condition="os=linux",
+                    content=json.dumps({"output": "long fail", "exit_code": 1, "error": None}),
+                ),
+                *self._make_scoped_test_run_pair(
+                    "call_long_zero",
+                    target="tests/test_auth.py",
+                    scope="full",
+                    revision=f"{shared_prefix}_zero_2",
+                    condition="os=linux",
+                    content=json.dumps({"output": "long zero", "exit_code": 0, "error": None}),
+                ),
+                {"role": "user", "content": "Report both long revisions."},
+            ]
+            res_long = selection.compile_for_budget(rows_long, window=64000)
+            for lvl in ("l0", "l1", "l2"):
+                lvl_lines = res_long.levels.get(lvl, "").splitlines()
+                self.assertEqual(len(lvl_lines), 2, f"gate:collision_long_{lvl}_two_distinct_entries")
+                self.assertTrue(
+                    any("未解決" in ln and "exit=1" in ln for ln in lvl_lines),
+                    f"gate:collision_long_{lvl}_keeps_fail",
+                )
+                self.assertTrue(
+                    any("exit=0" in ln and "未解決" not in ln and "exit=1" not in ln for ln in lvl_lines),
+                    f"gate:collision_long_{lvl}_keeps_zero",
+                )
+            ws_long = session_files.extract_work_state_update(rows_long, res_long.levels, is_task=True)
+            self.assertEqual(len(ws_long.work_facts), 2, "gate:collision_long_ws_two_distinct_facts")
+            self.assertTrue(
+                any("未解決" in f and "exit=1" in f for f in ws_long.work_facts),
+                "gate:collision_long_ws_keeps_fail",
+            )
+            self.assertTrue(
+                any("exit=0" in f and "未解決" not in f and "exit=1" not in f for f in ws_long.work_facts),
+                "gate:collision_long_ws_keeps_zero",
+            )
+
+    def test_scoped_test_run_long_exit_facts_preserve_scope_identity_and_avoid_merge(
+        self,
+    ) -> None:
+        """Reserve scope/rev/cond identity before bounding long exit lists and preserve same-scope unresolved precedence across levels and persisted work facts."""
+        import selection
+        import session_files
+
+        def _compile_and_extract(
+            run_specs: list[tuple[str, str, str, str, int]],
+        ) -> tuple[list[dict[str, Any]], Any, Any]:
+            rows: list[dict[str, Any]] = [{"role": "user", "content": "Run scoped long-exit checks."}]
+            for cid, target, rev, cond, exit_code in run_specs:
+                rows.extend(
+                    self._make_scoped_test_run_pair(
+                        cid,
+                        target=target,
+                        scope="full",
+                        revision=rev,
+                        condition=cond,
+                        content=json.dumps({"output": f"out {cid}", "exit_code": exit_code, "error": None}),
+                    )
+                )
+            rows.append({"role": "user", "content": "Report scoped outcomes."})
+            res = selection.compile_for_budget(rows, window=64000)
+            ws = session_files.extract_work_state_update(rows, res.levels, is_task=True)
+            return rows, res, ws
+
+        def _assert_persisted_roundtrip(
+            case_label: str,
+            ws: Any,
+            *,
+            gate_prefix: str,
+        ) -> None:
+            doc_home = self.root / f"long_exits_doc_home_{case_label}"
+            doc_home.mkdir(mode=0o700, exist_ok=True)
+            doc_scope = session_files.DocumentScope(
+                home=os.path.realpath(str(doc_home)),
+                principal="local_user",
+                access_scope="private",
+                agent_id="agent_long_exits",
+                session_id=f"sess_long_exits_{case_label}",
+            )
+            rendered = session_files.render_session_detail_doc(doc_scope, ws.work_facts)
+            parsed = session_files.parse_session_detail_doc(rendered, doc_scope)
+            self.assertEqual(parsed, ws.work_facts, f"{gate_prefix}_doc_roundtrip_exact")
+            session_files.save_scoped_documents(doc_scope, ws)
+            loaded = session_files.load_scoped_documents(doc_scope)
+            self.assertEqual(loaded.session_facts, ws.work_facts, f"{gate_prefix}_persisted_doc_roundtrip_exact")
+
+        def _assert_balanced_brackets(lines: list[str] | tuple[str, ...], gate_prefix: str) -> None:
+            for idx, ln in enumerate(lines):
+                depth = 0
+                for ch in ln:
+                    if ch == "[":
+                        depth += 1
+                    elif ch == "]":
+                        depth -= 1
+                        self.assertGreaterEqual(depth, 0, f"{gate_prefix}_line{idx}_no_unmatched_close_bracket")
+                self.assertEqual(depth, 0, f"{gate_prefix}_line{idx}_balanced_structural_brackets")
+
+        # 1. Many distinct exits (1..200 per revision on the same target) reserve scope/rev/cond identity before bounding exits so 512-char bounds never merge distinct keys.
+        with self.subTest(case="many_distinct_exits_preserve_scope_identity_and_avoid_merge"):
+            many_rev_specs: list[tuple[str, str, str, str, int]] = []
+            for rev_name in ("rev_many_alpha", "rev_many_beta"):
+                for code in range(1, 201):
+                    many_rev_specs.append(
+                        (f"call_{rev_name}_{code}", "tests/test_auth.py", rev_name, "os=linux", code)
+                    )
+            _, res_many_rev, ws_many_rev = _compile_and_extract(many_rev_specs)
+            for lvl in ("l0", "l1", "l2"):
+                lvl_lines = res_many_rev.levels.get(lvl, "").splitlines()
+                self.assertEqual(len(lvl_lines), 2, f"gate:long_exits_many_rev_{lvl}_two_distinct_entries")
+                self.assertTrue(
+                    all(len(ln) <= 512 for ln in lvl_lines),
+                    f"gate:long_exits_many_rev_{lvl}_bounded_512",
+                )
+                self.assertTrue(
+                    any(
+                        "未解決" in ln and "exit=1" in ln and "scope=full" in ln
+                        and "rev=rev_many_alpha" in ln and "cond=os=linux" in ln
+                        for ln in lvl_lines
+                    ),
+                    f"gate:long_exits_many_rev_{lvl}_preserves_alpha_identity",
+                )
+                self.assertTrue(
+                    any(
+                        "未解決" in ln and "exit=1" in ln and "scope=full" in ln
+                        and "rev=rev_many_beta" in ln and "cond=os=linux" in ln
+                        for ln in lvl_lines
+                    ),
+                    f"gate:long_exits_many_rev_{lvl}_preserves_beta_identity",
+                )
+                _assert_balanced_brackets(lvl_lines, f"gate:long_exits_many_rev_{lvl}")
+
+            self.assertEqual(len(ws_many_rev.work_facts), 2, "gate:long_exits_many_rev_ws_no_key_merge")
+            self.assertTrue(
+                any("rev=rev_many_alpha" in f and "scope=full" in f and "cond=os=linux" in f for f in ws_many_rev.work_facts),
+                "gate:long_exits_many_rev_ws_keeps_alpha",
+            )
+            self.assertTrue(
+                any("rev=rev_many_beta" in f and "scope=full" in f and "cond=os=linux" in f for f in ws_many_rev.work_facts),
+                "gate:long_exits_many_rev_ws_keeps_beta",
+            )
+            _assert_persisted_roundtrip("many_exits_rev", ws_many_rev, gate_prefix="gate:long_exits_many_rev")
+
+        # 2. Direct work-fact lines group same-scope unresolved evidence and bound oversized exits without merging distinct revisions.
+        with self.subTest(case="direct_work_fact_lines_group_same_scope_and_bound_oversized_exits"):
+            ws_dir_same = session_files.extract_work_state_update(
+                [],
+                {
+                    "l2": "\n".join(
+                        [
+                            "tests/test_auth.py / exit=0 / scope=full / rev=rev1 / cond=os=linux",
+                            "tests/test_auth.py / 未解決 / exit=1 / scope=full / rev=rev1 / cond=os=linux",
+                        ]
+                    )
+                },
+                is_task=True,
+            )
+            self.assertEqual(len(ws_dir_same.work_facts), 1, "gate:long_exits_direct_same_raw_groups_safely")
+            self.assertIn("未解決", ws_dir_same.work_facts[0], "gate:long_exits_direct_same_raw_prefers_unresolved")
+
+            # Direct lines with oversized exit lists preserve scope/rev identity instead of truncating and merging.
+            oversized_exits = ",".join(str(c) for c in range(1, 201))
+            ws_dir_many = session_files.extract_work_state_update(
+                [],
+                {
+                    "l2": "\n".join(
+                        [
+                            f"tests/test_auth.py / 未解決 / exit={oversized_exits} / scope=full / rev=rev_direct_a / cond=os=linux",
+                            f"tests/test_auth.py / 未解決 / exit={oversized_exits} / scope=full / rev=rev_direct_b / cond=os=linux",
+                        ]
+                    )
+                },
+                is_task=True,
+            )
+            self.assertEqual(len(ws_dir_many.work_facts), 2, "gate:long_exits_direct_many_exits_no_merge")
+            self.assertTrue(
+                all(len(f) <= 512 for f in ws_dir_many.work_facts),
+                "gate:long_exits_direct_many_exits_bounded_512",
+            )
+            self.assertTrue(
+                any("rev=rev_direct_a" in f and "scope=full" in f for f in ws_dir_many.work_facts),
+                "gate:long_exits_direct_many_exits_keeps_a",
+            )
+            self.assertTrue(
+                any("rev=rev_direct_b" in f and "scope=full" in f for f in ws_dir_many.work_facts),
+                "gate:long_exits_direct_many_exits_keeps_b",
+            )
+
+    def test_same_turn_ambiguous_prose_beyond_empty_tool_groups_and_separate_turn_positive(
+        self,
+    ) -> None:
+        """Same-turn ambiguous prose (standalone assistant and prose-bearing tool_group) beyond truly neutral intervening empty tool_groups in BOTH backward and forward directions is protected from aux flattening and whole-pair drop for both error and comparison evidence, while separate-turn prose and named separate-turn tool pairs still reduce and drop cleanly."""
+        import selection
+
+        for ev_kind in ("error_exit", "comparison_read"):
+            # Build evidence turn after a separate earlier turn and before separate later turns.
+            # Intervening prose-free tool groups use matched foreground terminal exit=0 test runs
+            # (priority 1 so compile_for_budget retains them into engine.py, and has_unresolved=False
+            # so they are truly neutral rather than protected evidence sources themselves).
+            def _build_evidence_and_separate_rows(
+                *,
+                for_drop_pressure: bool,
+                sep_count: int,
+                sep_words: int,
+                user_pad_text: str = "",
+            ) -> list[dict[str, Any]]:
+                rows: list[dict[str, Any]] = [
+                    {"role": "system", "content": "You are a code auditing assistant."},
+                    {"role": "user", "content": "HEAD_USER_00: start audit." + user_pad_text},
+                    {"role": "assistant", "content": "HEAD_ASST_00: ready."},
+                    # Separate earlier turn (positive control: eligible for aux & drop).
+                    {"role": "user", "content": "SEP_BEFORE_USER: inspect old helper."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "SEP_BEFORE_TOOL_PROSE: reading old helper "
+                            + ("before_note " * (12 if for_drop_pressure else 80))
+                        ),
+                        "tool_calls": [
+                            {
+                                "id": "call_sep_before",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/sep/before.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_sep_before",
+                        "name": "read_file",
+                        "content": "FILE src/sep/before.py exit=0\n" + ("sep_before_body " * sep_words),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "SEP_BEFORE_STANDALONE_PROSE: old helper observation "
+                            + ("before_obs " * (12 if for_drop_pressure else 120))
+                        ),
+                    },
+                    # Protected-evidence turn with truly neutral intervening empty tool_groups in BOTH directions.
+                    {"role": "user", "content": f"EVIDENCE_TURN_USER_{ev_kind}: check auth state."},
+                    {
+                        "role": "assistant",
+                        "content": "SAME_TURN_BEFORE_STANDALONE_PROSE: hypothesis before empty step.",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "SAME_TURN_BEFORE_TOOL_PROSE: checking pre-evidence file.",
+                        "tool_calls": [
+                            {
+                                "id": "call_before_prose",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": '{"path": "src/ev/before_prose.py"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_before_prose",
+                        "name": "read_file",
+                        "content": "FILE src/ev/before_prose.py exit=0\n" + ("pre_prose_body " * 60),
+                    },
+                    *self._make_scoped_test_run_pair(
+                        "call_before_empty",
+                        target="tests/test_before_empty.py",
+                        scope="full",
+                        revision="rev_empty_ok",
+                        condition="os=linux",
+                        content=json.dumps(
+                            {
+                                "output": "before_empty_body " * sep_words,
+                                "exit_code": 0,
+                                "error": None,
+                            }
+                        ),
+                    ),
+                ]
+                if ev_kind == "error_exit":
+                    rows.extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_protected_ev",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "terminal",
+                                            "arguments": '{"command": "python scripts/check_ev.py"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": "call_protected_ev",
+                                "name": "terminal",
+                                "content": json.dumps(
+                                    {
+                                        "output": "PROTECTED_EV_ERROR_SENTINEL: auth failure\n",
+                                        "exit_code": 1,
+                                        "error": None,
+                                    }
+                                ),
+                            },
+                        ]
+                    )
+                else:
+                    rows.extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_protected_cmp_a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": '{"path": "src/ev/compare.py"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": "call_protected_cmp_a",
+                                "name": "read_file",
+                                "content": "FILE src/ev/compare.py\nCOMPARE_VERSION_ALPHA = 1\n",
+                            },
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_protected_cmp_b",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": '{"path": "src/ev/compare.py"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": "call_protected_cmp_b",
+                                "name": "read_file",
+                                "content": "FILE src/ev/compare.py\nCOMPARE_VERSION_BETA = 2\n",
+                            },
+                        ]
+                    )
+                rows.extend(
+                    [
+                        *self._make_scoped_test_run_pair(
+                            "call_after_empty",
+                            target="tests/test_after_empty.py",
+                            scope="full",
+                            revision="rev_empty_ok",
+                            condition="os=linux",
+                            content=json.dumps(
+                                {
+                                    "output": "after_empty_body " * sep_words,
+                                    "exit_code": 0,
+                                    "error": None,
+                                }
+                            ),
+                        ),
+                        {
+                            "role": "assistant",
+                            "content": "SAME_TURN_AFTER_TOOL_PROSE: interpreting result after empty step.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_after_prose",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path": "src/ev/after_prose.py"}',
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_after_prose",
+                            "name": "read_file",
+                            "content": "FILE src/ev/after_prose.py exit=0\n" + ("post_prose_body " * 60),
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "SAME_TURN_AFTER_STANDALONE_PROSE: conclusion after empty step.",
+                        },
+                    ]
+                )
+                # Separate later turns (positive controls for eligible aux flattening AND whole-pair drop).
+                for k in range(sep_count):
+                    rows.extend(
+                        [
+                            {"role": "user", "content": f"SEP_AFTER_USER_{k:02d}: check unrelated {k:02d}."},
+                            {
+                                "role": "assistant",
+                                "content": (
+                                    f"SEP_AFTER_TOOL_PROSE_{k:02d}: reading unrelated {k:02d} "
+                                    + (f"after_note_{k:02d} " * (12 if for_drop_pressure else 80))
+                                ),
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_sep_after_{k:02d}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": f"src/sep/after_{k:02d}.py"}),
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": f"call_sep_after_{k:02d}",
+                                "name": "read_file",
+                                "content": (
+                                    f"FILE src/sep/after_{k:02d}.py exit=0\n"
+                                    + (f"sep_after_body_{k:02d} " * sep_words)
+                                ),
+                            },
+                            {
+                                "role": "assistant",
+                                "content": (
+                                    f"SEP_AFTER_STANDALONE_PROSE_{k:02d}: unrelated note {k:02d} "
+                                    + (f"after_obs_{k:02d} " * (12 if for_drop_pressure else 120))
+                                ),
+                            },
+                        ]
+                    )
+                rows.extend(
+                    [
+                        {"role": "user", "content": "CURRENT_TURN_USER_EV: continue audit."},
+                        {"role": "assistant", "content": "CURRENT_TURN_ASST_EV: ready."},
+                    ]
+                )
+                return rows
+
+            # (a) Aux-enabled manual pass: tests protection BEFORE flattening (aux extraction + rule trim).
+            home_flat = self.root / f"hermes_home_assoc_flat_{ev_kind}"
+            with (
+                self.subTest(evidence=ev_kind, mode="before_flatten_aux"),
+                mock.patch.dict(os.environ, self._isolated_env(home_flat)),
+            ):
+                hermes_src = _require_isolated_offline_host_env()
+                from agent import auxiliary_client as agent_auxiliary_client
+
+                _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _, _agent, eng, eff_budget = self._build_engine(
+                    f"assoc_flat_{ev_kind}",
+                    context_length=64000,
+                    compression_enabled=False,
+                )
+                eng.protect_first_n = 1
+                eng.protect_last_n = 2
+                if eng._stock is not None:
+                    eng._stock.protect_first_n = 1
+                    eng._stock.protect_last_n = 2
+                rows = _build_evidence_and_separate_rows(
+                    for_drop_pressure=False,
+                    sep_count=2,
+                    sep_words=120,
+                )
+                inp = copy.deepcopy(rows)
+                raw_tok = selection.count_messages_tokens(inp)[0]
+                self.assertLess(raw_tok, eff_budget, f"gate:assoc_flat_{ev_kind}_in_window")
+
+                aux_calls, stub_aux = _make_aux_llm_stub("Compact summary of separate-turn prose.")
+                with (
+                    mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                ):
+                    out = eng.compress(inp, current_tokens=raw_tok, force=True)
+                    stock_calls = stock_spy.call_count
+
+                self.assertEqual(stock_calls, 0, f"gate:assoc_flat_{ev_kind}_stock_zero")
+                self.assertEqual(len(aux_calls), 1, f"gate:assoc_flat_{ev_kind}_aux_once")
+                self.assertIsNot(out, inp, f"gate:assoc_flat_{ev_kind}_committed")
+                self.assertLess(selection.count_messages_tokens(out)[0], raw_tok, f"gate:assoc_flat_{ev_kind}_shrunk")
+                self._assert_pairs_intact(out, gate_prefix=f"assoc_flat_{ev_kind}")
+
+                aux_flat = _flatten_rows(aux_calls[0]["messages"])
+                out_flat = _flatten_rows(out)
+                # Confirm intervening empty tool groups were truly unprotected (their bodies were stubbed).
+                self.assertNotIn(
+                    "before_empty_body",
+                    out_flat,
+                    f"gate:assoc_flat_{ev_kind}_before_empty_is_neutral_stubbed",
+                )
+                self.assertNotIn(
+                    "after_empty_body",
+                    out_flat,
+                    f"gate:assoc_flat_{ev_kind}_after_empty_is_neutral_stubbed",
+                )
+                # Same-turn ambiguous prose beyond intervening empty tool_groups stays out of aux and unflattened.
+                for protected_prose in (
+                    "SAME_TURN_BEFORE_STANDALONE_PROSE",
+                    "SAME_TURN_BEFORE_TOOL_PROSE",
+                    "SAME_TURN_AFTER_TOOL_PROSE",
+                    "SAME_TURN_AFTER_STANDALONE_PROSE",
+                ):
+                    self.assertNotIn(
+                        protected_prose,
+                        aux_flat,
+                        f"gate:assoc_flat_{ev_kind}_aux_excludes_{protected_prose}",
+                    )
+                    self.assertIn(
+                        protected_prose,
+                        out_flat,
+                        f"gate:assoc_flat_{ev_kind}_out_keeps_{protected_prose}",
+                    )
+                if ev_kind == "error_exit":
+                    self.assertIn("PROTECTED_EV_ERROR_SENTINEL", out_flat, "gate:assoc_flat_err_kept")
+                else:
+                    self.assertIn("COMPARE_VERSION_ALPHA", out_flat, "gate:assoc_flat_cmp_a_kept")
+                    self.assertIn("COMPARE_VERSION_BETA", out_flat, "gate:assoc_flat_cmp_b_kept")
+                # Separate-turn prose IS eligible and sent to aux + replaced by summary.
+                for eligible_prose in (
+                    "SEP_BEFORE_TOOL_PROSE",
+                    "SEP_BEFORE_STANDALONE_PROSE",
+                    "SEP_AFTER_TOOL_PROSE_00",
+                    "SEP_AFTER_STANDALONE_PROSE_00",
+                ):
+                    self.assertIn(
+                        eligible_prose,
+                        aux_flat,
+                        f"gate:assoc_flat_{ev_kind}_aux_includes_{eligible_prose}",
+                    )
+                    self.assertNotIn(
+                        eligible_prose,
+                        out_flat,
+                        f"gate:assoc_flat_{ev_kind}_out_replaced_{eligible_prose}",
+                    )
+                out_cids = {
+                    tc["id"]
+                    for r in out
+                    if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                    for tc in r["tool_calls"]
+                }
+                self.assertIn("call_before_prose", out_cids, f"gate:assoc_flat_{ev_kind}_keeps_before_prose_pair")
+                self.assertIn("call_after_prose", out_cids, f"gate:assoc_flat_{ev_kind}_keeps_after_prose_pair")
+
+            # (b) Whole-pair drop pressure (both aux-escalation and failing-aux mechanical fallback):
+            # prove retained floor fits budget, all-stubs exceeds budget even after dropping the
+            # first 3 droppable pairs, intervening neutral groups reach engine.py, call_before_prose
+            # and call_after_prose NEVER drop, and named separate-turn pairs DO drop.
+            for drop_mode in ("aux_escalation_drop", "failing_aux_mechanical_drop"):
+                home_drop = self.root / f"hermes_home_assoc_drop_{ev_kind}_{drop_mode}"
+                with (
+                    self.subTest(evidence=ev_kind, mode=drop_mode),
+                    mock.patch.dict(os.environ, self._isolated_env(home_drop)),
+                ):
+                    hermes_src = _require_isolated_offline_host_env()
+                    from agent import auxiliary_client as agent_auxiliary_client
+
+                    _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                    _, _agent, eng, eff_budget = self._build_engine(
+                        f"assoc_drop_{ev_kind}_{drop_mode}",
+                        context_length=64000,
+                        compression_enabled=False,
+                    )
+                    eng.protect_first_n = 1
+                    eng.protect_last_n = 2
+                    if eng._stock is not None:
+                        eng._stock.protect_first_n = 1
+                        eng._stock.protect_last_n = 2
+
+                    drop_sep_count = 36
+                    drop_sep_words = 120
+                    drop_stub_summary_text = "Compact summary of separate turns."
+                    base_rows = _build_evidence_and_separate_rows(
+                        for_drop_pressure=True,
+                        sep_count=drop_sep_count,
+                        sep_words=drop_sep_words,
+                    )
+                    keep_ids = (
+                        {"call_before_prose", "call_after_prose", "call_protected_ev"}
+                        if ev_kind == "error_exit"
+                        else {"call_before_prose", "call_after_prose", "call_protected_cmp_a", "call_protected_cmp_b"}
+                    )
+                    stub_row_ids = {"call_before_prose", "call_after_prose"}
+                    early_droppable_ids = {"call_sep_before", "call_before_empty", "call_after_empty"}
+
+                    def _build_floor_and_stub_views(
+                        candidate_rows: list[dict[str, Any]],
+                        *,
+                        omit_head_user: bool = False,
+                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+                        floor_rows: list[dict[str, Any]] = []
+                        all_stubs_rows: list[dict[str, Any]] = []
+                        after_early3_rows: list[dict[str, Any]] = []
+                        summary_added = False
+                        for r in candidate_rows:
+                            if omit_head_user and r is candidate_rows[1]:
+                                continue
+                            role = r.get("role")
+                            if role in ("system", "user"):
+                                floor_rows.append(r)
+                                all_stubs_rows.append(r)
+                                after_early3_rows.append(r)
+                            elif role == "assistant" and not r.get("tool_calls"):
+                                is_fixed_asst = (
+                                    drop_mode == "failing_aux_mechanical_drop"
+                                    or "SAME_TURN_" in str(r.get("content", ""))
+                                    or "HEAD_ASST_00" in str(r.get("content", ""))
+                                    or "CURRENT_TURN_ASST_EV" in str(r.get("content", ""))
+                                )
+                                if is_fixed_asst:
+                                    floor_rows.append(r)
+                                    all_stubs_rows.append(r)
+                                    after_early3_rows.append(r)
+                                elif not summary_added:
+                                    sum_row = {
+                                        "role": "assistant",
+                                        "content": f"[HCC COMPACTED SUMMARY]\n{drop_stub_summary_text}",
+                                    }
+                                    floor_rows.append(sum_row)
+                                    all_stubs_rows.append(sum_row)
+                                    after_early3_rows.append(sum_row)
+                                    summary_added = True
+                            elif role == "assistant" and r.get("tool_calls"):
+                                tc_id = r["tool_calls"][0]["id"]
+                                if tc_id in keep_ids:
+                                    floor_rows.append(r)
+                                    all_stubs_rows.append(r)
+                                    after_early3_rows.append(r)
+                                else:
+                                    stub_asst = (
+                                        {**r, "content": ""}
+                                        if drop_mode == "aux_escalation_drop"
+                                        else r
+                                    )
+                                    all_stubs_rows.append(stub_asst)
+                                    if tc_id not in early_droppable_ids:
+                                        after_early3_rows.append(stub_asst)
+                            elif role == "tool":
+                                tc_id = r.get("tool_call_id")
+                                if tc_id in keep_ids:
+                                    floor_rows.append(r)
+                                    stub_t = {**r, "content": "[tool]"} if tc_id in stub_row_ids else r
+                                    all_stubs_rows.append(stub_t)
+                                    after_early3_rows.append(stub_t)
+                                else:
+                                    stub_t = {**r, "content": "[tool]"}
+                                    all_stubs_rows.append(stub_t)
+                                    if tc_id not in early_droppable_ids:
+                                        after_early3_rows.append(stub_t)
+                        return floor_rows, all_stubs_rows, after_early3_rows
+
+                    non_pad_fixed, _, _ = _build_floor_and_stub_views(base_rows, omit_head_user=True)
+                    pad_goal = eff_budget - 450
+                    sized_head_user = self._sized_text_for_token_goal(
+                        "HEAD_USER_00: start audit. ",
+                        pad_goal,
+                        non_pad_fixed,
+                        {"role": "user", "content": ""},
+                    )
+                    pad_suffix = sized_head_user[len("HEAD_USER_00: start audit.") :]
+                    rows_drop = _build_evidence_and_separate_rows(
+                        for_drop_pressure=True,
+                        sep_count=drop_sep_count,
+                        sep_words=drop_sep_words,
+                        user_pad_text=pad_suffix,
+                    )
+                    inp_drop = copy.deepcopy(rows_drop)
+                    raw_tok = selection.count_messages_tokens(inp_drop)[0]
+                    floor_rows, all_stubs_rows, after_early3_rows = _build_floor_and_stub_views(inp_drop)
+                    retained_floor_tok = selection.count_messages_tokens(floor_rows)[0]
+                    all_stubs_tok = selection.count_messages_tokens(all_stubs_rows)[0]
+                    after_early3_tok = selection.count_messages_tokens(after_early3_rows)[0]
+
+                    self.assertGreater(raw_tok, eff_budget, f"gate:assoc_drop_{ev_kind}_{drop_mode}_over_budget")
+                    self.assertLessEqual(
+                        retained_floor_tok,
+                        eff_budget,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_retained_floor_fits_budget",
+                    )
+                    self.assertGreater(
+                        all_stubs_tok,
+                        eff_budget,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_all_stubs_over_budget",
+                    )
+                    self.assertGreater(
+                        after_early3_tok,
+                        eff_budget,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_must_drop_later_separate_pair",
+                    )
+
+                    pre_compile = selection.compile_for_budget(inp_drop, window=eff_budget)
+                    pre_cand = pre_compile.rows if pre_compile.rows is not None else pre_compile.candidate
+                    self.assertIsNotNone(pre_cand, f"gate:assoc_drop_{ev_kind}_{drop_mode}_pre_candidate_present")
+                    assert pre_cand is not None
+                    pre_cids = {
+                        tc["id"]
+                        for r in pre_cand
+                        if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                        for tc in r["tool_calls"]
+                    }
+                    self.assertIn(
+                        "call_before_empty",
+                        pre_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_before_empty_reaches_engine",
+                    )
+                    self.assertIn(
+                        "call_after_empty",
+                        pre_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_after_empty_reaches_engine",
+                    )
+
+                    if drop_mode == "aux_escalation_drop":
+                        aux_calls, stub_aux = _make_aux_llm_stub(drop_stub_summary_text)
+                    else:
+                        aux_calls, stub_aux = _make_failing_aux_llm_stub(
+                            RuntimeError("synthetic aux unavailable")
+                        )
+
+                    with (
+                        mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
+                        mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=stub_aux),
+                    ):
+                        out_drop = eng.compress(inp_drop, current_tokens=raw_tok, force=True)
+                        stock_calls = stock_spy.call_count
+
+                    self.assertEqual(stock_calls, 0, f"gate:assoc_drop_{ev_kind}_{drop_mode}_stock_zero")
+                    self.assertEqual(len(aux_calls), 1, f"gate:assoc_drop_{ev_kind}_{drop_mode}_aux_once")
+                    self.assertIsNot(out_drop, inp_drop, f"gate:assoc_drop_{ev_kind}_{drop_mode}_committed")
+                    self.assertLess(
+                        len(out_drop),
+                        len(inp_drop),
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_actual_whole_pair_drop",
+                    )
+                    out_tok = selection.count_messages_tokens(out_drop)[0]
+                    self.assertLessEqual(
+                        out_tok,
+                        eff_budget,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_fits_budget",
+                    )
+                    self._assert_pairs_intact(out_drop, gate_prefix=f"assoc_drop_{ev_kind}_{drop_mode}")
+
+                    out_cids = [
+                        tc["id"]
+                        for r in out_drop
+                        if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                        for tc in r["tool_calls"]
+                    ]
+                    orig_cids = [
+                        tc["id"]
+                        for r in inp_drop
+                        if r.get("role") == "assistant" and isinstance(r.get("tool_calls"), list)
+                        for tc in r["tool_calls"]
+                    ]
+                    self.assertLess(
+                        len(out_cids),
+                        len(orig_cids),
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_dropped_eligible_pairs",
+                    )
+                    # Named separate-turn pairs BEFORE and AFTER the evidence turn MUST actually drop.
+                    self.assertNotIn(
+                        "call_sep_before",
+                        out_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_drops_call_sep_before",
+                    )
+                    self.assertNotIn(
+                        "call_sep_after_00",
+                        out_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_drops_call_sep_after_00",
+                    )
+                    # Same-turn associated prose tool pairs MUST survive despite being older than separate-turn pairs.
+                    self.assertIn(
+                        "call_before_prose",
+                        out_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_protects_before_prose_pair",
+                    )
+                    self.assertIn(
+                        "call_after_prose",
+                        out_cids,
+                        f"gate:assoc_drop_{ev_kind}_{drop_mode}_protects_after_prose_pair",
+                    )
+                    out_drop_flat = _flatten_rows(out_drop)
+                    for protected_prose in (
+                        "SAME_TURN_BEFORE_STANDALONE_PROSE",
+                        "SAME_TURN_BEFORE_TOOL_PROSE",
+                        "SAME_TURN_AFTER_TOOL_PROSE",
+                        "SAME_TURN_AFTER_STANDALONE_PROSE",
+                    ):
+                        self.assertIn(
+                            protected_prose,
+                            out_drop_flat,
+                            f"gate:assoc_drop_{ev_kind}_{drop_mode}_keeps_{protected_prose}",
+                        )
+                    if ev_kind == "error_exit":
+                        self.assertIn("PROTECTED_EV_ERROR_SENTINEL", out_drop_flat, "gate:assoc_drop_err_kept")
+                    else:
+                        self.assertIn("COMPARE_VERSION_ALPHA", out_drop_flat, "gate:assoc_drop_cmp_a_kept")
+                        self.assertIn("COMPARE_VERSION_BETA", out_drop_flat, "gate:assoc_drop_cmp_b_kept")
 
 
 if __name__ == "__main__":

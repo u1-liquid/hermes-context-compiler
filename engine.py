@@ -9,7 +9,6 @@ import json
 import logging
 import math
 import os
-import re
 import types
 import weakref
 from typing import Any, Mapping, Optional
@@ -253,11 +252,6 @@ _X2_DIRECT_COMMIT_MAX_TOKEN_RATIO_PCT = 90
 # Default summary target ratio matching pinned stock ContextCompressor (0.20, clamped
 # 0.10..0.80) when no stock delegate is bound (read by host opt-in idle compaction).
 _DEFAULT_SUMMARY_TARGET_RATIO = 0.20
-_AUTHORITY_PROTECT_RE = re.compile(
-    r"許可|承認|待って|保留|停止|禁止|しないで|中止|まだ"
-    r"|\b(?:approve[ds]?|allow(?:ed)?|permit(?:ted)?|revoke[ds]?|forbid(?:den)?|do\s+not|don't|hold\s+off)\b",
-    re.IGNORECASE,
-)
 
 
 def _x2_token_cut_clears_host_margin(
@@ -319,16 +313,6 @@ def _clears_host_recovery_progress(
         input_tokens=eff_input_tokens,
         compiled_tokens=candidate_tokens,
     )
-
-
-def _row_is_summary_row(row: dict[str, Any]) -> bool:
-    """Return True when a row's plain text starts with the HCC compacted summary marker."""
-    return selection._extract_plain_text(row).lstrip().startswith(summarizer.SUMMARY_MARKER)
-
-
-def _unit_has_summary_row(unit: Any, candidate: list[dict[str, Any]]) -> bool:
-    """Return True when any row in an atomic turn unit is an HCC compacted summary row."""
-    return any(_row_is_summary_row(candidate[idx]) for idx in unit.indices)
 
 
 def _row_has_compaction_state(row: dict[str, Any]) -> bool:
@@ -510,7 +494,7 @@ def _apply_rule_trim_to_tool_unit(
     *,
     empty_assistant_prose: bool,
 ) -> tuple[list[dict[str, Any]], set[int]]:
-    """Apply existing Stage 1/2 mechanical trimming rules to one non-protected tool_group unit."""
+    """Apply shared Stage 1 mechanical trimming rules to one non-protected tool_group unit."""
     asst_idx = unit.indices[0]
     asst_row = (
         _empty_assistant_row_prose(candidate[asst_idx])
@@ -526,62 +510,11 @@ def _apply_rule_trim_to_tool_unit(
         trow = row_by_idx.get(item.msg_idx)
         if trow is None:
             continue
-        raw_content = trow.get("content")
-        new_content: Any = None
-        is_single_line_trim = False
-
-        # Stage 1 rules (existing mechanical trimming).
-        if item.has_image and not item.has_error_or_diff:
-            if isinstance(raw_content, list):
-                new_content = selection._strip_image_parts(raw_content)
-        elif item.is_duplicate_read:
-            new_content = selection._compact_tool_stub(item, "duplicate read omitted")
-            is_single_line_trim = True
-        elif item.kind == "search" and not item.has_error_or_diff:
-            new_content = selection._compact_tool_stub(item, "old search omitted")
-            is_single_line_trim = True
-        elif item.kind == "command" and item.exit_code == 0 and not item.has_error_or_diff:
-            new_content = selection._compact_tool_stub(item, "verbose success omitted")
-            is_single_line_trim = True
-        elif item.kind == "write" and item.exit_code == 0 and not item.has_error_or_diff:
-            new_content = selection._compact_tool_stub(item, "completed write omitted")
-            is_single_line_trim = True
-        elif item.kind == "test_run" and item.test_run is not None and item.test_run.superseded:
-            new_content = selection._compact_tool_stub(item, "cleared by matching full pass")
-            is_single_line_trim = True
-
-        # Stage 2 rules (non-active reads & error/diff neighborhood tightening).
-        if new_content is None:
-            if item.is_non_active_read:
-                new_content = selection._compact_tool_stub(item, "non-active read omitted")
-                is_single_line_trim = True
-            elif (
-                item.kind != "test_run"
-                and item.has_error_or_diff
-                and not item.is_comparison_read
-            ):
-                trimmed_text = selection._extract_error_neighborhood(item.text, radius=2)
-                if len(trimmed_text) < len(item.text):
-                    new_content = trimmed_text
-
-        if new_content is not None and new_content != raw_content:
-            trial_row = dict(trow)
-            trial_row["content"] = new_content
-            old_tok = selection.count_messages_tokens([trow])[0]
-            new_tok = selection.count_messages_tokens([trial_row])[0]
-            shorter = (
-                new_tok < old_tok
-                or (
-                    new_tok == old_tok
-                    and isinstance(raw_content, str)
-                    and isinstance(new_content, str)
-                    and len(new_content) < len(raw_content)
-                )
-            )
-            if shorter:
-                trow["content"] = new_content
-                if is_single_line_trim:
-                    single_line_trimmed.add(item.msg_idx)
+        new_content, is_single_line_trim = selection._stage1_tool_replacement(item, trow)
+        if new_content is not None and selection._replacement_is_shorter(trow, new_content):
+            trow["content"] = new_content
+            if is_single_line_trim:
+                single_line_trimmed.add(item.msg_idx)
 
     out_rows = [asst_row] + [row_by_idx[idx] for idx in unit.indices[1:]]
     return out_rows, single_line_trimmed
@@ -593,7 +526,7 @@ def _apply_deterministic_stub_to_tool_unit(
     *,
     single_line_trimmed: set[int],
 ) -> list[dict[str, Any]]:
-    """Escalate one non-protected tool_group unit from Stage 1/2 trim to deterministic one-line stubs."""
+    """Escalate one non-protected tool_group unit from Stage 1 trim to deterministic one-line stubs."""
     asst_row = copy.deepcopy(trimmed_rows[0])
     row_by_idx: dict[int, dict[str, Any]] = {
         idx: copy.deepcopy(trimmed_rows[pos])
@@ -608,22 +541,7 @@ def _apply_deterministic_stub_to_tool_unit(
         if trow is None:
             continue
         stub = selection._deterministic_tool_stub(item)
-        raw_content = trow.get("content")
-        if raw_content == stub:
-            continue
-        trial_row = dict(trow)
-        trial_row["content"] = stub
-        old_tok = selection.count_messages_tokens([trow])[0]
-        new_tok = selection.count_messages_tokens([trial_row])[0]
-        shorter = (
-            new_tok < old_tok
-            or (
-                new_tok == old_tok
-                and isinstance(raw_content, str)
-                and len(stub) < len(raw_content)
-            )
-        )
-        if shorter:
+        if selection._replacement_is_shorter(trow, stub):
             trow["content"] = stub
 
     # Compact oversized tool_calls arguments to a valid JSON object holding only key args.
@@ -676,6 +594,124 @@ def _strip_in_turn_reasoning_if_compacted(
     ]
 
 
+def _is_ambiguous_standalone_assistant_unit(
+    unit: Any,
+    candidate: list[dict[str, Any]],
+) -> bool:
+    """Return True when unit is a plain standalone assistant row structurally indistinguishable from a replayed summary."""
+    if unit.kind != "assistant" or len(unit.indices) != 1:
+        return False
+    row = candidate[unit.indices[0]]
+    if row.get("role") != "assistant" or row.get("type") == "compaction":
+        return False
+    if row.get("tool_calls"):
+        return False
+    if not isinstance(row.get("content"), str):
+        return False
+    if any(k in row for k in _OPAQUE_REASONING_ROW_KEYS):
+        return False
+    if "codex_message_items" in row:
+        return False
+    return True
+
+
+def _tool_group_is_protected_evidence_source(
+    unit: Any,
+    candidate: list[dict[str, Any]],
+    clusters: Mapping[str, Any],
+) -> bool:
+    """Return True when a tool_group carries protected guidance, native state, comparison, or unresolved/error evidence."""
+    if unit.kind != "tool_group":
+        return False
+    if unit.has_native_state or any(_row_has_compaction_state(candidate[idx]) for idx in unit.indices):
+        return True
+    for item in unit.tools:
+        if (
+            item.is_guidance_read
+            and not item.is_superseded_guidance_read
+            and not item.is_archived_guidance_read
+        ):
+            return True
+        if item.is_comparison_read:
+            return True
+        if item.has_error_or_diff and not (
+            item.test_run is not None and item.test_run.superseded
+        ):
+            return True
+        if (
+            item.kind == "test_run"
+            and item.test_run is not None
+            and not item.test_run.superseded
+        ):
+            cl = clusters.get(item.test_run.target or "__unknown__")
+            if cl is not None and cl.has_unresolved:
+                return True
+    return False
+
+
+def _same_turn_associated_prose_units(
+    units: list[Any],
+    candidate: list[dict[str, Any]],
+    clusters: Mapping[str, Any],
+    *,
+    current_turn_start_unit: int | None = None,
+    narrow_active: bool = False,
+    older_in_turn_releasable: set[int] | None = None,
+) -> tuple[set[int], set[int]]:
+    """Identify standalone assistant units and adjacent tool_group units whose prose is structurally associated with a protected tool_group in the same turn.
+
+    Covers both historical turns and the current turn, walking in both directions from each
+    hard-protected evidence/guidance/native-state tool_group until the enclosing user/system
+    turn boundary: protects adjacent standalone assistant neighbors in both directions and
+    immediately adjacent tool_group neighbors while keeping unrelated prose in separate turns
+    (and non-adjacent earlier/later tool exchanges) eligible.
+    """
+    del current_turn_start_unit, narrow_active, older_in_turn_releasable
+    associated_assistants: set[int] = set()
+    associated_tool_groups: set[int] = set()
+    for u in units:
+        if u.kind != "tool_group":
+            continue
+        if not _tool_group_is_protected_evidence_source(u, candidate, clusters):
+            continue
+        associated_tool_groups.add(u.unit_idx)
+        # Walk backward within the same turn to the user/system boundary: protect same-turn
+        # preceding standalone assistant neighbors and the nearest preceding prose-bearing
+        # tool_group (skipping intervening prose-free tool_groups).
+        seen_preceding_prose_tool_group = False
+        for prev_ui in range(u.unit_idx - 1, -1, -1):
+            prev = units[prev_ui]
+            if prev.kind in ("system", "user"):
+                break
+            if prev.kind == "assistant":
+                associated_assistants.add(prev_ui)
+            elif prev.kind == "tool_group":
+                if (
+                    not seen_preceding_prose_tool_group
+                    and selection._assistant_row_has_prose(candidate[prev.indices[0]])
+                ):
+                    associated_tool_groups.add(prev_ui)
+                    seen_preceding_prose_tool_group = True
+        # Walk forward within the same turn to the user/system boundary: protect same-turn
+        # following standalone assistant neighbors and the nearest following prose-bearing
+        # tool_group (skipping intervening prose-free tool_groups).
+        seen_following_prose_tool_group = False
+        for nxt_ui in range(u.unit_idx + 1, len(units)):
+            nxt = units[nxt_ui]
+            if nxt.kind in ("system", "user"):
+                break
+            if nxt.kind == "assistant":
+                associated_assistants.add(nxt_ui)
+            elif nxt.kind == "tool_group":
+                if (
+                    not seen_following_prose_tool_group
+                    and selection._assistant_row_has_prose(candidate[nxt.indices[0]])
+                ):
+                    associated_tool_groups.add(nxt_ui)
+                    seen_following_prose_tool_group = True
+    return associated_assistants, associated_tool_groups
+
+
 def _in_flight_turn_structure(
     candidate: list[dict[str, Any]],
     units: list[Any],
@@ -703,7 +739,7 @@ def _in_flight_turn_structure(
     if latest_step_unit is not None and latest_step_unit > current_turn_start_unit + 1:
         for u in units:
             if current_turn_start_unit < u.unit_idx < latest_step_unit:
-                if u.kind == "system":
+                if u.kind in ("system", "user"):
                     continue
                 if u.has_native_state or any(
                     _row_has_compaction_state(candidate[idx]) for idx in u.indices
@@ -1122,6 +1158,182 @@ class Compiler(ContextEngine):
             return bool(self._stock.has_content_to_compress(messages))
         return True
 
+    def _partition_compaction_units_with_soft_tail(
+        self,
+        candidate: list[dict[str, Any]],
+        *,
+        target_budget: int,
+        manual: bool = False,
+        require_strict_reduction_below: int | None = None,
+        cand_tokens: int | None = None,
+        narrow_current_turn: bool = False,
+    ) -> tuple[list[Any], set[int], list[int], list[int]] | None:
+        """Partition compiled candidate into protected vs non-protected atomic turn units plus remaining soft-tail indices."""
+        units, valid_pairs = selection._group_turns(candidate)
+        if not valid_pairs or not units:
+            return None
+
+        clusters = selection._classify_tools_and_runs(units, candidate)
+        selection._assign_priorities(units, candidate, clusters)
+
+        hard_protected: set[int] = set()
+        current_turn_start_unit, latest_step_unit, older_in_turn_releasable = (
+            _in_flight_turn_structure(candidate, units)
+        )
+        narrow_active = bool(narrow_current_turn and older_in_turn_releasable)
+
+        for u in units:
+            if u.kind in ("system", "user"):
+                hard_protected.add(u.unit_idx)
+                continue
+            if u.has_native_state or any(_row_has_compaction_state(candidate[idx]) for idx in u.indices):
+                hard_protected.add(u.unit_idx)
+                continue
+            # Protect guidance, comparison, error/diff, and unresolved test_run evidence
+            # BEFORE tier-2 narrowing so in-turn unresolved/comparison evidence is never released.
+            if u.kind == "tool_group" and _tool_group_is_protected_evidence_source(
+                u, candidate, clusters
+            ):
+                hard_protected.add(u.unit_idx)
+                continue
+            if narrow_active and u.unit_idx in older_in_turn_releasable:
+                # Prefer dropping older-history units (priority 3..0) before older in-turn steps.
+                u.priority = -1
+                continue
+            if u.kind == "tool_group" and any(item.is_current_evidence for item in u.tools):
+                hard_protected.add(u.unit_idx)
+                continue
+
+        if current_turn_start_unit is not None:
+            if narrow_active and latest_step_unit is not None:
+                hard_protected.add(current_turn_start_unit)
+                for u in units:
+                    if u.unit_idx >= latest_step_unit:
+                        hard_protected.add(u.unit_idx)
+            else:
+                for u in units:
+                    if u.unit_idx >= current_turn_start_unit:
+                        hard_protected.add(u.unit_idx)
+        else:
+            hard_protected.add(units[-1].unit_idx)
+
+        associated_assistants, _associated_tool_groups = _same_turn_associated_prose_units(
+            units,
+            candidate,
+            clusters,
+            current_turn_start_unit=current_turn_start_unit,
+            narrow_active=narrow_active,
+            older_in_turn_releasable=older_in_turn_releasable,
+        )
+        hard_protected.update(associated_assistants)
+
+        effective_older_releasable = older_in_turn_releasable - hard_protected
+
+        raw_first = getattr(self, "protect_first_n", 3)
+        protect_first_n = raw_first if isinstance(raw_first, int) and not isinstance(raw_first, bool) and raw_first >= 0 else 3
+        raw_last = getattr(self, "protect_last_n", 6)
+        protect_last_n = raw_last if isinstance(raw_last, int) and not isinstance(raw_last, bool) and raw_last >= 1 else 6
+
+        non_sys_head = 0
+        for u in units:
+            if u.kind == "system":
+                hard_protected.add(u.unit_idx)
+                continue
+            if narrow_active and u.unit_idx in effective_older_releasable:
+                break
+            if non_sys_head < protect_first_n:
+                hard_protected.add(u.unit_idx)
+                if not _is_ambiguous_standalone_assistant_unit(u, candidate):
+                    non_sys_head += len(u.indices)
+            else:
+                break
+
+        effective_older_releasable = older_in_turn_releasable - hard_protected
+
+        tail_protected_set: set[int] = set()
+        tail_msg_count = 0
+        for u in reversed(units):
+            if tail_msg_count < protect_last_n:
+                tail_protected_set.add(u.unit_idx)
+                tail_msg_count += len(u.indices)
+            else:
+                break
+
+        protected_set = set(hard_protected) | tail_protected_set
+        soft_tail_oldest = [
+            ui for ui in sorted(tail_protected_set) if ui not in hard_protected
+        ]
+
+        if target_budget > 0:
+            if manual:
+                relax_limit = target_budget
+                if cand_tokens is not None and cand_tokens > 0:
+                    relax_limit = min(relax_limit, cand_tokens - 1)
+                if (
+                    require_strict_reduction_below is not None
+                    and require_strict_reduction_below > 0
+                ):
+                    relax_limit = min(relax_limit, require_strict_reduction_below - 1)
+                relax_limit = max(0, relax_limit)
+                summary_margin = min(
+                    summarizer.DEFAULT_SUMMARY_MAX_TOKENS * 2,
+                    max(summarizer.DEFAULT_SUMMARY_MAX_TOKENS, relax_limit // 4),
+                )
+            else:
+                relax_limit = target_budget
+                summary_margin = (
+                    min(512, max(128, target_budget // 16))
+                    if target_budget >= 512
+                    else min(64, max(16, target_budget // 4))
+                )
+            if soft_tail_oldest:
+                def _protected_token_estimate() -> int:
+                    if narrow_active and current_turn_start_unit is not None:
+                        prot_rows = [
+                            _strip_row_opaque_reasoning(candidate[idx])
+                            if u.unit_idx >= current_turn_start_unit
+                            else candidate[idx]
+                            for u in units
+                            if u.unit_idx in protected_set
+                            for idx in u.indices
+                        ]
+                    else:
+                        prot_rows = [
+                            candidate[idx]
+                            for u in units
+                            if u.unit_idx in protected_set
+                            for idx in u.indices
+                        ]
+                    return selection.count_messages_tokens(prot_rows)[0]
+
+                prot_tokens = _protected_token_estimate()
+                while soft_tail_oldest and (
+                    prot_tokens + summary_margin > relax_limit
+                    or (
+                        narrow_active
+                        and bool(effective_older_releasable)
+                        and effective_older_releasable.issubset(protected_set)
+                    )
+                ):
+                    relaxed_ui = soft_tail_oldest.pop(0)
+                    protected_set.discard(relaxed_ui)
+                    if (
+                        manual
+                        and units[relaxed_ui].kind == "user"
+                        and soft_tail_oldest
+                        and soft_tail_oldest[0] == relaxed_ui + 1
+                        and units[relaxed_ui + 1].kind == "assistant"
+                    ):
+                        paired_asst_ui = soft_tail_oldest.pop(0)
+                        protected_set.discard(paired_asst_ui)
+                    prot_tokens = _protected_token_estimate()
+
+        non_protected_indices = [
+            u.unit_idx for u in units if u.unit_idx not in protected_set
+        ]
+        remaining_soft_tail = [ui for ui in soft_tail_oldest if ui in protected_set]
+        return units, protected_set, non_protected_indices, remaining_soft_tail
+
     def _partition_compaction_units(
         self,
         candidate: list[dict[str, Any]],
@@ -1147,183 +1359,21 @@ class Compiler(ContextEngine):
         In tier 2 (``narrow_current_turn=True``), used only when tier 1 cannot fit because the
         current turn itself is too large, hard protection inside the in-flight turn narrows to
         the turn's starting user row, the latest assistant step (with its tool calls and tool
-        results), and any genuine native compaction checkpoint; older in-turn steps become
-        summarizable/droppable as whole atomic units (dropped after older-history units).
+        results), any genuine native compaction checkpoint, and protected guidance/comparison/
+        unresolved evidence; older eligible in-turn steps become summarizable/droppable as whole
+        atomic units (dropped after older-history units).
         """
-        units, valid_pairs = selection._group_turns(candidate)
-        if not valid_pairs or not units:
-            return None
-
-        clusters = selection._classify_tools_and_runs(units, candidate)
-        selection._assign_priorities(units, candidate, clusters)
-
-        hard_protected: set[int] = set()
-        current_turn_start_unit, latest_step_unit, older_in_turn_releasable = (
-            _in_flight_turn_structure(candidate, units)
+        detailed = self._partition_compaction_units_with_soft_tail(
+            candidate,
+            target_budget=target_budget,
+            manual=manual,
+            require_strict_reduction_below=require_strict_reduction_below,
+            cand_tokens=cand_tokens,
+            narrow_current_turn=narrow_current_turn,
         )
-        narrow_active = bool(narrow_current_turn and older_in_turn_releasable)
-
-        for u in units:
-            if u.kind == "system":
-                hard_protected.add(u.unit_idx)
-                continue
-            if u.has_native_state or any(_row_has_compaction_state(candidate[idx]) for idx in u.indices):
-                hard_protected.add(u.unit_idx)
-                continue
-            if narrow_active and u.unit_idx in older_in_turn_releasable:
-                # Prefer dropping older-history units (priority 3..0) before older in-turn steps.
-                u.priority = -1
-                continue
-            if u.kind == "tool_group":
-                for item in u.tools:
-                    if (
-                        item.is_guidance_read
-                        and not item.is_superseded_guidance_read
-                        and not item.is_archived_guidance_read
-                    ):
-                        hard_protected.add(u.unit_idx)
-                        break
-                    if item.is_current_evidence or item.is_comparison_read:
-                        hard_protected.add(u.unit_idx)
-                        break
-                    if item.has_error_or_diff and not (
-                        item.test_run is not None and item.test_run.superseded
-                    ):
-                        hard_protected.add(u.unit_idx)
-                        break
-                    if (
-                        item.kind == "test_run"
-                        and item.test_run is not None
-                        and not item.test_run.superseded
-                    ):
-                        cl = clusters.get(item.test_run.target or "__unknown__")
-                        if cl is not None and cl.has_unresolved:
-                            hard_protected.add(u.unit_idx)
-                            break
-                continue
-            if u.kind == "assistant":
-                row = candidate[u.indices[0]]
-                if not _row_is_summary_row(row):
-                    text = selection._extract_plain_text(row)
-                    if selection._ERROR_OR_DIFF_RE.search(text):
-                        hard_protected.add(u.unit_idx)
-                continue
-            if u.kind == "user":
-                text = selection._extract_plain_text(candidate[u.indices[0]])
-                unquoted = selection._QUOTED_TEXT_RE.sub("", text)
-                if _AUTHORITY_PROTECT_RE.search(unquoted):
-                    hard_protected.add(u.unit_idx)
-
-        if current_turn_start_unit is not None:
-            if narrow_active and latest_step_unit is not None:
-                hard_protected.add(current_turn_start_unit)
-                for u in units:
-                    if u.unit_idx >= latest_step_unit:
-                        hard_protected.add(u.unit_idx)
-            else:
-                for u in units:
-                    if u.unit_idx >= current_turn_start_unit:
-                        hard_protected.add(u.unit_idx)
-        else:
-            hard_protected.add(units[-1].unit_idx)
-
-        raw_first = getattr(self, "protect_first_n", 3)
-        protect_first_n = raw_first if isinstance(raw_first, int) and not isinstance(raw_first, bool) and raw_first >= 0 else 3
-        raw_last = getattr(self, "protect_last_n", 6)
-        protect_last_n = raw_last if isinstance(raw_last, int) and not isinstance(raw_last, bool) and raw_last >= 1 else 6
-
-        non_sys_head = 0
-        for u in units:
-            if u.kind == "system":
-                hard_protected.add(u.unit_idx)
-                continue
-            if narrow_active and u.unit_idx in older_in_turn_releasable:
-                break
-            if _unit_has_summary_row(u, candidate):
-                continue
-            if non_sys_head < protect_first_n:
-                hard_protected.add(u.unit_idx)
-                non_sys_head += len(u.indices)
-            else:
-                break
-
-        tail_protected_set: set[int] = set()
-        tail_msg_count = 0
-        for u in reversed(units):
-            if tail_msg_count < protect_last_n:
-                tail_protected_set.add(u.unit_idx)
-                tail_msg_count += len(u.indices)
-            else:
-                break
-
-        protected_set = set(hard_protected) | tail_protected_set
-
-        if target_budget > 0:
-            if manual:
-                relax_limit = target_budget
-                if cand_tokens is not None and cand_tokens > 0:
-                    relax_limit = min(relax_limit, cand_tokens - 1)
-                if (
-                    require_strict_reduction_below is not None
-                    and require_strict_reduction_below > 0
-                ):
-                    relax_limit = min(relax_limit, require_strict_reduction_below - 1)
-                relax_limit = max(0, relax_limit)
-                summary_margin = min(
-                    summarizer.DEFAULT_SUMMARY_MAX_TOKENS * 2,
-                    max(summarizer.DEFAULT_SUMMARY_MAX_TOKENS, relax_limit // 4),
-                )
-            else:
-                relax_limit = target_budget
-                summary_margin = (
-                    min(512, max(128, target_budget // 16))
-                    if target_budget >= 512
-                    else min(64, max(16, target_budget // 4))
-                )
-            soft_tail_oldest = [
-                ui for ui in sorted(tail_protected_set) if ui not in hard_protected
-            ]
-            if soft_tail_oldest:
-                def _protected_token_estimate() -> int:
-                    if narrow_active and current_turn_start_unit is not None:
-                        prot_rows = [
-                            _strip_row_opaque_reasoning(candidate[idx])
-                            if u.unit_idx >= current_turn_start_unit
-                            else candidate[idx]
-                            for u in units
-                            if u.unit_idx in protected_set
-                            for idx in u.indices
-                        ]
-                    else:
-                        prot_rows = [
-                            candidate[idx]
-                            for u in units
-                            if u.unit_idx in protected_set
-                            for idx in u.indices
-                        ]
-                    return selection.count_messages_tokens(prot_rows)[0]
-
-                prot_tokens = _protected_token_estimate()
-                while soft_tail_oldest and (
-                    prot_tokens + summary_margin > relax_limit
-                    or (narrow_active and older_in_turn_releasable.issubset(protected_set))
-                ):
-                    relaxed_ui = soft_tail_oldest.pop(0)
-                    protected_set.discard(relaxed_ui)
-                    if (
-                        manual
-                        and units[relaxed_ui].kind == "user"
-                        and soft_tail_oldest
-                        and soft_tail_oldest[0] == relaxed_ui + 1
-                        and units[relaxed_ui + 1].kind == "assistant"
-                    ):
-                        paired_asst_ui = soft_tail_oldest.pop(0)
-                        protected_set.discard(paired_asst_ui)
-                    prot_tokens = _protected_token_estimate()
-
-        non_protected_indices = [
-            u.unit_idx for u in units if u.unit_idx not in protected_set
-        ]
+        if detailed is None:
+            return None
+        units, protected_set, non_protected_indices, _remaining_soft_tail = detailed
         return units, protected_set, non_protected_indices
 
     def _mechanical_drop_to_budget(
@@ -1340,9 +1390,10 @@ class Compiler(ContextEngine):
         require_host_progress: bool = False,
         dropped_out: list[int] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Mechanically drop lowest-priority non-protected non-summary atomic units until budget is met.
+        """Mechanically drop eligible non-protected whole tool pairs oldest-first until budget is met.
 
-        Never selects a unit containing an HCC ``SUMMARY_MARKER`` row on any leg.
+        Preserves user rows verbatim and never destructively deletes standalone assistant rows
+        (which are structurally indistinguishable from replayed prior summaries).
         """
         dropped: set[int] = set(pre_dropped) if pre_dropped else set()
         droppable = [
@@ -1350,23 +1401,14 @@ class Compiler(ContextEngine):
             for u in units
             if u.unit_idx not in protected_set
             and u.unit_idx not in dropped
-            and not _unit_has_summary_row(u, candidate)
+            and u.kind == "tool_group"
         ]
         if not droppable:
             return None
 
-        # Drop eligible history tool pairs strictly oldest-first across tool kinds before
-        # history non-tool units (which keep compiler priority) and older in-turn steps.
+        # Drop eligible tool pairs oldest-first: history tool pairs before older in-turn tool pairs.
         droppable.sort(
-            key=lambda u: (
-                (0, 0, 0, u.unit_idx)
-                if (u.priority >= 0 and u.kind == "tool_group")
-                else (
-                    (1, -u.priority, u.drop_tier, u.unit_idx)
-                    if u.priority >= 0
-                    else (2, -u.priority, u.drop_tier, u.unit_idx)
-                )
-            )
+            key=lambda u: (0 if u.priority >= 0 else 1, u.unit_idx)
         )
         newly_dropped: list[int] = []
         for unit in droppable:
@@ -1423,6 +1465,7 @@ class Compiler(ContextEngine):
         window_fallback_budget: int | None = None,
         window_fallback_strict_below: int | None = None,
         tier2_fallback_available: bool = False,
+        soft_tail_remaining: list[int] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         """Execute one compaction pass for a given partition.
 
@@ -1526,8 +1569,38 @@ class Compiler(ContextEngine):
             )
         )
         # Split non-protected units: tool call/result pairs are reduced rule-based only and
-        # NEVER sent to the auxiliary summarizer; auxiliary summarizes only user/assistant prose
-        # (including assistant text beside tool calls, without call args) and prior summary rows.
+        # NEVER sent to the auxiliary summarizer; auxiliary summarizes only eligible prose
+        # (including assistant text beside unprotected tool calls unless structurally associated
+        # with a protected tool_group in the same turn, without call args).
+        current_turn_start_unit, _latest_step_unit, older_in_turn_releasable = (
+            _in_flight_turn_structure(candidate, units)
+        )
+        narrow_active = any(
+            ui in older_in_turn_releasable for ui in non_protected_indices
+        )
+        pass_clusters = selection._build_topic_clusters(
+            [
+                it.test_run
+                for u in units
+                if u.kind == "tool_group"
+                for it in u.tools
+                if it.kind == "test_run" and it.test_run is not None
+            ],
+            "",
+        )
+        associated_assistants, associated_prose_tool_units = _same_turn_associated_prose_units(
+            units,
+            candidate,
+            pass_clusters,
+            current_turn_start_unit=current_turn_start_unit,
+            narrow_active=narrow_active,
+            older_in_turn_releasable=older_in_turn_releasable,
+        )
+        protected_associated_tool_drops = {
+            ui
+            for ui in associated_prose_tool_units
+            if selection._assistant_row_has_prose(candidate[units[ui].indices[0]])
+        }
         non_protected_tool_units = [
             ui for ui in non_protected_indices if units[ui].kind == "tool_group"
         ]
@@ -1537,6 +1610,8 @@ class Compiler(ContextEngine):
         for ui in non_protected_indices:
             u = units[ui]
             if u.kind != "tool_group":
+                if ui in associated_assistants:
+                    continue
                 sanitized_unit_rows = _strip_opaque_reasoning_for_summarizer(
                     [copy.deepcopy(candidate[idx]) for idx in u.indices]
                 )
@@ -1548,6 +1623,8 @@ class Compiler(ContextEngine):
                         first_prose_unit_idx = ui
                     prose_rows_for_aux.extend(formatted_rows)
             else:
+                if ui in associated_prose_tool_units:
+                    continue
                 sanitized_asst = _strip_opaque_reasoning_for_summarizer(
                     [copy.deepcopy(candidate[u.indices[0]])]
                 )[0]
@@ -1588,11 +1665,13 @@ class Compiler(ContextEngine):
             summary_row: dict[str, Any] | None,
             tool_unit_rows: dict[int, list[dict[str, Any]]],
             dropped_tool_units: set[int],
+            active_protected_set: set[int] | None = None,
         ) -> list[dict[str, Any]]:
+            eff_prot = protected_set if active_protected_set is None else active_protected_set
             assembled: list[dict[str, Any]] = []
             inserted = False
             for u in units:
-                if u.unit_idx in protected_set:
+                if u.unit_idx in eff_prot or u.unit_idx in associated_assistants:
                     for idx in u.indices:
                         assembled.append(copy.deepcopy(candidate[idx]))
                     continue
@@ -1720,9 +1799,11 @@ class Compiler(ContextEngine):
             if accepted is not None:
                 return accepted, best_rows, best_tokens, None
 
-            # (c) Whole-pair drop oldest-first (never splitting a pair).
+            # (c) Whole-pair drop oldest-first (never splitting a pair or dropping protected associated prose).
             dropped_tools: set[int] = set()
             for ui in sorted(non_protected_tool_units):
+                if ui in protected_associated_tool_drops:
+                    continue
                 dropped_tools.add(ui)
                 cand_drop = _assemble_rows(
                     summary_row=summary_row,
@@ -1827,56 +1908,96 @@ class Compiler(ContextEngine):
                 return _apply_persistence_identity_rule(messages, prepared), True, bool(summary_text)
 
         # 2. No-summary fallback: apply rule-based tool trimming and deterministic stubbing
-        # first (without dropping units), then drop non-protected non-summary units in
-        # compiler priority order (older history before older in-turn steps).
-        fallback_stubbed_map: dict[int, list[dict[str, Any]]] | None = None
-        if non_protected_tool_units:
-            fb_trimmed_map: dict[int, list[dict[str, Any]]] = {}
-            fb_trimmed_flags: dict[int, set[int]] = {}
-            for ui in non_protected_tool_units:
+        # first (without dropping units), relaxing eligible soft-tail tool units with actual
+        # unsummarized fallback cost under pressure before escalating to oldest-first whole-pair drop.
+        fb_protected_set: set[int] = set(protected_set)
+        fb_non_protected_tool_units: list[int] = list(non_protected_tool_units)
+        fb_soft_tail_tools: list[int] = [
+            ui
+            for ui in (soft_tail_remaining or ())
+            if ui in fb_protected_set and units[ui].kind == "tool_group"
+        ]
+        fb_eff_limit = target_budget
+        if (
+            require_strict_reduction_below is not None
+            and require_strict_reduction_below > 0
+        ):
+            fb_eff_limit = min(fb_eff_limit, require_strict_reduction_below - 1)
+        fb_eff_limit = max(0, fb_eff_limit)
+
+        def _accepts_no_summary_candidate(
+            raw_rows: list[dict[str, Any]],
+        ) -> list[dict[str, Any]] | None:
+            prepared = _strip_in_turn_reasoning_if_compacted(messages, raw_rows)
+            tok, _ = selection.count_messages_tokens(prepared)
+            fits_budget = tok <= target_budget
+            fits_strict = (
+                require_strict_reduction_below is None
+                or tok < require_strict_reduction_below
+            )
+            fits_host_progress = (
+                not require_host_progress
+                or _clears_host_recovery_progress(
+                    messages,
+                    prepared,
+                    input_tokens=require_strict_reduction_below,
+                    candidate_tokens=tok,
+                )
+            )
+            if fits_budget and fits_strict and fits_host_progress:
+                return prepared
+            return None
+
+        def _actual_fallback_fixed_tokens(active_prot: set[int]) -> int:
+            fixed_rows: list[dict[str, Any]] = []
+            for u in units:
+                if u.unit_idx in active_prot or u.kind != "tool_group":
+                    for idx in u.indices:
+                        row = candidate[idx]
+                        if (
+                            narrow_active
+                            and current_turn_start_unit is not None
+                            and u.unit_idx >= current_turn_start_unit
+                        ):
+                            row = _strip_row_opaque_reasoning(row)
+                        fixed_rows.append(row)
+            return selection.count_messages_tokens(fixed_rows)[0]
+
+        def _build_fb_maps(
+            tool_uis: list[int],
+        ) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
+            t_map: dict[int, list[dict[str, Any]]] = {}
+            t_flags: dict[int, set[int]] = {}
+            for ui in tool_uis:
                 t_rows, s1_flags = _apply_rule_trim_to_tool_unit(
                     units[ui],
                     candidate,
                     empty_assistant_prose=False,
                 )
-                fb_trimmed_map[ui] = t_rows
-                fb_trimmed_flags[ui] = s1_flags
-            fallback_stubbed_map = {
+                t_map[ui] = t_rows
+                t_flags[ui] = s1_flags
+            s_map = {
                 ui: _apply_deterministic_stub_to_tool_unit(
                     units[ui],
-                    fb_trimmed_map[ui],
-                    single_line_trimmed=fb_trimmed_flags[ui],
+                    t_map[ui],
+                    single_line_trimmed=t_flags[ui],
                 )
-                for ui in non_protected_tool_units
+                for ui in tool_uis
             }
+            return t_map, s_map
 
-            def _accepts_no_summary_candidate(
-                raw_rows: list[dict[str, Any]],
-            ) -> list[dict[str, Any]] | None:
-                prepared = _strip_in_turn_reasoning_if_compacted(messages, raw_rows)
-                tok, _ = selection.count_messages_tokens(prepared)
-                fits_budget = tok <= target_budget
-                fits_strict = (
-                    require_strict_reduction_below is None
-                    or tok < require_strict_reduction_below
-                )
-                fits_host_progress = (
-                    not require_host_progress
-                    or _clears_host_recovery_progress(
-                        messages,
-                        prepared,
-                        input_tokens=require_strict_reduction_below,
-                        candidate_tokens=tok,
-                    )
-                )
-                if fits_budget and fits_strict and fits_host_progress:
-                    return prepared
-                return None
-
+        def _try_fb_trim_or_stub(
+            active_prot: set[int],
+            tool_uis: list[int],
+        ) -> tuple[list[dict[str, Any]] | None, str, dict[int, list[dict[str, Any]]] | None]:
+            if not tool_uis:
+                return None, "", None
+            t_map, s_map = _build_fb_maps(tool_uis)
             fb_cand_trim = _assemble_rows(
                 summary_row=None,
-                tool_unit_rows=fb_trimmed_map,
+                tool_unit_rows=t_map,
                 dropped_tool_units=set(),
+                active_protected_set=active_prot,
             )
             if not manual:
                 accepted_fb_trim = _accepts_no_summary_candidate(fb_cand_trim)
@@ -1886,18 +2007,12 @@ class Compiler(ContextEngine):
                         if (fb_cand_trim == candidate and can_commit_compiled)
                         else "falling back to rule-based tool trimming"
                     )
-                    _record_summary_fallback(trim_label)
-                    self.compression_count += 1
-                    return (
-                        _apply_persistence_identity_rule(messages, accepted_fb_trim),
-                        True,
-                        bool(summary_text),
-                    )
-
+                    return accepted_fb_trim, trim_label, s_map
             fb_cand_stub = _assemble_rows(
                 summary_row=None,
-                tool_unit_rows=fallback_stubbed_map,
+                tool_unit_rows=s_map,
                 dropped_tool_units=set(),
+                active_protected_set=active_prot,
             )
             accepted_fb_stub = _accepts_no_summary_candidate(fb_cand_stub)
             if accepted_fb_stub is not None:
@@ -1907,19 +2022,47 @@ class Compiler(ContextEngine):
                     stub_label = "falling back to rule-based tool trimming"
                 else:
                     stub_label = "falling back to rule-based tool stubbing"
-                _record_summary_fallback(stub_label)
-                self.compression_count += 1
-                return (
-                    _apply_persistence_identity_rule(messages, accepted_fb_stub),
-                    True,
-                    bool(summary_text),
+                return accepted_fb_stub, stub_label, s_map
+            return None, "", s_map
+
+        accepted_fb, fb_label, fallback_stubbed_map = _try_fb_trim_or_stub(
+            fb_protected_set,
+            fb_non_protected_tool_units,
+        )
+        if accepted_fb is not None:
+            _record_summary_fallback(fb_label)
+            self.compression_count += 1
+            return (
+                _apply_persistence_identity_rule(messages, accepted_fb),
+                True,
+                bool(summary_text),
+            )
+
+        # When actual unsummarized fallback fixed cost exceeds budget, relax eligible soft-tail
+        # tool units oldest-first before dropping any pairs so stubbing can fit without data loss.
+        if fb_soft_tail_tools and _actual_fallback_fixed_tokens(fb_protected_set) > fb_eff_limit:
+            while fb_soft_tail_tools:
+                relaxed_ui = fb_soft_tail_tools.pop(0)
+                fb_protected_set.discard(relaxed_ui)
+                fb_non_protected_tool_units.append(relaxed_ui)
+                accepted_fb, fb_label, fallback_stubbed_map = _try_fb_trim_or_stub(
+                    fb_protected_set,
+                    fb_non_protected_tool_units,
                 )
+                if accepted_fb is not None:
+                    _record_summary_fallback(fb_label)
+                    self.compression_count += 1
+                    return (
+                        _apply_persistence_identity_rule(messages, accepted_fb),
+                        True,
+                        bool(summary_text),
+                    )
 
         dropped_unit_ids: list[int] = []
         dropped_rows = self._mechanical_drop_to_budget(
             candidate,
             units,
-            protected_set,
+            fb_protected_set | protected_associated_tool_drops,
             target_budget=target_budget,
             require_strict_reduction_below=require_strict_reduction_below,
             original_messages=messages,
@@ -1927,6 +2070,34 @@ class Compiler(ContextEngine):
             require_host_progress=require_host_progress,
             dropped_out=dropped_unit_ids,
         )
+        while dropped_rows is None and fb_soft_tail_tools:
+            relaxed_ui = fb_soft_tail_tools.pop(0)
+            fb_protected_set.discard(relaxed_ui)
+            fb_non_protected_tool_units.append(relaxed_ui)
+            accepted_fb, fb_label, fallback_stubbed_map = _try_fb_trim_or_stub(
+                fb_protected_set,
+                fb_non_protected_tool_units,
+            )
+            if accepted_fb is not None:
+                _record_summary_fallback(fb_label)
+                self.compression_count += 1
+                return (
+                    _apply_persistence_identity_rule(messages, accepted_fb),
+                    True,
+                    bool(summary_text),
+                )
+            dropped_unit_ids = []
+            dropped_rows = self._mechanical_drop_to_budget(
+                candidate,
+                units,
+                fb_protected_set | protected_associated_tool_drops,
+                target_budget=target_budget,
+                require_strict_reduction_below=require_strict_reduction_below,
+                original_messages=messages,
+                tool_unit_overrides=fallback_stubbed_map,
+                require_host_progress=require_host_progress,
+                dropped_out=dropped_unit_ids,
+            )
         if dropped_rows is not None:
             dropped_only_tools = bool(dropped_unit_ids) and all(
                 units[ui].kind == "tool_group" for ui in dropped_unit_ids
@@ -2022,7 +2193,7 @@ class Compiler(ContextEngine):
             self.last_compaction_error = msg
             return messages
 
-        tier1_partition = self._partition_compaction_units(
+        tier1_detailed = self._partition_compaction_units_with_soft_tail(
             candidate,
             target_budget=target_budget,
             manual=manual,
@@ -2030,7 +2201,7 @@ class Compiler(ContextEngine):
             cand_tokens=cand_tokens,
             narrow_current_turn=False,
         )
-        if tier1_partition is None:
+        if tier1_detailed is None:
             msg = "cannot safely partition compiled messages without breaking tool pairs"
             logger.warning("%s", msg)
             self.last_compaction_error = msg
@@ -2039,7 +2210,8 @@ class Compiler(ContextEngine):
                 return _apply_persistence_identity_rule(messages, prepared)
             return messages
 
-        tier1_units, tier1_protected_set, tier1_non_protected = tier1_partition
+        tier1_units, tier1_protected_set, tier1_non_protected, tier1_soft_tail = tier1_detailed
+        tier1_partition = (tier1_units, tier1_protected_set, tier1_non_protected)
         _, _, older_in_turn_releasable = _in_flight_turn_structure(candidate, tier1_units)
         has_tier2 = bool(older_in_turn_releasable)
 
@@ -2057,6 +2229,7 @@ class Compiler(ContextEngine):
                 require_host_progress=require_host_progress,
                 window_fallback_budget=window_fallback_budget,
                 window_fallback_strict_below=window_fallback_strict_below,
+                soft_tail_remaining=tier1_soft_tail,
             )
             return result_rows
 
@@ -2117,12 +2290,13 @@ class Compiler(ContextEngine):
                 window_fallback_budget=window_fallback_budget,
                 window_fallback_strict_below=window_fallback_strict_below,
                 tier2_fallback_available=True,
+                soft_tail_remaining=tier1_soft_tail,
             )
             if tier1_committed:
                 return tier1_out
 
         self.last_compaction_error = None
-        tier2_partition = self._partition_compaction_units(
+        tier2_detailed = self._partition_compaction_units_with_soft_tail(
             candidate,
             target_budget=target_budget,
             manual=manual,
@@ -2130,8 +2304,10 @@ class Compiler(ContextEngine):
             cand_tokens=cand_tokens,
             narrow_current_turn=True,
         )
-        if tier2_partition is None:
+        if tier2_detailed is None:
             return messages
+        t2_units, t2_prot, t2_nonprot, tier2_soft_tail = tier2_detailed
+        tier2_partition = (t2_units, t2_prot, t2_nonprot)
         tier2_out, _tier2_committed, _tier2_had_summary = self._compact_partition_pass(
             messages,
             candidate,
@@ -2145,6 +2321,7 @@ class Compiler(ContextEngine):
             require_host_progress=require_host_progress,
             window_fallback_budget=window_fallback_budget,
             window_fallback_strict_below=window_fallback_strict_below,
+            soft_tail_remaining=tier2_soft_tail,
         )
         return tier2_out
 

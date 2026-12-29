@@ -94,7 +94,7 @@ Mode selection reads Hermes's merged read-only configuration (`memory.provider` 
   - Existing legacy level files under `$HERMES_HOME/context-compiler/sessions/<session_id>/{l0,l1,l2}` are no longer read or written by the engine (legacy helper functions remain in `session_files.py` only, and existing legacy files are left untouched and never migrated or deleted by retention cleanup).
   - Directories are created with `0700` permissions and files with `0600` permissions using directory-relative `O_NOFOLLOW` operations and atomic replacement under parent directory `flock`.
   - Each UTF-8 text file carries a scope digest and SHA-256 integrity header so torn, mixed, truncated, foreign, or symlinked entries are rejected cleanly.
-  - No fourth durable marker, raw transcript, raw tool output, secret, raw principal identifier, or persisted permission grant is written to session files or diagnostic logs.
+  - No fourth durable marker, raw transcript, raw tool output, raw principal identifier, or persisted permission grant is written to session files or diagnostic logs.
 
 ### Retention and Safe Cleanup (`cleanup.py`)
 
