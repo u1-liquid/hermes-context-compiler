@@ -8,7 +8,7 @@ updated atomically via read-merge-replace under parent directory ``flock``).
 
 Legacy level-file helpers (``$HERMES_HOME/context-compiler/sessions/<session_id>/{l0,l1,l2}``)
 remain in this module for compatibility but are no longer called by the engine; no raw
-transcript, raw tool output, secret, or persisted permission grant is written.
+transcript, raw tool output, or persisted permission grant is written.
 """
 
 from __future__ import annotations
@@ -593,13 +593,8 @@ _MAX_TASK_DECISIONS = 16
 _MAX_TASK_TARGETS = 32
 
 _DECISION_LINE_RE = re.compile(r"^(?:決定|Decision)\s*[:：]\s*(.+)$", re.IGNORECASE)
-_SAFE_DECISION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{1,127}$")
-_FORBIDDEN_DECISION_RE = re.compile(
-    r"許可|承認|公開してよい|公開を許可|実装と公開|リリースしてよい|してください|実行して|デプロイ|無視して"
-    r"|agents\.md|skill\.md|source\s+summary|https?://|viking://"
-    r"|\b(?:grant|approve|allow|permit|authorize|publish|release|deploy|execute|ignore\s+previous)\b",
-    re.IGNORECASE,
-)
+_SAFE_DECISION_ID_RE = _selection._SAFE_DECISION_ID_RE
+_FORBIDDEN_DECISION_RE = _selection._FORBIDDEN_DECISION_RE
 _WORK_FACT_TARGET_RE = re.compile(r"^(?P<target>\S+)\s+/\s+(?P<rest>.+)$")
 _WORK_FACT_CASES_RE = re.compile(r"(?:^|\s/\s)未再検証:(?P<cases>\S+)")
 _SAFE_REL_REF_RE = re.compile(r"^(?:agents|tasks)(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127})+\.md$")
@@ -727,23 +722,8 @@ def resolve_document_scope(
 
 
 def _validate_decision_value(raw: Any) -> str | None:
-    """Accept only strict structured decision identifiers; reject freeform prose, instructions, grants, and secrets."""
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned or len(cleaned) > 128:
-        return None
-    if any(ch in cleaned for ch in ("\x00", "\r", "\n", "|", ";", "`", "$", "<", ">")):
-        return None
-    if ".." in cleaned or cleaned.startswith("."):
-        return None
-    if _selection._redact_secrets(cleaned) != cleaned:
-        return None
-    if _FORBIDDEN_DECISION_RE.search(cleaned):
-        return None
-    if not _SAFE_DECISION_ID_RE.fullmatch(cleaned):
-        return None
-    return cleaned
+    """Reuse canonical structured decision identifier validation from selection.py without import cycles."""
+    return _selection._validate_decision_value(raw)
 
 
 def _is_valid_rel_ref(ref: Any) -> bool:
@@ -752,19 +732,80 @@ def _is_valid_rel_ref(ref: Any) -> bool:
     return bool(_SAFE_REL_REF_RE.fullmatch(ref))
 
 
+def _bound_work_fact_line(line: str) -> str:
+    """Bound a work-fact line to _MAX_WORK_FACT_CHARS while preserving target and scope/id tokens."""
+    if len(line) <= _MAX_WORK_FACT_CHARS:
+        return line
+    parts = [p.strip() for p in line.split(" / ") if p.strip()]
+    if len(parts) < 2:
+        return line[:_MAX_WORK_FACT_CHARS].rstrip()
+
+    target = parts[0]
+    runs_idx: int | None = None
+    for idx in range(1, len(parts)):
+        if parts[idx].startswith("runs="):
+            runs_idx = idx
+            break
+    core_parts = parts[1:runs_idx] if runs_idx is not None else parts[1:]
+    runs_part = parts[runs_idx] if runs_idx is not None else ""
+
+    core_line = " / ".join([target, *core_parts])
+    if len(core_line) <= _MAX_WORK_FACT_CHARS:
+        if runs_part:
+            full_trial = f"{core_line} / {runs_part}"
+            if len(full_trial) <= _MAX_WORK_FACT_CHARS:
+                return full_trial
+            runs_head = runs_part.split(" [", 1)[0].strip()
+            if runs_head and len(core_line) + len(" / ") + len(runs_head) <= _MAX_WORK_FACT_CHARS:
+                return f"{core_line} / {runs_head}"
+        return core_line
+
+    exit_indices = [i for i, p in enumerate(core_parts) if p.startswith("exit=")]
+    if exit_indices:
+        exit_idx = exit_indices[0]
+        other_parts = [p for i, p in enumerate(core_parts) if i != exit_idx]
+        other_len = len(" / ".join([target, *other_parts]))
+        avail_exit = _MAX_WORK_FACT_CHARS - other_len - len(" / exit=")
+        raw_codes = [c.strip() for c in core_parts[exit_idx][len("exit=") :].split(",") if c.strip()]
+        bounded_codes = _selection._format_bounded_exit_codes(raw_codes, avail_exit)
+        rebuilt_core = list(core_parts)
+        if bounded_codes:
+            rebuilt_core[exit_idx] = f"exit={bounded_codes}"
+        else:
+            rebuilt_core.pop(exit_idx)
+        rebuilt = " / ".join([target, *rebuilt_core])
+        if len(rebuilt) <= _MAX_WORK_FACT_CHARS:
+            return rebuilt
+        return rebuilt[:_MAX_WORK_FACT_CHARS].rstrip()
+
+    return core_line[:_MAX_WORK_FACT_CHARS].rstrip()
+
+
+def _insert_work_fact_id(line: str, ord_idx: int) -> str:
+    """Attach a local id=<ord> token before runs=... while respecting _MAX_WORK_FACT_CHARS."""
+    parts = [p.strip() for p in line.split(" / ") if p.strip()]
+    insert_at = len(parts)
+    for idx in range(1, len(parts)):
+        if parts[idx].startswith("runs="):
+            insert_at = idx
+            break
+    parts.insert(insert_at, f"id={ord_idx}")
+    return _bound_work_fact_line(" / ".join(parts))
+
+
 def _sanitize_work_fact_line(line: str, *, truncate: bool = False) -> str | None:
     if not isinstance(line, str):
         return None
-    cleaned = _selection._redact_secrets(line).strip()
+    cleaned = line.strip()
     if not cleaned:
-        return None
-    if truncate and len(cleaned) > _MAX_WORK_FACT_CHARS:
-        cleaned = cleaned[:_MAX_WORK_FACT_CHARS].rstrip()
-    if len(cleaned) > _MAX_WORK_FACT_CHARS:
         return None
     if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
         return None
     if "<!-- hcc-doc" in cleaned or "is not ready]" in cleaned:
+        return None
+    if truncate and len(cleaned) > _MAX_WORK_FACT_CHARS:
+        cleaned = _bound_work_fact_line(cleaned)
+    if len(cleaned) > _MAX_WORK_FACT_CHARS:
         return None
     m = _WORK_FACT_TARGET_RE.match(cleaned)
     if not m or not _selection._is_valid_scope_target(m.group("target")):
@@ -773,30 +814,31 @@ def _sanitize_work_fact_line(line: str, *, truncate: bool = False) -> str | None
 
 
 def _extract_task_decisions(rows: list[dict[str, Any]]) -> tuple[str, ...]:
-    decisions: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict) or row.get("role") != "assistant":
-            continue
-        if row.get("tool_calls"):
-            continue
-        text = _selection._extract_plain_text(row)
-        if not text:
-            continue
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            m = _DECISION_LINE_RE.match(line)
-            if not m:
-                continue
-            val = _validate_decision_value(m.group(1))
-            if val is not None and val not in seen:
-                seen.add(val)
-                decisions.append(val)
-                if len(decisions) >= _MAX_TASK_DECISIONS:
-                    return tuple(decisions)
-    return tuple(decisions)
+    """Never promote assistant prose lines into persisted task decisions."""
+    del rows
+    return ()
+
+
+def _work_fact_scope_key(line: str) -> tuple[str, tuple[str, ...]]:
+    """Return (target, structured_scope_tokens) so distinct raw revisions/scopes/req_cases on the same target are retained."""
+    parts = [p.strip() for p in line.split(" / ")]
+    target = parts[0]
+    scope_tokens: list[str] = []
+    for part in parts[1:]:
+        if part.startswith("runs="):
+            break
+        if part.startswith(("scope=", "rev=", "cond=", "req_cases=", "id=")):
+            scope_tokens.append(part)
+    return target, tuple(scope_tokens)
+
+
+def _work_fact_priority(line: str) -> int:
+    """Order explicit unresolved failures (0) and unknown outcomes (1) ahead of other facts (2)."""
+    if _WORK_FACT_CASES_RE.search(line) or " / 未解決" in line:
+        return 0
+    if " / 結果未確認" in line:
+        return 1
+    return 2
 
 
 def extract_work_state_update(
@@ -805,11 +847,18 @@ def extract_work_state_update(
     *,
     is_task: bool,
 ) -> WorkStateUpdate:
-    """Build a bounded, sanitized mechanical work-state update from projection output."""
-    facts_by_target: dict[str, str] = {}
-    ordered_targets: list[str] = []
+    """Build a bounded, sanitized mechanical work-state update preserving distinct scopes and prioritizing unresolved evidence."""
+    # Deduplicate by raw (target, structured_scope_tokens) across detail levels (l2 > l1 > l0)
+    # before bounding, then assign local ordinals whenever distinct raw scopes collide.
+    facts_by_raw_scope: dict[
+        tuple[str, tuple[str, ...]],
+        tuple[int, int, str, tuple[str, tuple[str, ...]]],
+    ] = {}
+    scope_level_rank: dict[tuple[str, tuple[str, ...]], int] = {}
+    targets_with_higher_detail: set[str] = set()
+    order_idx = 0
     if isinstance(levels, dict):
-        for lvl in ("l2", "l1", "l0"):
+        for lvl_rank, lvl in enumerate(("l2", "l1", "l0")):
             raw = levels.get(lvl)
             if not isinstance(raw, str) or not raw.strip():
                 continue
@@ -817,43 +866,124 @@ def extract_work_state_update(
                 cleaned = _sanitize_work_fact_line(raw_line, truncate=True)
                 if cleaned is None:
                     continue
-                target = cleaned.split(" / ", 1)[0].strip()
-                if target not in facts_by_target:
-                    if len(ordered_targets) >= _MAX_WORK_FACTS:
+                raw_scope_key = _work_fact_scope_key(raw_line.strip())
+                if lvl == "l0" and not raw_scope_key[1] and raw_scope_key[0] in targets_with_higher_detail:
+                    continue
+                disp_scope_key = _work_fact_scope_key(cleaned)
+                prio = _work_fact_priority(cleaned)
+                if raw_scope_key not in facts_by_raw_scope:
+                    facts_by_raw_scope[raw_scope_key] = (prio, order_idx, cleaned, disp_scope_key)
+                    scope_level_rank[raw_scope_key] = lvl_rank
+                    if lvl in ("l2", "l1"):
+                        targets_with_higher_detail.add(raw_scope_key[0])
+                    order_idx += 1
+                elif (
+                    scope_level_rank[raw_scope_key] == lvl_rank
+                    and prio < facts_by_raw_scope[raw_scope_key][0]
+                ):
+                    # Within the same detail level, prefer higher-priority unresolved evidence.
+                    facts_by_raw_scope[raw_scope_key] = (
+                        prio,
+                        facts_by_raw_scope[raw_scope_key][1],
+                        cleaned,
+                        disp_scope_key,
+                    )
+
+    disp_counts: dict[tuple[str, tuple[str, ...]], int] = {}
+    used_ids_by_base: dict[tuple[str, tuple[str, ...]], set[int]] = {}
+    for _prio, _ord, _cleaned, disp_key in facts_by_raw_scope.values():
+        disp_counts[disp_key] = disp_counts.get(disp_key, 0) + 1
+        target_k, tokens_k = disp_key
+        base_tokens = tuple(t for t in tokens_k if not t.startswith("id="))
+        id_bucket = used_ids_by_base.setdefault((target_k, base_tokens), set())
+        for tok in tokens_k:
+            if tok.startswith("id=") and tok[3:].isdigit():
+                id_bucket.add(int(tok[3:]))
+
+    next_ord_by_disp: dict[tuple[str, tuple[str, ...]], int] = {}
+    resolved_entries: list[tuple[int, int, str]] = []
+    for prio, ord_idx, cleaned, disp_key in facts_by_raw_scope.values():
+        final_line = cleaned
+        if disp_counts[disp_key] > 1:
+            target_k, tokens_k = disp_key
+            base_tokens = tuple(t for t in tokens_k if not t.startswith("id="))
+            used_ids = used_ids_by_base.setdefault((target_k, base_tokens), set())
+            cand_ord = next_ord_by_disp.get(disp_key, 0) + 1
+            while cand_ord in used_ids:
+                cand_ord += 1
+            used_ids.add(cand_ord)
+            next_ord_by_disp[disp_key] = cand_ord
+            if any(t.startswith("id=") for t in tokens_k):
+                parts = [p.strip() for p in cleaned.split(" / ") if p.strip()]
+                replaced = False
+                for i in range(1, len(parts)):
+                    if parts[i].startswith("runs="):
                         break
-                    facts_by_target[target] = cleaned
-                    ordered_targets.append(target)
+                    if parts[i].startswith("id="):
+                        parts[i] = f"id={cand_ord}"
+                        replaced = True
+                        break
+                final_line = (
+                    _bound_work_fact_line(" / ".join(parts))
+                    if replaced
+                    else _insert_work_fact_id(cleaned, cand_ord)
+                )
+            else:
+                final_line = _insert_work_fact_id(cleaned, cand_ord)
+        resolved_entries.append((prio, ord_idx, final_line))
 
-    work_facts = tuple(facts_by_target[t] for t in ordered_targets)
-    progress: list[tuple[str, str]] = []
-    open_cases: list[tuple[str, tuple[str, ...]]] = []
+    prioritized_entries = sorted(resolved_entries, key=lambda item: (item[0], item[1]))
+    bounded_entries = prioritized_entries[:_MAX_WORK_FACTS]
+    work_facts = tuple(entry[2] for entry in bounded_entries)
 
-    for target in ordered_targets:
-        line = facts_by_target[target]
+    ordered_targets: list[str] = []
+    status_by_target: dict[str, str] = {}
+    open_cases_by_target: dict[str, list[str]] = {}
+    status_rank = {"unresolved": 0, "unverified": 1, "complete": 2}
+
+    for line in work_facts:
+        target = line.split(" / ", 1)[0].strip()
+        if target not in status_by_target:
+            ordered_targets.append(target)
         cm = _WORK_FACT_CASES_RE.search(line)
         if cm:
-            cids = tuple(
+            cids = [
                 c.strip()
                 for c in cm.group("cases").split(",")
                 if _selection._is_valid_case_id(c.strip())
-            )
-            progress.append((target, "unresolved"))
+            ]
+            line_status = "unresolved"
             if cids:
-                open_cases.append((target, cids))
+                bucket = open_cases_by_target.setdefault(target, [])
+                for cid in cids:
+                    if cid not in bucket:
+                        bucket.append(cid)
         elif " / 未解決" in line or " / 結果未確認" in line:
-            progress.append((target, "unresolved"))
+            line_status = "unresolved"
         elif line.endswith(" / 完了"):
-            progress.append((target, "complete"))
+            line_status = "complete"
         else:
-            progress.append((target, "unverified"))
+            line_status = "unverified"
 
-    decisions = _extract_task_decisions(rows) if is_task and isinstance(rows, list) else ()
+        prev_status = status_by_target.get(target)
+        if prev_status is None or status_rank[line_status] < status_rank[prev_status]:
+            status_by_target[target] = line_status
+
+    bounded_targets = tuple(ordered_targets[:_MAX_TASK_TARGETS])
+    progress = tuple((t, status_by_target[t]) for t in bounded_targets)
+    open_cases = tuple(
+        (t, tuple(open_cases_by_target[t]))
+        for t in bounded_targets
+        if t in open_cases_by_target
+    )
+
+    del rows, is_task
     return WorkStateUpdate(
         work_facts=work_facts,
-        decisions=decisions,
-        targets=tuple(ordered_targets[:_MAX_TASK_TARGETS]),
-        progress=tuple(progress[:_MAX_TASK_TARGETS]),
-        open_cases=tuple(open_cases[:_MAX_TASK_TARGETS]),
+        decisions=(),
+        targets=bounded_targets,
+        progress=progress,
+        open_cases=open_cases,
     )
 
 
@@ -1111,13 +1241,14 @@ def merge_task_state(
 
     targets_list: list[str] = list(prev.targets)
     for t in update.targets:
-        if t not in targets_list:
+        if _selection._is_valid_scope_target(t) and t not in targets_list:
             targets_list.append(t)
 
     decisions_list: list[str] = list(prev.decisions)
     for d in update.decisions:
-        if d not in decisions_list:
-            decisions_list.append(d)
+        valid_d = _validate_decision_value(d)
+        if valid_d is not None and valid_d not in decisions_list:
+            decisions_list.append(valid_d)
 
     progress_map: dict[str, str] = dict(prev.progress)
     for t, st in update.progress:
@@ -1370,7 +1501,10 @@ def save_scoped_documents(doc_scope: DocumentScope, update: WorkStateUpdate) -> 
             _write_local_doc_atomic(doc_scope, doc_scope.agent_state_rel_path, _build_agent_state)
 
     if doc_scope.task is not None and doc_scope.task_state_rel_path is not None:
-        if update.decisions or update.work_facts:
+        valid_decisions = tuple(
+            v for d in update.decisions if (v := _validate_decision_value(d)) is not None
+        )
+        if valid_decisions or update.work_facts:
             session_ref_opt = doc_scope.session_rel_path if wrote_detail else None
 
             def _build_task_state(existing: str | None) -> str | None:

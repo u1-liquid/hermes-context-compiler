@@ -10,11 +10,6 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-if __package__:
-    from .summarizer import SUMMARY_MARKER
-else:
-    from summarizer import SUMMARY_MARKER
-
 # Rough token estimator matching Hermes's CJK-aware rough heuristic
 # (agent/model_metadata.py: CJK/Kana/Hangul ~1 token/char, other UTF-8 ceil(bytes/4)).
 _CHARS_PER_TOKEN = 4
@@ -24,52 +19,12 @@ _CJK_DENSE_RE = re.compile(
 _PER_MESSAGE_OVERHEAD_TOKENS = 4
 _EARLY_HUGE_TOKEN_THRESHOLD = 350
 
-_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+")
-_RUN_HEADER_RE = re.compile(
-    r"^[ \t]*RUN_RESULT\s+scope=(?P<scope>\S+)\s+target=(?P<target>\S+)\s+"
-    r"revision=(?P<rev>\S+)\s+condition=(?P<cond>.+?)\s+exit=(?P<exit>-?\d+)(?=\s|$)",
-    re.MULTILINE,
-)
-_SUMMARY_FAILED_RE = re.compile(r"^[ \t]*SUMMARY\b.*\bfailed=(\d+)", re.MULTILINE)
-_DIAG_PRIORITY_RE = re.compile(
-    r"traceback|exception|error|fatal|abort|segfault|killed|timeout|assert|fail",
-    re.IGNORECASE,
-)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _PYTHON_PASSTHROUGH_FLAGS = frozenset(
     {"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u", "-v", "-q"}
 )
 _PYTHON_TEST_MODULES = frozenset({"pytest", "unittest", "nose", "nose2", "doctest"})
-_EXIT_CODE_RE = re.compile(
-    r'(?:\bexit(?:_code)?\s*[:=]\s*|"(?:exit_code|returncode)"\s*:\s*)(-?\d+)',
-    re.IGNORECASE,
-)
-_FAIL_LINE_RE = re.compile(
-    r"^\s*(?:FAIL|FAILED|ERROR)\s+([A-Za-z0-9_./:-]+?)\s*(?:[:\-]\s+|\s+-\s+)(.+)$",
-    re.MULTILINE,
-)
-_PASS_LINE_RE = re.compile(
-    r"^\s*(?:PASS|PASSED)\s+([A-Za-z0-9_./:-]+)(?:\s*[:\-]\s*(.*))?$",
-    re.MULTILINE,
-)
-_FILE_HEADER_RE = re.compile(r"^FILE\s+(\S+)", re.MULTILINE)
-_ERROR_OR_DIFF_RE = re.compile(
-    r"(?:^|\b)(?:FAIL|FAILED|ERROR|WARNING|Traceback|Exception|AssertionError|diff --git|@@\s)"
-    r"|未確認|未解決|未再検証|失敗|不一致|想定→|エラー|警告",
-    re.MULTILINE,
-)
-_DIFF_HUNK_HDR_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@")
-_DIFF_FILE_HDR_RE = re.compile(
-    r"^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s|"
-    r"old mode\s|new mode\s|new file mode\s|deleted file mode\s|rename\s|similarity\s|Binary files\s)"
-)
-_RATIONALE_RE = re.compile(
-    r"却下|採用しない|不要|理由|条件|前提|ため、|ので|未確認|未解決|保留|比較"
-)
-_PROGRESS_INTENT_RE = re.compile(r"進捗|状況|ステータス|概要|経過")
-_RELEVANCE_ONLY_RE = re.compile(r"関連有無|関連だけ|関連のみ|影響だけ|他.*だけ分かれば")
-_INVESTIGATE_INTENT_RE = re.compile(r"調査|原因|詳しく|デバッグ|集中|確認")
 _IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 
 _READ_TOOLS = frozenset({"read_file", "view_file", "open_file", "cat_file", "cat"})
@@ -136,183 +91,20 @@ _DIRECT_TEST_RUNNERS = frozenset(
 )
 _WRITE_TOOLS = frozenset({"write_file", "create_file", "save_file", "patch", "edit_file"})
 
-_MAX_RESTART_HINT_TOKENS = 180
-_MAX_STRUCT_FIELD_CHARS = 64
-_MAX_STRUCT_FIELDS_PER_CASE = 4
-
-_SECRET_PEM_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
-_SECRET_AUTH_SCHEME_RE = re.compile(
-    r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
-    re.IGNORECASE,
-)
-_SECRET_JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b"
-)
-_SECRET_KV_RE = re.compile(
-    r"\b(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"id[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|"
-    r"authorization|password|passwd|pwd|token|secret)\s*[:=]\s*"
-    r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)",
-    re.IGNORECASE,
-)
-_SECRET_PREFIX_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{8,}|"
-    r"gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b"
-)
-_SECRET_URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@"
-)
-
-_DIAG_STATUS_LABEL_ALT = "|".join(
-    re.escape(lbl)
-    for lbl in sorted(
-        (
-            "期限切れ時",
-            "期限切れ",
-            "未認証時",
-            "認証失敗時",
-            "権限不足時",
-            "署名不正時",
-            "署名不一致時",
-            "検証失敗時",
-            "タイムアウト時",
-            "競合時",
-            "不正入力時",
-            "トークン失効時",
-            "失効時",
-            "expired",
-            "unauthenticated",
-            "unauthorized",
-            "forbidden",
-            "timeout",
-            "conflict",
-            "invalid",
-            "status",
-            "http",
-            "exit",
-        ),
-        key=len,
-        reverse=True,
-    )
-)
-_STRUCT_JP_STATUS_RE = re.compile(
-    rf"^(?:(?:{_DIAG_STATUS_LABEL_ALT})\s*)?-?\d{{1,4}}想定(?:→|->)-?\d{{1,4}}$"
-)
-_STRUCT_ASCII_STATUS_RE = re.compile(
-    rf"^(?:(?:{_DIAG_STATUS_LABEL_ALT})\s*[:=]?\s*)?"
-    r"(?:(?:expected|exp)\s*[:=]\s*-?\d{1,4}\s*(?:->|→|/|vs|,|\s+)\s*(?:actual|got|act)\s*[:=]\s*-?\d{1,4}"
-    r"|(?:expected|exp)\s+-?\d{1,4}\s*(?:->|→)\s*-?\d{1,4}"
-    r"|-?\d{1,4}\s*(?:->|→)\s*-?\d{1,4})$",
-    re.IGNORECASE,
-)
-_STRUCT_INCIDENT_ID_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*[_-][0-9]{2,8}$"
-)
 _SAFE_HINT_TARGET_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,160}$")
 _SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
-_SAFE_HEX_REVISION_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-_SAFE_OS_IDENTIFIERS = frozenset(
-    {
-        "linux",
-        "mac",
-        "macos",
-        "darwin",
-        "windows",
-        "win32",
-        "freebsd",
-        "openbsd",
-        "netbsd",
-        "android",
-        "ios",
-    }
-)
-_SAFE_OS_CONDITION_RE = re.compile(r"^os=([a-z0-9]{2,16})$")
-_SCOPE_TAG_PREFIX_RE = re.compile(
-    r"^\[rev=(?P<rev>[^,\]]+),(?P<cond>[^,\]]+)\]:(?P<detail>.*)$"
-)
-_L2_UNRESOLVED_LINE_RE = re.compile(
-    r"^(?P<target>\S+)\s+/\s+(?:PASS:.+?\s+/\s+)?未再検証:(?P<cases>\S+)\s+/\s+(?P<rest>.+)$"
-)
 
 
-def _is_valid_scope_target(target: str) -> bool:
-    return bool(
-        isinstance(target, str)
-        and target
-        and target != "__unknown__"
-        and ".." not in target
-        and _SAFE_HINT_TARGET_RE.fullmatch(target)
-    )
-
-
-def _is_valid_case_id(case_id: str) -> bool:
-    return bool(isinstance(case_id, str) and _SAFE_CASE_ID_RE.fullmatch(case_id))
-
-
-def _is_valid_scope_revision(revision: str) -> bool:
-    return bool(isinstance(revision, str) and _SAFE_HEX_REVISION_RE.fullmatch(revision))
-
-
-def _is_valid_scope_condition(condition: str) -> bool:
-    if not isinstance(condition, str):
+def _is_valid_scope_target(target: Any) -> bool:
+    if not isinstance(target, str) or not target or target == "__unknown__" or ".." in target:
         return False
-    m = _SAFE_OS_CONDITION_RE.fullmatch(condition)
-    return bool(m and m.group(1) in _SAFE_OS_IDENTIFIERS)
+    return bool(_SAFE_HINT_TARGET_RE.fullmatch(target))
 
 
-def _validate_scope_metadata_values(
-    revision: str, condition: str
-) -> tuple[str, str] | None:
-    if _is_valid_scope_revision(revision) and _is_valid_scope_condition(condition):
-        return (revision, condition)
-    return None
-
-
-def _validated_scope_metadata(scope_id: tuple[Any, ...]) -> tuple[str, str] | None:
-    if len(scope_id) != 2 or scope_id[0] != "scope":
-        return None
-    scope_tuple = scope_id[1]
-    if not isinstance(scope_tuple, tuple) or len(scope_tuple) != 3:
-        return None
-    target, revision, condition = scope_tuple
-    if not _is_valid_scope_target(target):
-        return None
-    return _validate_scope_metadata_values(revision, condition)
-
-
-def _format_case_detail(
-    case_id: str, scope_meta: tuple[str, str] | None, detail: str
-) -> str:
-    if scope_meta is not None:
-        validated = _validate_scope_metadata_values(scope_meta[0], scope_meta[1])
-        if validated is not None and _is_valid_case_id(case_id):
-            return f"{case_id}[rev={validated[0]},{validated[1]}]:{detail}"
-    return f"{case_id}:{detail}"
-_QUOTED_TEXT_RE = re.compile(r"「[^」]*」|\"[^\"]*\"")
-_CONT_JP_RE = re.compile(
-    r"(?<![A-Za-z0-9_./:-])(?P<case>[A-Za-z0-9_.:/-]{1,64})"
-    r"\s*(?:を\s*(?:続け|継続|再開|引き継)|の\s*(?:続き|継続|再開))"
-)
-_CONT_EN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./:-])(?:continue|resume)\s+(?:(?:case|test)\s+)?"
-    r"(?P<case>[A-Za-z0-9_.:/-]{1,64})(?![A-Za-z0-9_./:-])",
-    re.IGNORECASE,
-)
-_TASK_DECISION_INTENT_RE = re.compile(
-    r"(?:タスク|作業|以前|前回)の?決定|決定(?:事項|内容)?(?:を|も)(?:確認|教えて|見て|引き継)|方針(?:を|も)確認"
-    r"|\b(?:task\s+decision|retained\s+decision|prior\s+decision|confirm\s+(?:the\s+)?decision)\b",
-    re.IGNORECASE,
-)
-_NEXT_WORK_INTENT_RE = re.compile(
-    r"次に何を確認すべき|次に確認すべき|未解決(?:の)?作業(?:を)?確認"
-    r"|\b(?:what\s+should\s+(?:i|we)\s+check\s+next|next\s+unresolved\s+work)\b",
-    re.IGNORECASE,
-)
-_SAFE_DECISION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{1,127}$")
-_MAX_RESTART_TASK_DECISIONS = 8
+def _is_valid_case_id(case_id: Any) -> bool:
+    if not isinstance(case_id, str):
+        return False
+    return bool(_SAFE_CASE_ID_RE.fullmatch(case_id))
 
 
 @dataclass(frozen=True)
@@ -403,6 +195,17 @@ def _hints_digest(hints: tuple[Any, ...]) -> str:
     return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()
 
 
+def _cache_hints_sig(
+    hints: tuple[Any, ...],
+    *,
+    allow_restart_hint: bool,
+    display_tiers: bool,
+) -> str:
+    base = _hints_digest(hints)
+    payload = f"{base}|restart={int(allow_restart_hint)}|display={int(display_tiers)}"
+    return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()
+
+
 class ProjectionCache:
     """Content-addressed, scope-versioned cache for prefix-stable projections.
 
@@ -420,7 +223,16 @@ class ProjectionCache:
         ] = {}
         self._prefixes: dict[
             tuple[str, int],
-            list[tuple[tuple[str, ...], str, list[dict[str, Any]], dict[str, str], frozenset[str]]],
+            list[
+                tuple[
+                    tuple[str, ...],
+                    int,
+                    str,
+                    list[dict[str, Any]],
+                    dict[str, str],
+                    frozenset[str],
+                ]
+            ],
         ] = {}
 
     def invalidate(self, reason: str = "") -> None:
@@ -448,13 +260,17 @@ class ProjectionCache:
         digests: tuple[str, ...],
         hints_sig: str,
         rows: list[dict[str, Any]],
+        *,
+        window: int | None = None,
     ) -> tuple[int, list[dict[str, Any]], dict[str, str], frozenset[str]] | None:
         bucket = self._prefixes.get((scope_key, self.version))
         if not bucket:
             return None
         best: tuple[int, list[dict[str, Any]], dict[str, str], frozenset[str]] | None = None
-        for prev_digests, prev_hints_sig, prev_out, prev_levels, omitted_refs in bucket:
+        for prev_digests, prev_window, prev_hints_sig, prev_out, prev_levels, omitted_refs in bucket:
             if prev_hints_sig != hints_sig:
+                continue
+            if window is not None and prev_window != window:
                 continue
             plen = len(prev_digests)
             if not (0 < plen < len(digests) and digests[:plen] == prev_digests):
@@ -463,9 +279,9 @@ class ProjectionCache:
             suffix_units, suffix_valid = _group_turns(suffix)
             if not suffix_valid:
                 continue
-            # Do not reuse a pruned prefix if the appended suffix refocuses on omitted/degraded
-            # topics/paths, introduces substantive tool/state/intent changes, or adds fresh huge
-            # redundant output needing early trimming.
+            # Do not reuse a pruned prefix if the appended suffix structurally touches
+            # omitted/degraded tool paths/targets, introduces substantive tool/state changes,
+            # or adds fresh huge redundant output needing early trimming.
             if omitted_refs and _suffix_refocuses_omitted(suffix, omitted_refs, suffix_units):
                 continue
             if _suffix_is_substantive(suffix, suffix_units, prev_levels, prefix_rows=rows[:plen]):
@@ -482,8 +298,10 @@ class ProjectionCache:
         digests: tuple[str, ...],
         hints_sig: str,
         rows: list[dict[str, Any]],
+        *,
+        window: int | None = None,
     ) -> tuple[int, list[dict[str, Any]], dict[str, str]] | None:
-        hit = self._lookup_prefix_entry(scope_key, digests, hints_sig, rows)
+        hit = self._lookup_prefix_entry(scope_key, digests, hints_sig, rows, window=window)
         if hit is None:
             return None
         plen, pref_out, pref_levels, _omitted_refs = hit
@@ -521,7 +339,7 @@ class ProjectionCache:
                 pref_digests = digests
                 pref_out = copy.deepcopy(result)
             bucket = self._prefixes.setdefault((scope_key, self.version), [])
-            bucket.append((pref_digests, hints_sig, pref_out, dict(levels), omitted_refs))
+            bucket.append((pref_digests, window, hints_sig, pref_out, dict(levels), omitted_refs))
             if len(bucket) > 16:
                 bucket.pop(0)
 
@@ -610,6 +428,51 @@ def _extract_plain_text(msg: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_restart_user_text(msg: dict[str, Any]) -> str | None:
+    """Extract complete text from a genuine user row for restart parsing; fail closed on unsupported/malformed parts."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out: list[str] = []
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") in ("text", "input_text")
+                and isinstance(part.get("text"), str)
+            ):
+                out.append(part["text"])
+            else:
+                return None
+        return "\n".join(out)
+    return None
+
+
+def _assistant_row_has_prose(row: dict[str, Any]) -> bool:
+    """Return True when an assistant row carries non-empty visible prose (excluding opaque reasoning/tool blocks)."""
+    content = row.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") in (
+                    "tool_use",
+                    "tool_result",
+                    "thinking",
+                    "redacted_thinking",
+                ):
+                    continue
+                if part.get("signature") or part.get("encrypted_content"):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    return True
+            elif isinstance(part, str) and part.strip():
+                return True
+    return False
+
+
 def _has_image_part(msg: dict[str, Any]) -> bool:
     content = msg.get("content")
     if not isinstance(content, list):
@@ -649,11 +512,19 @@ def _is_current_turn_boundary_user(row: dict[str, Any]) -> bool:
     return True
 
 
-def _current_turn_start_index(rows: list[dict[str, Any]]) -> int:
-    """Return the index of the current turn's starting user row, matching host replay boundaries."""
+def _current_turn_boundary_user_index(rows: list[dict[str, Any]]) -> int:
+    """Return the index of the latest genuine user turn boundary, or -1 if none exists."""
     for i in range(len(rows) - 1, -1, -1):
         if _is_current_turn_boundary_user(rows[i]):
             return i
+    return -1
+
+
+def _current_turn_start_index(rows: list[dict[str, Any]]) -> int:
+    """Return the index of the current turn's starting user row, matching host replay boundaries."""
+    boundary_idx = _current_turn_boundary_user_index(rows)
+    if boundary_idx >= 0:
+        return boundary_idx
     return max(
         (i for i, r in enumerate(rows) if isinstance(r, dict) and r.get("role") == "user"),
         default=-1,
@@ -670,17 +541,55 @@ def _strip_image_parts(content: list[Any]) -> list[Any]:
     return out
 
 
-def _parse_json_args(raw: Any) -> dict[str, Any]:
+class _StrictJSONError(ValueError):
+    """Raised when a JSON payload contains duplicate keys or nonfinite constants."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _StrictJSONError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise _StrictJSONError(f"nonfinite JSON constant: {token}")
+
+
+def _parse_strict_json_object(raw: Any) -> dict[str, Any] | None:
+    """Parse a scalar JSON string into a dict, rejecting duplicate keys, nonfinite values, and trailing material."""
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_strict_json_args(raw: Any) -> tuple[dict[str, Any], bool]:
+    """Parse tool call arguments strictly and return (args_dict, is_valid)."""
     if isinstance(raw, dict):
-        return raw
+        return raw, True
     if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return parsed
-        except (ValueError, TypeError):
-            return {}
-    return {}
+        parsed = _parse_strict_json_object(raw)
+        if parsed is not None:
+            return parsed, True
+    return {}, False
+
+
+def _parse_json_args(raw: Any) -> dict[str, Any]:
+    parsed, _valid = _parse_strict_json_args(raw)
+    return parsed
 
 
 def _extract_str_arg(args: dict[str, Any], key: str) -> str:
@@ -706,6 +615,7 @@ class _TestRun:
     revision: str
     condition: str
     exit_code: int | None
+    requested_cases: tuple[str, ...] = ()
     failed_cases: dict[str, str] = field(default_factory=dict)
     passed_cases: set[str] = field(default_factory=set)
     missing_cases: set[str] = field(default_factory=set)
@@ -749,8 +659,8 @@ class _TopicCluster:
     missing_scoped_cases: dict[str, dict[tuple[Any, ...], None]] = field(default_factory=dict)
     unresolved_runs: dict[tuple[Any, ...], str] = field(default_factory=dict)
     has_proven_pass: bool = False
-    relevance: str = "active"  # active | related | background | unrelated
-    requested_level: str = "l2"  # l2 | l1 | l0
+    relevance: str = "active"
+    requested_level: str = "l2"
     emitted_level: str | None = None
     degraded: bool = False
 
@@ -765,166 +675,26 @@ class _TopicCluster:
 
     @property
     def is_complete(self) -> bool:
-        return (not self.has_unresolved) and self.has_proven_pass
+        return False
 
-    def _unresolved_case_keys(self) -> list[str]:
-        if self.unresolved_scoped_cases:
-            return sorted(self.unresolved_scoped_cases)
-        return sorted(self.unresolved_cases)
 
-    def _validated_compact_scoped_details(
-        self, *, require_lossless: bool
-    ) -> list[str] | None:
-        if not _is_valid_scope_target(self.target):
-            return None if require_lossless else []
-        if require_lossless and self.unresolved_runs:
-            return None
-        entries: list[str] = []
-        for cid in sorted(self.unresolved_scoped_cases):
-            scope_map = self.unresolved_scoped_cases[cid]
-            if not scope_map:
-                continue
-            if not _is_valid_case_id(cid):
-                if require_lossless:
-                    return None
-                continue
-            for run_scope_id, raw_detail in scope_map.items():
-                scope_meta = _validated_scope_metadata(run_scope_id)
-                if scope_meta is None:
-                    if require_lossless:
-                        return None
-                    continue
-                cause = (
-                    _lossless_structured_cause(raw_detail)
-                    if require_lossless
-                    else _extract_structured_cause([raw_detail])
-                )
-                if not cause:
-                    if require_lossless:
-                        return None
-                    continue
-                entries.append(_format_case_detail(cid, scope_meta, cause))
-        if require_lossless and self.unresolved_scoped_cases and not entries:
-            return None
-        return entries
+@dataclass(frozen=True)
+class _ToolEvidence:
+    """Source-backed outer structured facts for one paired tool occurrence."""
 
-    def _validated_missing_scoped_details(
-        self, *, require_lossless: bool
-    ) -> list[str] | None:
-        if not self.missing_scoped_cases:
-            return []
-        if require_lossless and not _is_valid_scope_target(self.target):
-            return None
-        entries: list[str] = []
-        for cid in sorted(self.missing_scoped_cases):
-            scopes = self.missing_scoped_cases[cid]
-            if not scopes:
-                continue
-            if not _is_valid_case_id(cid):
-                if require_lossless:
-                    return None
-                continue
-            added_unscoped = False
-            for run_scope_id in scopes:
-                scope_meta = _validated_scope_metadata(run_scope_id)
-                if scope_meta is not None:
-                    entries.append(f"{cid}[rev={scope_meta[0]},{scope_meta[1]}]")
-                else:
-                    if require_lossless:
-                        return None
-                    if not added_unscoped:
-                        entries.append(cid)
-                        added_unscoped = True
-        if require_lossless and not entries:
-            return None
-        return entries
+    outcome: str = "unknown"  # reported_exit | explicit_error | patch_success | skill_view_success | unknown
+    exit_code: int | None = None
+    explicit_error: str = ""
+    no_change: bool = False
+    raw_json: dict[str, Any] | None = None
 
-    def _render_l1_with_details(
-        self,
-        compact_details: list[str],
-        missing_details: list[str] | None = None,
-    ) -> str:
-        parts = [self.target]
-        if self.passed_cases:
-            parts.append(f"PASS:{','.join(sorted(self.passed_cases))}")
-        case_keys = self._unresolved_case_keys()
-        if case_keys:
-            parts.append(f"未再検証:{','.join(case_keys)}")
-            if compact_details:
-                parts.append("; ".join(compact_details))
-        if missing_details:
-            parts.append(f"結果未確認:{'; '.join(missing_details)}")
-        if self.unresolved_runs:
-            parts.append("未解決実行")
-        if not self.has_unresolved:
-            parts.append("完了" if self.is_complete else "未確認")
-        return " / ".join(parts)
-
-    def render_l2(self) -> str:
-        parts = [self.target]
-        if self.passed_cases:
-            parts.append(f"PASS:{','.join(sorted(self.passed_cases))}")
-        case_keys = self._unresolved_case_keys()
-        if case_keys:
-            parts.append(f"未再検証:{','.join(case_keys)}")
-            detail_items: list[str] = []
-            if self.unresolved_scoped_cases:
-                for cid in case_keys:
-                    scope_map = self.unresolved_scoped_cases.get(cid, {})
-                    for run_scope_id, detail in scope_map.items():
-                        scope_meta = _validated_scope_metadata(run_scope_id)
-                        detail_items.append(_format_case_detail(cid, scope_meta, detail))
-            else:
-                detail_items = [f"{c}:{self.unresolved_cases[c]}" for c in case_keys]
-            parts.append("; ".join(detail_items))
-        missing_details = self._validated_missing_scoped_details(require_lossless=False) or []
-        if missing_details:
-            parts.append(f"結果未確認:{'; '.join(missing_details)}")
-        if self.unresolved_runs:
-            parts.append("未解決実行")
-            parts.append("; ".join(self.unresolved_runs.values()))
-        if not self.has_unresolved:
-            parts.append("完了" if self.is_complete else "未確認")
-        return " / ".join(parts)
-
-    def render_l1(self) -> str:
-        compact_details = (
-            self._validated_compact_scoped_details(require_lossless=False) or []
-            if self.unresolved_scoped_cases
-            else []
+    @property
+    def is_error(self) -> bool:
+        return self.outcome == "explicit_error" or (
+            self.outcome == "reported_exit"
+            and self.exit_code is not None
+            and self.exit_code != 0
         )
-        missing_details = self._validated_missing_scoped_details(require_lossless=False) or []
-        return self._render_l1_with_details(compact_details, missing_details)
-
-    def render_l1_for_reduction(self) -> str | None:
-        if not self.has_unresolved:
-            return self.render_l1()
-        if self.unresolved_runs:
-            return None
-        if not self.unresolved_scoped_cases and not self.missing_scoped_cases:
-            return None
-        compact_details: list[str] = []
-        if self.unresolved_scoped_cases:
-            validated_details = self._validated_compact_scoped_details(require_lossless=True)
-            if not validated_details:
-                return None
-            compact_details = validated_details
-        missing_details: list[str] = []
-        if self.missing_scoped_cases:
-            validated_missing = self._validated_missing_scoped_details(require_lossless=True)
-            if not validated_missing:
-                return None
-            missing_details = validated_missing
-        return self._render_l1_with_details(compact_details, missing_details)
-
-    def render_l0(self) -> str:
-        if self.has_unresolved:
-            status = "未解決あり"
-        elif self.is_complete:
-            status = "完了"
-        else:
-            status = "未確認"
-        return f"{self.target} / {status}"
 
 
 @dataclass
@@ -953,6 +723,8 @@ class _ToolItem:
     guidance_label: str = ""
     skill_linked_id: tuple[str, str] | None = None
     is_partial_read: bool = False
+    evidence: _ToolEvidence = field(default_factory=_ToolEvidence)
+    args_valid: bool = True
 
 
 @dataclass
@@ -1040,14 +812,7 @@ def _normalize_rel_path(path: Any) -> str | None:
 
 
 def _parse_json_object(raw_text: str) -> dict[str, Any] | None:
-    stripped = raw_text.lstrip()
-    if not stripped.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except (ValueError, TypeError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    return _parse_strict_json_object(raw_text)
 
 
 def _is_partial_read_item(item: _ToolItem) -> bool:
@@ -1060,21 +825,24 @@ def _is_partial_read_item(item: _ToolItem) -> bool:
     return False
 
 
-def _match_skill_view(item: _ToolItem) -> _SkillViewMatch | None:
-    """Validate a matching successful skill_view main or linked result."""
-    if item.tool_name != _SKILL_VIEW_TOOL or item.has_name_mismatch:
+def _match_skill_view_payload(
+    args: dict[str, Any] | None,
+    parsed: dict[str, Any] | None,
+    *,
+    args_valid: bool = True,
+) -> _SkillViewMatch | None:
+    """Validate matching request and outer JSON identity for a successful skill_view result."""
+    if not args_valid or not isinstance(args, dict) or not isinstance(parsed, dict):
         return None
-    if item.has_error_or_diff or (item.exit_code is not None and item.exit_code != 0):
-        return None
-    parsed = item.raw_json
-    if not isinstance(parsed, dict):
-        return None
-    if parsed.get("success") is not True or parsed.get("error"):
-        return None
-    if not isinstance(parsed.get("content"), str):
+    if (
+        parsed.get("success") is not True
+        or parsed.get("error") is not None
+        or parsed.get("truncated") is True
+        or not isinstance(parsed.get("content"), str)
+    ):
         return None
 
-    req_name_raw = item.args.get("name")
+    req_name_raw = args.get("name")
     res_name_raw = parsed.get("name")
     if not _is_valid_skill_name(req_name_raw) or not _is_valid_skill_name(res_name_raw):
         return None
@@ -1082,7 +850,7 @@ def _match_skill_view(item: _ToolItem) -> _SkillViewMatch | None:
     if res_name_raw.strip() != req_name:
         return None
 
-    raw_req_fp = item.args.get("file_path")
+    raw_req_fp = args.get("file_path")
     if raw_req_fp is not None and not isinstance(raw_req_fp, str):
         return None
     req_fp = raw_req_fp.strip() if isinstance(raw_req_fp, str) else ""
@@ -1130,6 +898,18 @@ def _match_skill_view(item: _ToolItem) -> _SkillViewMatch | None:
         skill_dir=norm_dir,
         declared_refs=tuple(dict.fromkeys(declared)),
     )
+
+
+def _match_skill_view(item: _ToolItem) -> _SkillViewMatch | None:
+    """Validate a matching successful skill_view main or linked result."""
+    if (
+        item.tool_name != _SKILL_VIEW_TOOL
+        or item.has_name_mismatch
+        or item.has_error_or_diff
+        or (item.exit_code is not None and item.exit_code != 0)
+    ):
+        return None
+    return _match_skill_view_payload(item.args, item.raw_json, args_valid=item.args_valid)
 
 
 def _record_skill_view_binding(match: _SkillViewMatch, bindings: _SkillBindings) -> None:
@@ -1240,10 +1020,7 @@ def _collect_skill_bindings_from_rows(rows: list[dict[str, Any]]) -> _SkillBindi
 
 
 def _extract_read_path(item: _ToolItem) -> str:
-    if item.tool_name == _SKILL_VIEW_TOOL:
-        return ""
-    file_hdr = _FILE_HEADER_RE.search(item.text)
-    if item.tool_name not in _READ_TOOLS and not file_hdr:
+    if item.tool_name == _SKILL_VIEW_TOOL or item.has_name_mismatch or item.tool_name not in _READ_TOOLS:
         return ""
     for key in ("path", "file_path", "file"):
         val = item.args.get(key)
@@ -1251,8 +1028,6 @@ def _extract_read_path(item: _ToolItem) -> str:
             return val.strip()
     if isinstance(item.path, str) and item.path.strip():
         return item.path.strip()
-    if file_hdr:
-        return file_hdr.group(1).strip()
     return ""
 
 
@@ -1269,52 +1044,118 @@ class _TurnUnit:
     has_native_state: bool = False
 
 
+def _extract_tool_evidence(
+    *,
+    tool_name: str,
+    raw_content: Any,
+    args: dict[str, Any] | None = None,
+    args_valid: bool = True,
+    has_name_mismatch: bool = False,
+) -> _ToolEvidence:
+    """Extract strict tool-specific outer JSON facts without text heuristics or alias guessing."""
+    parsed = _parse_strict_json_object(raw_content)
+    if has_name_mismatch or parsed is None or not tool_name or (args is not None and not args_valid):
+        return _ToolEvidence(outcome="unknown", raw_json=parsed)
+
+    if tool_name == "terminal":
+        if args is not None:
+            bg = args.get("background")
+            cmd = args.get("command")
+            if (bg is not None and bg is not False) or not isinstance(cmd, str) or not cmd.strip():
+                return _ToolEvidence(outcome="unknown", raw_json=parsed)
+        if (
+            parsed.get("session_id") is not None
+            or parsed.get("pid") is not None
+            or parsed.get("status") is not None
+            or parsed.get("yielded_to_background") not in (None, False)
+        ):
+            return _ToolEvidence(outcome="unknown", raw_json=parsed)
+        has_exit = "exit_code" in parsed
+        raw_exit = parsed.get("exit_code")
+        err_val = parsed.get("error")
+        if (
+            has_exit
+            and type(raw_exit) is int
+            and err_val is None
+            and isinstance(parsed.get("output"), str)
+        ):
+            return _ToolEvidence(outcome="reported_exit", exit_code=raw_exit, raw_json=parsed)
+        if (not has_exit or raw_exit is None) and isinstance(err_val, str) and err_val.strip():
+            return _ToolEvidence(outcome="explicit_error", explicit_error=err_val.strip(), raw_json=parsed)
+        return _ToolEvidence(outcome="unknown", raw_json=parsed)
+
+    if tool_name == "patch":
+        success_val = parsed.get("success")
+        err_val = parsed.get("error")
+        no_change_val = parsed.get("no_change")
+        if no_change_val is not None and type(no_change_val) is not bool:
+            return _ToolEvidence(outcome="unknown", raw_json=parsed)
+        if type(success_val) is bool:
+            if success_val is True:
+                if err_val is not None:
+                    return _ToolEvidence(outcome="unknown", raw_json=parsed)
+                return _ToolEvidence(
+                    outcome="patch_success",
+                    no_change=(no_change_val is True),
+                    raw_json=parsed,
+                )
+            if no_change_val is True or (err_val is not None and not isinstance(err_val, str)):
+                return _ToolEvidence(outcome="unknown", raw_json=parsed)
+            return _ToolEvidence(
+                outcome="explicit_error",
+                explicit_error=err_val.strip() if isinstance(err_val, str) else "",
+                raw_json=parsed,
+            )
+        if (
+            ("success" not in parsed or success_val is None)
+            and no_change_val is None
+            and isinstance(err_val, str)
+            and err_val.strip()
+        ):
+            return _ToolEvidence(outcome="explicit_error", explicit_error=err_val.strip(), raw_json=parsed)
+        return _ToolEvidence(outcome="unknown", raw_json=parsed)
+
+    if tool_name == _SKILL_VIEW_TOOL:
+        if _match_skill_view_payload(args, parsed, args_valid=args_valid) is not None:
+            return _ToolEvidence(outcome="skill_view_success", raw_json=parsed)
+        success_val = parsed.get("success")
+        err_val = parsed.get("error")
+        if success_val is False:
+            if err_val is not None and not isinstance(err_val, str):
+                return _ToolEvidence(outcome="unknown", raw_json=parsed)
+            return _ToolEvidence(
+                outcome="explicit_error",
+                explicit_error=err_val.strip() if isinstance(err_val, str) else "",
+                raw_json=parsed,
+            )
+        if (
+            ("success" not in parsed or success_val is None)
+            and isinstance(err_val, str)
+            and err_val.strip()
+        ):
+            return _ToolEvidence(outcome="explicit_error", explicit_error=err_val.strip(), raw_json=parsed)
+        return _ToolEvidence(outcome="unknown", raw_json=parsed)
+
+    return _ToolEvidence(outcome="unknown", raw_json=parsed)
+
+
 def _unpack_tool_payload(tname: str, ttext: str) -> tuple[str, int | None, bool, str]:
-    """Extract normalized text, exit code, explicit error flag, and path from plain or JSON Hermes tool output."""
-    exit_code: int | None = None
-    explicit_error = False
-    json_path = ""
+    """Extract normalized text and strict outer structured facts for a named tool payload."""
+    evidence = _extract_tool_evidence(
+        tool_name=tname,
+        raw_content=ttext,
+        args=None,
+        args_valid=True,
+        has_name_mismatch=not bool(tname),
+    )
     norm_text = ttext
-
-    stripped = ttext.lstrip()
-    if stripped.startswith("{"):
-        try:
-            parsed = json.loads(stripped)
-        except (ValueError, TypeError):
-            parsed = None
-        if isinstance(parsed, dict):
-            for k in ("exit_code", "returncode", "exit"):
-                v = parsed.get(k)
-                if isinstance(v, int) and not isinstance(v, bool):
-                    exit_code = v
-                    break
-            if parsed.get("error"):
-                explicit_error = True
-            for k in ("path", "file_path", "file"):
-                v = parsed.get(k)
-                if isinstance(v, str) and v:
-                    json_path = v
-                    break
-            if exit_code is None and not explicit_error and tname in _WRITE_TOOLS:
-                if (
-                    parsed.get("status") in ("ok", "success")
-                    or parsed.get("success") is True
-                    or parsed.get("ok") is True
-                ):
-                    exit_code = 0
-            text_chunks: list[str] = []
-            for k in ("output", "stdout", "stderr", "content", "error"):
-                v = parsed.get(k)
-                if isinstance(v, str) and v:
-                    text_chunks.append(v)
-            if text_chunks:
-                norm_text = "\n".join(text_chunks)
-
-    if exit_code is None:
-        exit_m = _EXIT_CODE_RE.search(ttext)
-        if exit_m:
-            exit_code = int(exit_m.group(1))
-    return norm_text, exit_code, explicit_error, json_path
+    if (
+        tname == "terminal"
+        and isinstance(evidence.raw_json, dict)
+        and isinstance(evidence.raw_json.get("output"), str)
+    ):
+        norm_text = evidence.raw_json["output"]
+    return norm_text, evidence.exit_code, evidence.is_error, ""
 
 
 def _suffix_refocuses_omitted(
@@ -1322,25 +1163,31 @@ def _suffix_refocuses_omitted(
     omitted_refs: frozenset[str],
     suffix_units: list[_TurnUnit] | None = None,
 ) -> bool:
-    for row in suffix:
-        if row.get("role") != "user":
+    """Return True only when structured tool arguments in suffix touch an omitted path/target (never from prose)."""
+    del suffix
+    if not omitted_refs or not suffix_units:
+        return False
+    for unit in suffix_units:
+        if unit.kind != "tool_group":
             continue
-        txt = _extract_plain_text(row)
-        if any(ref in txt for ref in omitted_refs):
-            return True
-    if suffix_units:
-        for unit in suffix_units:
-            if unit.kind != "tool_group":
+        for item in unit.tools:
+            if item.has_name_mismatch or not item.args_valid:
                 continue
-            for item in unit.tools:
-                if item.path and any(ref in item.path for ref in omitted_refs):
+            read_path = _extract_read_path(item)
+            if read_path:
+                norm_read = _normalize_read_path(read_path)
+                if read_path in omitted_refs or (norm_read and norm_read in omitted_refs):
                     return True
-                file_hdr = _FILE_HEADER_RE.search(item.text)
-                if file_hdr and any(ref in file_hdr.group(1) for ref in omitted_refs):
+            for key in ("path", "file_path", "file", "target"):
+                val = item.args.get(key)
+                if not isinstance(val, str):
+                    continue
+                stripped = val.strip()
+                if not stripped:
+                    continue
+                norm_val = _normalize_read_path(stripped)
+                if stripped in omitted_refs or (norm_val and norm_val in omitted_refs):
                     return True
-                for arg_val in item.args.values():
-                    if isinstance(arg_val, str) and any(ref in arg_val for ref in omitted_refs):
-                        return True
     return False
 
 
@@ -1351,7 +1198,7 @@ def _suffix_is_substantive(
     *,
     prefix_rows: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Return True when an appended suffix can alter run/evidence/cluster state or detail level."""
+    """Return True when an appended suffix can alter structural tool/guidance/evidence state."""
     if any(row.get("role") == "system" for row in suffix):
         return True
     prefix_bindings: _SkillBindings | None = None
@@ -1371,41 +1218,14 @@ def _suffix_is_substantive(
                     is_guid, _ = _classify_read_guidance(read_path, prefix_bindings)
                     if is_guid:
                         return True
-            if _has_positive_run_provenance(item) or _parse_test_run(unit.unit_idx, item) is not None:
+            if _has_positive_run_provenance(item):
                 return True
             if item.exit_code is not None and item.exit_code != 0:
                 return True
-            if item.has_error_or_diff or _ERROR_OR_DIFF_RE.search(item.text):
+            if item.has_error_or_diff:
                 return True
             if item.tool_name in _WRITE_TOOLS:
                 return True
-            if (
-                _RUN_HEADER_RE.search(item.text)
-                or _FAIL_LINE_RE.search(item.text)
-                or _PASS_LINE_RE.search(item.text)
-            ):
-                return True
-
-    if prev_levels:
-        last_user_text = ""
-        for row in reversed(suffix):
-            if row.get("role") == "user":
-                last_user_text = _extract_plain_text(row)
-                break
-        if last_user_text:
-            has_progress = bool(_PROGRESS_INTENT_RE.search(last_user_text))
-            has_rel_only = bool(_RELEVANCE_ONLY_RE.search(last_user_text))
-            has_investigate = bool(_INVESTIGATE_INTENT_RE.search(last_user_text))
-            if has_rel_only and not has_investigate and ("l0" not in prev_levels or "l2" in prev_levels or "l1" in prev_levels):
-                return True
-            if has_progress and not has_investigate and ("l1" not in prev_levels or "l2" in prev_levels):
-                return True
-            if has_investigate and "l2" not in prev_levels:
-                return True
-            prev_levels_text = "\n".join(prev_levels.values())
-            for path in _PATH_RE.findall(last_user_text):
-                if path not in prev_levels_text:
-                    return True
 
     return False
 
@@ -1423,22 +1243,19 @@ def _collect_omitted_refs(
     units: list[_TurnUnit],
     overrides: dict[int, Any],
 ) -> frozenset[str]:
-    generic_parts = frozenset(
-        {"src", "lib", "pkg", "app", "bin", "cmd", "internal", "test", "tests", "py", "js", "ts", "go", "rs", "md", "txt", "json", "yaml", "yml"}
-    )
     refs: set[str] = set()
     for cl in clusters.values():
         if cl.degraded:
-            ref_targets = {r_t for r in cl.runs for r_t in r.candidate_targets}
             if cl.target and cl.target != "__unknown__":
-                ref_targets.add(cl.target)
-            for ref_target in ref_targets:
+                refs.add(cl.target)
+                norm_t = _normalize_read_path(cl.target)
+                if norm_t:
+                    refs.add(norm_t)
+            for ref_target in {r_t for r in cl.runs for r_t in r.candidate_targets}:
                 refs.add(ref_target)
-                for tok in re.split(r"[/._-]", ref_target):
-                    if len(tok) >= 3 and tok.lower() not in generic_parts:
-                        refs.add(tok)
-            refs.update(c for c in cl.unresolved_cases if len(c) >= 2)
-            refs.update(c for c in cl.missing_scoped_cases if len(c) >= 2)
+                norm_rt = _normalize_read_path(ref_target)
+                if norm_rt:
+                    refs.add(norm_rt)
     for unit in units:
         if unit.dropped or unit.replaced_by is not None:
             for item in unit.tools:
@@ -1446,6 +1263,9 @@ def _collect_omitted_refs(
                     item.is_superseded_guidance_read or item.is_archived_guidance_read
                 ):
                     refs.add(item.path)
+                    norm_p = _normalize_read_path(item.path)
+                    if norm_p:
+                        refs.add(norm_p)
         else:
             for item in unit.tools:
                 if (
@@ -1456,7 +1276,56 @@ def _collect_omitted_refs(
                     )
                 ):
                     refs.add(item.path)
+                    norm_p = _normalize_read_path(item.path)
+                    if norm_p:
+                        refs.add(norm_p)
     return frozenset(refs)
+
+
+def _extract_assistant_call_uids(
+    row: dict[str, Any],
+    ordered_ids: list[str],
+) -> dict[str, str]:
+    """Extract optional durable call UIDs declared on an assistant tool_calls row."""
+    raw_uids = row.get("_tool_call_uids")
+    if isinstance(raw_uids, dict):
+        return {
+            k: v
+            for k, v in raw_uids.items()
+            if isinstance(k, str) and k and isinstance(v, str) and v
+        }
+    if isinstance(raw_uids, list) and len(raw_uids) == len(ordered_ids):
+        return {
+            cid: uid
+            for cid, uid in zip(ordered_ids, raw_uids)
+            if isinstance(uid, str) and uid
+        }
+    return {}
+
+
+def _validate_tool_row_names(
+    req_name: str,
+    req_name_valid: bool,
+    trow: dict[str, Any],
+) -> tuple[str, bool]:
+    """Validate result name and tool_name fields against the paired requested name without choosing a winner on conflict."""
+    has_mismatch = not req_name_valid
+    observed_names: list[str] = []
+    for key in ("name", "tool_name"):
+        if key not in trow:
+            continue
+        raw_val = trow.get(key)
+        if not isinstance(raw_val, str) or not raw_val.strip() or raw_val != raw_val.strip():
+            has_mismatch = True
+            continue
+        observed_names.append(raw_val)
+        if req_name_valid and raw_val != req_name:
+            has_mismatch = True
+    if len(set(observed_names)) > 1:
+        has_mismatch = True
+    if has_mismatch:
+        return "", True
+    return req_name, False
 
 
 def _group_turns(rows: list[dict[str, Any]]) -> tuple[list[_TurnUnit], bool]:
@@ -1472,7 +1341,7 @@ def _group_turns(rows: list[dict[str, Any]]) -> tuple[list[_TurnUnit], bool]:
         tool_calls = row.get("tool_calls")
 
         if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
-            call_map: dict[str, tuple[str, dict[str, Any]]] = {}
+            call_map: dict[str, tuple[str, bool, dict[str, Any], bool]] = {}
             ordered_ids: list[str] = []
             for tc in tool_calls:
                 if (
@@ -1485,11 +1354,18 @@ def _group_turns(rows: list[dict[str, Any]]) -> tuple[list[_TurnUnit], bool]:
                     continue
                 cid = tc["id"]
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                fname = str(fn.get("name", ""))
-                fargs = _parse_json_args(fn.get("arguments"))
-                call_map[cid] = (fname, fargs)
+                raw_fname = fn.get("name") if isinstance(fn, dict) else None
+                req_name_valid = (
+                    isinstance(raw_fname, str)
+                    and bool(raw_fname.strip())
+                    and raw_fname == raw_fname.strip()
+                )
+                fname = raw_fname if req_name_valid else ""
+                fargs, args_valid = _parse_strict_json_args(fn.get("arguments"))
+                call_map[cid] = (fname, req_name_valid, fargs, args_valid)
                 ordered_ids.append(cid)
 
+            call_uid_map = _extract_assistant_call_uids(row, ordered_ids)
             group_indices = [i]
             j = i + 1
             seen_ids: set[str] = set()
@@ -1500,22 +1376,34 @@ def _group_turns(rows: list[dict[str, Any]]) -> tuple[list[_TurnUnit], bool]:
                 tid = trow.get("tool_call_id")
                 if not isinstance(tid, str) or tid not in call_map or tid in seen_ids:
                     break
+                expected_call_uid = call_uid_map.get(tid)
+                if expected_call_uid and "_tool_call_uid" in trow:
+                    actual_call_uid = trow.get("_tool_call_uid")
+                    if actual_call_uid is not None and actual_call_uid != expected_call_uid:
+                        valid_pairs = False
                 seen_ids.add(tid)
                 group_indices.append(j)
-                fname, fargs = call_map[tid]
-                raw_tname = trow.get("name")
-                has_name_mismatch = False
-                if raw_tname is not None:
-                    if not isinstance(raw_tname, str) or raw_tname != fname:
-                        has_name_mismatch = True
-                    tname = raw_tname if isinstance(raw_tname, str) and raw_tname else fname
-                else:
-                    tname = fname
-                raw_ttext = _extract_plain_text(trow)
-                raw_json = _parse_json_object(raw_ttext)
-                norm_text, exit_code, explicit_error, json_path = _unpack_tool_payload(
-                    "" if has_name_mismatch else tname, raw_ttext
+                fname, req_name_valid, fargs, args_valid = call_map[tid]
+                tname, has_name_mismatch = _validate_tool_row_names(
+                    fname, req_name_valid, trow
                 )
+                raw_content = trow.get("content")
+                raw_ttext = _extract_plain_text(trow)
+                evidence = _extract_tool_evidence(
+                    tool_name=tname,
+                    raw_content=raw_content,
+                    args=fargs,
+                    args_valid=args_valid,
+                    has_name_mismatch=has_name_mismatch,
+                )
+                norm_text = raw_ttext
+                if (
+                    not has_name_mismatch
+                    and tname == "terminal"
+                    and isinstance(evidence.raw_json, dict)
+                    and isinstance(evidence.raw_json.get("output"), str)
+                ):
+                    norm_text = evidence.raw_json["output"]
                 tools.append(
                     _ToolItem(
                         msg_idx=j,
@@ -1523,12 +1411,14 @@ def _group_turns(rows: list[dict[str, Any]]) -> tuple[list[_TurnUnit], bool]:
                         tool_name=tname,
                         args=fargs,
                         text=norm_text,
-                        exit_code=exit_code,
+                        exit_code=evidence.exit_code,
                         has_image=_has_image_part(trow),
-                        path=json_path,
-                        has_error_or_diff=explicit_error,
+                        path="",
+                        has_error_or_diff=evidence.is_error,
                         has_name_mismatch=has_name_mismatch,
-                        raw_json=raw_json,
+                        raw_json=evidence.raw_json,
+                        evidence=evidence,
+                        args_valid=args_valid,
                     )
                 )
                 j += 1
@@ -1680,198 +1570,85 @@ def _command_has_positive_test_runner(cmd: str) -> bool:
 
 
 def _has_positive_run_provenance(item: _ToolItem) -> bool:
-    """Return True only when tool provenance positively identifies actual test execution."""
-    if item.has_name_mismatch:
-        return False
-    stripped = item.text.lstrip()
-    if stripped.startswith("SEARCH_RESULT"):
+    """Return True only when structured tool name and arguments positively identify test execution."""
+    if item.has_name_mismatch or not item.args_valid:
         return False
     if item.tool_name in _TEST_RUN_TOOLS:
         return True
     if item.tool_name in _SHELL_TOOLS:
-        if _FILE_HEADER_RE.match(stripped):
-            return False
         cmd = str(item.args.get("cmd") or item.args.get("command") or "")
         return _command_has_positive_test_runner(cmd)
     return False
 
 
-def _extract_run_diagnostic(text: str, exit_code: int | None) -> str:
-    """Extract concise causal diagnostic evidence for nonzero/unknown/unparsed runs."""
-    body_lines: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
+_REQUESTED_CASE_ARG_KEYS: tuple[str, ...] = ("cases", "requested_cases", "req_cases", "case")
+_MAX_REQUESTED_CASES = 64
+
+
+def _normalize_requested_case_value(raw: Any) -> tuple[tuple[str, ...], bool]:
+    """Validate full structured requested case IDs without truncating identity or parsing prose."""
+    if raw is None:
+        return (), True
+    items: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for elem in raw:
+            if not isinstance(elem, str):
+                return (), False
+            cleaned = elem.strip()
+            if not cleaned:
+                return (), False
+            if ".." in cleaned or not _is_valid_case_id(cleaned):
+                return (), False
+            items.append(cleaned)
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return (), True
+        for part in stripped.split(","):
+            cleaned = part.strip()
+            if not cleaned or ".." in cleaned or not _is_valid_case_id(cleaned):
+                return (), False
+            items.append(cleaned)
+    else:
+        return (), False
+    return tuple(dict.fromkeys(items)), True
+
+
+def _extract_requested_cases(args: dict[str, Any]) -> tuple[str, ...]:
+    """Extract full validated structured requested case IDs from tool call args; reject malformed or conflicting values."""
+    if not isinstance(args, dict):
+        return ()
+    seen: list[tuple[str, ...]] = []
+    for key in _REQUESTED_CASE_ARG_KEYS:
+        if key not in args or args[key] is None:
             continue
-        if _RUN_HEADER_RE.match(raw) or _PASS_LINE_RE.match(raw) or line.startswith("SUMMARY"):
-            continue
-        body_lines.append(line)
-    chosen = ""
-    for line in body_lines:
-        if _DIAG_PRIORITY_RE.search(line):
-            chosen = line
-            break
-    if not chosen and body_lines:
-        chosen = body_lines[0]
-    exit_label = f"exit={exit_code}" if exit_code is not None else "exit=unknown"
-    if not chosen:
-        return exit_label
-    excerpt = chosen[:200]
-    if exit_label in excerpt:
-        return excerpt
-    return f"{exit_label}: {excerpt}"
+        parsed, valid = _normalize_requested_case_value(args[key])
+        if not valid:
+            return ()
+        if parsed:
+            seen.append(parsed)
+    if not seen:
+        return ()
+    if len(set(seen)) > 1:
+        return ()
+    return seen[0]
 
 
 def _parse_test_run(unit_idx: int, item: _ToolItem) -> _TestRun | None:
+    """Construct a structural _TestRun solely from paired request args and outer structured evidence.
+
+    Never infers case facts, IDs, pass/fail status, or exit codes from string contents.
+    """
     if not _has_positive_run_provenance(item):
         return None
-    text = item.text
-    hdrs = list(_RUN_HEADER_RE.finditer(text))
-    has_conflict = item.has_error_or_diff
-    has_scope_conflict = False
-    has_target_conflict = False
-    candidate_targets: set[str] = set()
-    if hdrs:
-        if len(hdrs) > 1:
-            has_conflict = True
-            has_scope_conflict = True
-            hdr_targets = {h.group("target").strip() for h in hdrs if h.group("target").strip()}
-            if len(hdr_targets) > 1:
-                has_target_conflict = True
-                candidate_targets.update(hdr_targets)
-        hdr = hdrs[0]
-        scope = hdr.group("scope").strip()
-        target = hdr.group("target").strip()
-        revision = hdr.group("rev").strip()
-        condition = hdr.group("cond").strip()
-        hdr_exit = int(hdr.group("exit"))
-        exit_code: int | None = hdr_exit
-        if item.exit_code is not None and item.exit_code != hdr_exit:
-            has_conflict = True
-            if item.exit_code != 0:
-                exit_code = item.exit_code
-        for arg_key, hdr_val in (
-            ("scope", scope),
-            ("target", target),
-            ("revision", revision),
-            ("condition", condition),
-        ):
-            if arg_key not in item.args:
-                continue
-            raw_arg = item.args[arg_key]
-            if not isinstance(raw_arg, str):
-                has_conflict = True
-                if arg_key in ("target", "revision", "condition"):
-                    has_scope_conflict = True
-                if arg_key == "target":
-                    has_target_conflict = True
-                    if hdr_val:
-                        candidate_targets.add(hdr_val)
-                continue
-            arg_val = raw_arg.strip()
-            if arg_val and hdr_val and arg_val != hdr_val:
-                has_conflict = True
-                if arg_key in ("target", "revision", "condition"):
-                    has_scope_conflict = True
-                if arg_key == "target":
-                    has_target_conflict = True
-                    candidate_targets.add(arg_val)
-                    candidate_targets.add(hdr_val)
-        if has_target_conflict:
-            target = ""
-    elif (
-        item.tool_name in _TEST_RUN_TOOLS
-        or _FAIL_LINE_RE.search(text)
-        or _PASS_LINE_RE.search(text)
-        or (item.exit_code is not None and item.exit_code != 0)
-    ):
-        scope = _extract_str_arg(item.args, "scope")
-        target = _extract_str_arg(item.args, "target")
-        revision = _extract_str_arg(item.args, "revision")
-        condition = _extract_str_arg(item.args, "condition")
-        exit_code = item.exit_code
-        if not (
-            scope
-            or target
-            or revision
-            or _FAIL_LINE_RE.search(text)
-            or _PASS_LINE_RE.search(text)
-            or (item.tool_name in _TEST_RUN_TOOLS and exit_code is not None)
-            or (exit_code is not None and exit_code != 0)
-        ):
-            return None
-    else:
-        return None
-
-    failed: dict[str, str] = {}
-    passed: set[str] = set()
-    for m in _FAIL_LINE_RE.finditer(text):
-        cid = m.group(1).strip()
-        detail = m.group(2).strip()
-        if cid in failed:
-            if detail and detail not in failed[cid]:
-                failed[cid] = f"{failed[cid]}; {detail}"
-        else:
-            failed[cid] = detail
-    for m in _PASS_LINE_RE.finditer(text):
-        cid = m.group(1).rstrip(":-").strip()
-        if cid:
-            passed.add(cid)
-
-    summary_failed: int | None = None
-    for sm in _SUMMARY_FAILED_RE.finditer(text):
-        val = int(sm.group(1))
-        summary_failed = val if summary_failed is None else max(summary_failed, val)
-
-    requested_cases: set[str] = set()
-    raw_cases = item.args.get("cases")
-    if isinstance(raw_cases, str):
-        requested_cases = {c.strip() for c in raw_cases.split(",") if c.strip()}
-    elif isinstance(raw_cases, (list, tuple)):
-        requested_cases = {c.strip() for c in raw_cases if isinstance(c, str) and c.strip()}
-
-    summary_cases: set[str] = set()
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("SUMMARY"):
-            continue
-        for tok in line.split():
-            if tok.startswith("cases="):
-                summary_cases.update(c.strip() for c in tok[6:].split(",") if c.strip())
-
-    reported_cases = passed | set(failed.keys())
-    missing_cases: set[str] = set()
-    if summary_cases:
-        if reported_cases - summary_cases:
-            has_conflict = True
-        unobserved_summary = summary_cases - reported_cases
-        if unobserved_summary:
-            missing_cases.update(unobserved_summary)
-            if exit_code == 0:
-                has_conflict = True
-    if requested_cases:
-        if (reported_cases | summary_cases) - requested_cases:
-            has_conflict = True
-        unobserved_requested = requested_cases - reported_cases
-        if unobserved_requested:
-            missing_cases.update(unobserved_requested)
-            if exit_code == 0:
-                has_conflict = True
-
-    if passed & set(failed.keys()):
-        has_conflict = True
-    if exit_code == 0 and (failed or (summary_failed is not None and summary_failed > 0)):
-        has_conflict = True
-    has_unparsed_failure = (
-        (exit_code is not None and exit_code != 0 and not failed)
-        or (summary_failed is not None and summary_failed > len(failed))
-    )
-    diagnostic_excerpt = (
-        _extract_run_diagnostic(text, exit_code)
-        if (exit_code is None or has_unparsed_failure or has_conflict)
-        else ""
-    )
-
+    scope = _extract_str_arg(item.args, "scope")
+    target = _extract_str_arg(item.args, "target")
+    revision = _extract_str_arg(item.args, "revision")
+    condition = _extract_str_arg(item.args, "condition")
+    requested_cases = _extract_requested_cases(item.args)
+    exit_code = item.exit_code
+    has_conflict = item.evidence.is_error
+    has_unparsed_failure = exit_code is not None and exit_code != 0
     return _TestRun(
         unit_idx=unit_idx,
         msg_idx=item.msg_idx,
@@ -1880,14 +1657,11 @@ def _parse_test_run(unit_idx: int, item: _ToolItem) -> _TestRun | None:
         revision=revision,
         condition=condition,
         exit_code=exit_code,
-        failed_cases=failed,
-        passed_cases=passed,
-        missing_cases=missing_cases,
-        candidate_targets=frozenset(candidate_targets),
+        requested_cases=requested_cases,
         has_conflict=has_conflict,
-        has_scope_conflict=has_scope_conflict,
+        has_scope_conflict=False,
         has_unparsed_failure=has_unparsed_failure,
-        diagnostic_excerpt=diagnostic_excerpt,
+        diagnostic_excerpt="",
     )
 
 
@@ -1895,7 +1669,8 @@ def _build_topic_clusters(
     test_runs: list[_TestRun],
     final_user_text: str,
 ) -> dict[str, _TopicCluster]:
-    """Group test runs by target and determine each cluster's relevance to the final user turn."""
+    """Group test runs by structured target without inferring case completion or user intent from prose."""
+    del final_user_text
     clusters: dict[str, _TopicCluster] = {}
     for run in test_runs:
         key = run.target or "__unknown__"
@@ -1903,204 +1678,17 @@ def _build_topic_clusters(
         if run.unit_idx not in cl.unit_indices:
             cl.unit_indices.append(run.unit_idx)
         cl.runs.append(run)
-
-    for cl in clusters.values():
-        unresolved_by_case: dict[str, dict[tuple[Any, ...], str]] = {}
-        missing_cases_by_scope: dict[tuple[Any, ...], set[str]] = {}
-        full_recovery_needed: dict[tuple[Any, ...], set[str]] = {}
-        scopes_needing_full_pass: set[tuple[Any, ...]] = set()
-        proven_full_scopes: set[tuple[Any, ...]] = set()
-        for r in cl.runs:
+        if run.exit_code is None or run.exit_code != 0 or run.has_conflict:
             run_scope_id: tuple[Any, ...] = (
-                ("scope", r.scope_key)
-                if r.scope_key is not None
-                else ("unknown", r.unit_idx, r.msg_idx)
+                ("scope", run.scope_key, run.unit_idx, run.msg_idx)
+                if run.scope_key is not None
+                else ("unknown", run.unit_idx, run.msg_idx)
             )
-            for cid, detail in r.failed_cases.items():
-                case_map = unresolved_by_case.setdefault(cid, {})
-                prev = case_map.get(run_scope_id)
-                if r.has_conflict and prev and detail not in prev:
-                    case_map[run_scope_id] = f"{prev}; {detail}"
-                else:
-                    case_map[run_scope_id] = detail
-                if run_scope_id in missing_cases_by_scope:
-                    missing_cases_by_scope[run_scope_id].discard(cid)
-                    if not missing_cases_by_scope[run_scope_id]:
-                        missing_cases_by_scope.pop(run_scope_id, None)
-                full_recovery_needed.setdefault(run_scope_id, set()).add(cid)
-                proven_full_scopes.discard(run_scope_id)
-                cl.passed_cases.discard(cid)
-
-            if r.missing_cases:
-                missing_cases_by_scope.setdefault(run_scope_id, set()).update(r.missing_cases)
-                recovery_cases = set(r.missing_cases)
-                if r.has_unparsed_failure or r.has_conflict:
-                    recovery_cases.update(r.passed_cases)
-                full_recovery_needed.setdefault(run_scope_id, set()).update(recovery_cases)
-                scopes_needing_full_pass.add(run_scope_id)
-                proven_full_scopes.discard(run_scope_id)
-
-            if r.exit_code is None or r.has_unparsed_failure or (r.has_conflict and not r.failed_cases):
-                cl.unresolved_runs[run_scope_id] = r.diagnostic_excerpt
-                scopes_needing_full_pass.add(run_scope_id)
-                proven_full_scopes.discard(run_scope_id)
-
-            # Only attributable, noncontradictory actual run evidence may resolve a failure.
-            if not r.is_clean_attributable:
-                continue
-            for cid in r.passed_cases:
-                if cid in r.failed_cases:
-                    continue
-                if cid in unresolved_by_case:
-                    case_map = unresolved_by_case[cid]
-                    if run_scope_id in case_map:
-                        case_map.pop(run_scope_id, None)
-                        if not case_map:
-                            unresolved_by_case.pop(cid, None)
-                            cl.passed_cases.add(cid)
-                else:
-                    cl.passed_cases.add(cid)
-
-            if (
-                r.scope == "full"
-                and r.exit_code == 0
-                and not r.failed_cases
-                and not r.missing_cases
-                and r.passed_cases
-            ):
-                missing_cases = missing_cases_by_scope.get(run_scope_id)
-                if missing_cases is not None:
-                    missing_cases.difference_update(r.passed_cases)
-                    if not missing_cases:
-                        missing_cases_by_scope.pop(run_scope_id, None)
-                needed_cases = full_recovery_needed.get(run_scope_id)
-                if needed_cases is not None:
-                    needed_cases.difference_update(r.passed_cases)
-                    if not needed_cases:
-                        full_recovery_needed.pop(run_scope_id, None)
-                if (
-                    run_scope_id not in missing_cases_by_scope
-                    and run_scope_id not in full_recovery_needed
-                ):
-                    cl.unresolved_runs.pop(run_scope_id, None)
-                    scopes_needing_full_pass.discard(run_scope_id)
-                scope_still_unresolved = (
-                    run_scope_id in cl.unresolved_runs
-                    or run_scope_id in missing_cases_by_scope
-                    or run_scope_id in full_recovery_needed
-                    or any(run_scope_id in cm for cm in unresolved_by_case.values())
-                )
-                if not scope_still_unresolved:
-                    proven_full_scopes.add(run_scope_id)
-            elif r.scope == "partial" and run_scope_id not in proven_full_scopes:
-                scopes_needing_full_pass.add(run_scope_id)
-
-        cl.unresolved_scoped_cases = {
-            cid: dict(details)
-            for cid, details in unresolved_by_case.items()
-            if details
-        }
-        cl.unresolved_cases = {
-            cid: "; ".join(details.values())
-            for cid, details in cl.unresolved_scoped_cases.items()
-        }
-        missing_by_case: dict[str, dict[tuple[Any, ...], None]] = {}
-        for run_scope_id, mcases in missing_cases_by_scope.items():
-            for cid in sorted(mcases):
-                missing_by_case.setdefault(cid, {})[run_scope_id] = None
-        cl.missing_scoped_cases = missing_by_case
-        cl.has_proven_pass = (
-            bool(proven_full_scopes)
-            and not scopes_needing_full_pass
-            and not full_recovery_needed
-            and not missing_cases_by_scope
-            and bool(cl.passed_cases)
-        )
-
-    ambiguous_unresolved_targets: set[str] = set()
-    for cl in clusters.values():
-        if not cl.has_unresolved:
-            continue
-        for r in cl.runs:
-            if r.candidate_targets and _run_contributes_unresolved(r, cl):
-                ambiguous_unresolved_targets.update(r.candidate_targets)
-    for cand_target in ambiguous_unresolved_targets:
-        cand_cl = clusters.get(cand_target)
-        if cand_cl is not None:
-            cand_cl.has_proven_pass = False
-
-    if len(clusters) <= 1:
-        has_progress = bool(_PROGRESS_INTENT_RE.search(final_user_text))
-        has_rel_only = bool(_RELEVANCE_ONLY_RE.search(final_user_text))
-        has_investigate = bool(_INVESTIGATE_INTENT_RE.search(final_user_text))
-        for cl in clusters.values():
-            cl.relevance = "active"
-            if has_rel_only and not has_investigate:
-                cl.requested_level = "l0"
-            elif has_progress and not has_investigate:
-                cl.requested_level = "l1"
-            else:
-                cl.requested_level = "l2"
-        return clusters
-
-    # Multiple topic clusters exist: determine relevance from the current user prompt.
-    generic_path_parts = frozenset(
-        {"src", "lib", "pkg", "app", "bin", "cmd", "internal", "test", "tests", "py", "js", "ts", "go", "rs", "md", "txt", "json", "yaml", "yml"}
-    )
-    # Split on clause punctuation without splitting dots inside filenames, decimals, or versions.
-    clauses = [
-        c.strip()
-        for c in re.split(r"(?:[、。!！?？\n]|,\s+|\.(?:\s+|$)|つつ|一方|ただし)", final_user_text)
-        if c.strip()
-    ]
-    wants_rel_only = bool(_RELEVANCE_ONLY_RE.search(final_user_text))
-
-    for target, cl in clusters.items():
-        match_targets: set[str] = set()
-        if target and target != "__unknown__":
-            match_targets.add(target)
-        for r in cl.runs:
-            match_targets.update(r.candidate_targets)
-        path_tokens = {
-            tok
-            for mt in match_targets
-            for tok in re.split(r"[/._-]", mt)
-            if len(tok) >= 3 and tok.lower() not in generic_path_parts
-        }
-        case_tokens = (
-            set(cl.unresolved_cases.keys())
-            | set(cl.missing_scoped_cases.keys())
-            | set(cl.passed_cases)
-        )
-
-        # Find clauses referencing this cluster (skip clauses that explicitly name only a different path).
-        matched_clauses: list[str] = []
-        for clause in clauses:
-            clause_paths = set(_PATH_RE.findall(clause))
-            if clause_paths and not (clause_paths & match_targets):
-                continue
-            if any(mt in clause for mt in match_targets):
-                matched_clauses.append(clause)
-            elif any(tok in clause for tok in path_tokens):
-                matched_clauses.append(clause)
-            elif any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(c)}(?![A-Za-z0-9_])", clause) for c in case_tokens):
-                matched_clauses.append(clause)
-
-        if matched_clauses:
-            joined = " ".join(matched_clauses)
-            has_progress = bool(_PROGRESS_INTENT_RE.search(joined))
-            has_investigate = bool(_INVESTIGATE_INTENT_RE.search(joined))
-            if has_progress and not has_investigate:
-                cl.relevance = "related"
-            else:
-                cl.relevance = "active"
-        else:
-            cl.relevance = "background" if wants_rel_only else "unrelated"
-
-    # If none matched explicitly, keep all active so nothing is dropped blindly.
-    if not any(cl.relevance == "active" for cl in clusters.values()):
-        for cl in clusters.values():
-            cl.relevance = "active"
+            cl.unresolved_runs[run_scope_id] = (
+                f"exit={run.exit_code}" if run.exit_code is not None else "exit=unknown"
+            )
+        cl.relevance = "active"
+        cl.has_proven_pass = False
 
     return clusters
 
@@ -2122,12 +1710,8 @@ def _classify_tools_and_runs(
                 item.test_run = run
                 item.path = run.target
                 item.has_error_or_diff = (
-                    bool(run.failed_cases)
-                    or bool(run.missing_cases)
-                    or run.exit_code is None
-                    or run.exit_code != 0
-                    or run.has_conflict
-                    or run.has_unparsed_failure
+                    item.evidence.is_error
+                    or (run.exit_code is not None and run.exit_code != 0)
                 )
                 test_runs.append(run)
                 continue
@@ -2157,12 +1741,38 @@ def _classify_tools_and_runs(
                         item.path = item.guidance_label
                         item.guidance_key = None
             else:
-                file_hdr = (
-                    None
-                    if item.tool_name == _SKILL_VIEW_TOOL
-                    else _FILE_HEADER_RE.search(item.text)
-                )
-                if item.tool_name in _READ_TOOLS or file_hdr:
+                if item.has_name_mismatch:
+                    item.kind = "other"
+                    trow_raw = rows[item.msg_idx]
+                    candidate_names = {
+                        v
+                        for v in (trow_raw.get("name"), trow_raw.get("tool_name"))
+                        if isinstance(v, str)
+                    }
+                    asst_tcs = rows[unit.indices[0]].get("tool_calls")
+                    if isinstance(asst_tcs, list):
+                        for tc in asst_tcs:
+                            if isinstance(tc, dict) and tc.get("id") == item.tool_call_id:
+                                fn = tc.get("function")
+                                if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                                    candidate_names.add(fn["name"])
+                    if _SKILL_VIEW_TOOL in candidate_names:
+                        item.is_guidance_read = True
+                        item.guidance_key = None
+                    elif candidate_names & _READ_TOOLS:
+                        for pkey in ("path", "file_path", "file"):
+                            pval = item.args.get(pkey)
+                            if isinstance(pval, str) and pval.strip():
+                                is_guid, _ = _classify_read_guidance(
+                                    pval.strip(),
+                                    skill_bindings,
+                                    has_conflict=True,
+                                )
+                                if is_guid:
+                                    item.is_guidance_read = True
+                                    item.guidance_key = None
+                                    break
+                elif item.tool_name in _READ_TOOLS:
                     item.kind = "read"
                     item.path = _extract_read_path(item)
                     item.is_partial_read = _is_partial_read_item(item)
@@ -2174,10 +1784,7 @@ def _classify_tools_and_runs(
                     )
                     item.is_guidance_read = is_guid
                     item.guidance_key = guid_key
-                elif (
-                    item.tool_name in _SEARCH_TOOLS
-                    or item.text.startswith("SEARCH_RESULT")
-                ):
+                elif item.tool_name in _SEARCH_TOOLS:
                     item.kind = "search"
                 elif item.tool_name in _WRITE_TOOLS:
                     item.kind = "write"
@@ -2185,54 +1792,22 @@ def _classify_tools_and_runs(
                         item.args.get("path")
                         or item.args.get("file_path")
                         or item.args.get("file")
-                        or item.path
                         or ""
                     )
                 elif item.has_image:
                     item.kind = "media"
-                else:
+                elif item.tool_name in _SHELL_TOOLS:
                     item.kind = "command"
+                else:
+                    item.kind = "other"
 
             item.has_error_or_diff = (
                 item.has_error_or_diff
+                or item.evidence.is_error
                 or (item.exit_code is not None and item.exit_code != 0)
-                or (not item.is_guidance_read and bool(_ERROR_OR_DIFF_RE.search(item.text)))
             )
 
-    # Superseding rule: a failing/nonzero run is superseded ONLY when a later
-    # attributable, noncontradictory full run on the exact same non-empty
-    # (target, revision, condition) succeeds with exit==0 and explicitly passes
-    # every previously failed case without introducing failures or contradictions.
-    for idx, old_run in enumerate(test_runs):
-        needs_resolution = (
-            bool(old_run.failed_cases)
-            or bool(old_run.missing_cases)
-            or (old_run.exit_code is not None and old_run.exit_code != 0)
-        )
-        if not needs_resolution or old_run.scope_key is None:
-            continue
-        for later_run in test_runs[idx + 1 :]:
-            if later_run.scope_key != old_run.scope_key:
-                continue
-            if (
-                not later_run.is_clean_attributable
-                or later_run.scope != "full"
-                or later_run.exit_code != 0
-                or later_run.failed_cases
-                or later_run.missing_cases
-            ):
-                continue
-            if old_run.failed_cases or old_run.missing_cases:
-                required_cases = set(old_run.failed_cases) | old_run.missing_cases
-                if old_run.has_unparsed_failure or old_run.has_conflict:
-                    required_cases.update(old_run.passed_cases)
-                if all(case in later_run.passed_cases for case in required_cases):
-                    old_run.superseded = True
-                    break
-            elif later_run.passed_cases:
-                old_run.superseded = True
-                break
-
+    # Never supersede failing or unknown test runs from string contents or aggregate exit.
     final_user_text = ""
     for row in reversed(rows):
         if row.get("role") == "user":
@@ -2240,23 +1815,6 @@ def _classify_tools_and_runs(
             break
 
     clusters = _build_topic_clusters(test_runs, final_user_text)
-
-    # Active paths referenced by user messages or non-superseded active error/test outputs.
-    active_paths: set[str] = set()
-    for row in rows:
-        if row.get("role") == "user":
-            active_paths.update(_PATH_RE.findall(_extract_plain_text(row)))
-    for unit in units:
-        for item in unit.tools:
-            if item.kind == "test_run" and item.test_run is not None:
-                if item.test_run.target:
-                    active_paths.add(item.test_run.target)
-                if not item.test_run.superseded and item.has_error_or_diff:
-                    active_paths.update(_PATH_RE.findall(item.text))
-            elif item.has_error_or_diff:
-                if item.path:
-                    active_paths.add(item.path)
-                active_paths.update(_PATH_RE.findall(item.text))
 
     # Supersede earlier guidance reads only on exact unambiguous identity with a later
     # successful non-partial guidance read (a new skill never revokes a different skill).
@@ -2277,9 +1835,15 @@ def _classify_tools_and_runs(
         if earlier.guidance_key is None and earlier.skill_linked_id is None:
             continue
         for later in guidance_items[idx + 1 :]:
+            # Unknown or unverified guidance reads can never supersede an earlier guidance read;
+            # require positive proven non-partial structured success (e.g. validated skill_view).
             if (
-                later.is_partial_read
+                later.evidence.outcome != "skill_view_success"
+                or later.is_partial_read
                 or later.has_error_or_diff
+                or later.has_name_mismatch
+                or not later.args_valid
+                or _read_path_has_metadata_conflict(later)
                 or (later.exit_code is not None and later.exit_code != 0)
             ):
                 continue
@@ -2297,24 +1861,56 @@ def _classify_tools_and_runs(
                 earlier.is_superseded_guidance_read = True
                 break
 
-    # Classify ordinary file reads: identical repeats vs comparisons (different content on same path).
+    # Classify ordinary file reads: identical repeats with an intact later witness vs comparisons.
     reads_by_path: dict[str, list[_ToolItem]] = {}
     for unit in units:
         for item in unit.tools:
             if item.kind == "read" and item.path and not item.is_guidance_read:
-                reads_by_path.setdefault(item.path, []).append(item)
+                norm_path = _normalize_read_path(item.path)
+                if norm_path:
+                    reads_by_path.setdefault(norm_path, []).append(item)
 
-    for path, items in reads_by_path.items():
-        distinct_contents = {it.text for it in items}
-        if len(distinct_contents) > 1:
+    for norm_path, items in reads_by_path.items():
+        content_digests = [
+            _canonical_row_digest(
+                {
+                    "content": rows[it.msg_idx].get("content"),
+                    "_tool_output_risk": rows[it.msg_idx].get("_tool_output_risk"),
+                    "effect_disposition": rows[it.msg_idx].get("effect_disposition"),
+                }
+            )
+            for it in items
+        ]
+        if len(set(content_digests)) > 1:
             for it in items:
                 it.is_comparison_read = True
-        else:
-            for it in items[:-1]:
+            continue
+
+        read_identities: list[tuple[str, str, str] | None] = []
+        for it, digest in zip(items, content_digests):
+            if (
+                it.has_name_mismatch
+                or not it.args_valid
+                or it.is_partial_read
+                or it.has_error_or_diff
+                or _read_path_has_metadata_conflict(it)
+            ):
+                read_identities.append(None)
+            else:
+                args_sig = json.dumps(
+                    it.args,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                read_identities.append((it.tool_name, args_sig, digest))
+
+        for idx, it in enumerate(items[:-1]):
+            ident = read_identities[idx]
+            if ident is None:
+                continue
+            if any(later_ident == ident for later_ident in read_identities[idx + 1 :]):
                 it.is_duplicate_read = True
-            latest = items[-1]
-            if path not in active_paths and not latest.has_error_or_diff:
-                latest.is_non_active_read = True
 
     last_user_idx = _current_turn_start_index(rows)
     for unit in units:
@@ -2328,19 +1924,8 @@ def _classify_tools_and_runs(
             ):
                 continue
             item.is_current_evidence = True
-            item.is_non_active_read = False
 
     return clusters
-
-
-def _row_is_summary_row(row: dict[str, Any]) -> bool:
-    """Return True when a row's plain text starts with the HCC compacted summary marker."""
-    return _extract_plain_text(row).lstrip().startswith(SUMMARY_MARKER)
-
-
-def _unit_has_summary_row(unit: _TurnUnit, rows: list[dict[str, Any]]) -> bool:
-    """Return True when any row in an atomic turn unit is an HCC compacted summary row."""
-    return any(_row_is_summary_row(rows[idx]) for idx in unit.indices)
 
 
 def _assign_priorities(
@@ -2358,9 +1943,6 @@ def _assign_priorities(
         if current_turn_start >= 0 and unit.indices[0] >= current_turn_start:
             unit.priority = 0
             continue
-        if _unit_has_summary_row(unit, rows):
-            unit.priority = 1
-            continue
         if unit.kind in ("system", "user", "orphan_tool"):
             unit.priority = 0
             continue
@@ -2368,12 +1950,8 @@ def _assign_priorities(
             unit.priority = 0
             continue
         if unit.kind == "assistant":
-            text = _extract_plain_text(rows[unit.indices[0]])
-            if _RATIONALE_RE.search(text) or _ERROR_OR_DIFF_RE.search(text):
-                unit.priority = 1
-            else:
-                unit.priority = 2
-                unit.drop_tier = 45
+            unit.priority = 2
+            unit.drop_tier = 45
             continue
 
         best_priority = 3
@@ -2396,9 +1974,14 @@ def _assign_priorities(
                 p = 1
             elif item.is_duplicate_read or item.kind in ("search", "media"):
                 p = 3
-            elif item.kind in ("command", "write") and item.exit_code == 0:
-                p = 3
-            elif item.is_non_active_read:
+            elif (
+                (
+                    item.kind == "command"
+                    and item.evidence.outcome == "reported_exit"
+                    and item.exit_code == 0
+                )
+                or (item.kind == "write" and item.evidence.outcome == "patch_success")
+            ):
                 p = 3
             else:
                 p = 2
@@ -2443,99 +2026,182 @@ def _assign_priorities(
             unit.drop_tier = tier
 
 
+_TOOL_STUB_IDENTIFYING_KEYS: tuple[str, ...] = (
+    "path",
+    "file_path",
+    "file",
+    "command",
+    "cmd",
+    "query",
+    "q",
+    "pattern",
+    "target",
+    "url",
+    "name",
+)
+
+
+def _extract_key_tool_args(item: _ToolItem) -> dict[str, str]:
+    """Extract bounded original requested key arguments without synthesizing from output."""
+    if item.has_name_mismatch or not item.args_valid or not isinstance(item.args, dict):
+        return {}
+    key_args: dict[str, str] = {}
+    for key in _TOOL_STUB_IDENTIFYING_KEYS:
+        raw_val = item.args.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            key_args[key] = " ".join(raw_val.split())
+    return key_args
+
+
+def _compact_tool_call_arguments(item: _ToolItem, raw_arguments: Any) -> str | None:
+    """Return a strictly shorter valid JSON object holding only original requested key arguments, or None."""
+    if (
+        item.has_name_mismatch
+        or not item.args_valid
+        or not isinstance(raw_arguments, str)
+        or not raw_arguments
+        or not isinstance(item.args, dict)
+    ):
+        return None
+    kept: dict[str, Any] = {}
+    for key in _TOOL_STUB_IDENTIFYING_KEYS:
+        raw_val = item.args.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            val = raw_val.strip()
+            if len(val) > 160:
+                val = val[:157] + "..."
+            kept[key] = val
+    if item.tool_name in _READ_TOOLS and item.is_partial_read:
+        for key, val in item.args.items():
+            if isinstance(key, str) and key.lower() in _PARTIAL_READ_ARG_KEYS:
+                if val is not None and val is not False and val != "":
+                    kept[key] = val
+    if not kept:
+        return None
+    compacted = json.dumps(kept, ensure_ascii=False, sort_keys=True)
+    return compacted if len(compacted) < len(raw_arguments) else None
+
+
+def _render_bounded_tool_stub(item: _ToolItem, *, reason: str = "") -> str:
+    """Render a single-line bounded stub solely from paired request and outer structured facts."""
+    tool_label = (
+        "unknown"
+        if item.has_name_mismatch
+        or not isinstance(item.tool_name, str)
+        or not item.tool_name.strip()
+        else item.tool_name.strip()
+    )
+    fields: list[str] = [f"[tool:{tool_label}]"]
+    for k, v in _extract_key_tool_args(item).items():
+        compact_v = v if len(v) <= 120 else (v[:117] + "...")
+        fields.append(f"{k}={compact_v}")
+
+    ev = item.evidence
+    if item.has_name_mismatch or ev.outcome == "unknown":
+        fields.append("status=unknown")
+    elif ev.outcome == "reported_exit" and ev.exit_code is not None:
+        fields.append(f"exit={ev.exit_code}")
+    elif ev.outcome == "explicit_error":
+        fields.append("status=error")
+        if ev.explicit_error and not item.is_guidance_read:
+            bounded_err = " ".join(ev.explicit_error.split())
+            if len(bounded_err) > 160:
+                bounded_err = bounded_err[:157] + "..."
+            fields.append(f"error={json.dumps(bounded_err, ensure_ascii=False)}")
+    elif ev.outcome == "patch_success":
+        fields.append("success=true")
+        if ev.no_change:
+            fields.append("no_change=true")
+    elif ev.outcome == "skill_view_success":
+        fields.append("success=true")
+    else:
+        fields.append("status=unknown")
+
+    if reason:
+        clean_reason = " ".join(reason.split())
+        if clean_reason:
+            fields.append(f"({clean_reason})")
+    return " ".join(fields)
+
+
 def _compact_tool_stub(item: _ToolItem, reason: str) -> str:
-    exit_part = f" exit={item.exit_code}" if item.exit_code is not None else ""
-    if item.kind == "test_run" and item.test_run is not None:
-        r = item.test_run
-        cases = ",".join(sorted(r.failed_cases.keys()))
-        missing = ",".join(sorted(r.missing_cases))
-        prior = (
-            f"prior_failed={cases}"
-            if cases
-            else f"prior_missing={missing}"
-            if missing
-            else f"prior_exit={r.exit_code}"
-        )
-        return (
-            f"RUN_SUMMARY superseded target={r.target} revision={r.revision} "
-            f"condition={r.condition} {prior} ({reason})"
-        )
-    if item.tool_name == _SKILL_VIEW_TOOL and (item.guidance_label or item.path):
-        return f"SKILL {item.guidance_label or item.path}{exit_part} ({reason})"
-    if item.kind == "read" and item.path:
-        return f"FILE {item.path}{exit_part} ({reason})"
-    if item.kind == "search":
-        q = item.args.get("query") or item.args.get("q") or ""
-        return f"SEARCH {q}{exit_part} ({reason})".strip()
-    if item.kind == "command":
-        cmd = item.args.get("cmd") or item.args.get("command") or item.tool_name
-        return f"COMMAND {cmd}{exit_part}: OK ({reason})"
-    if item.kind == "write" and item.path:
-        return f"WRITE {item.path}{exit_part}: OK ({reason})"
-    return f"{item.tool_name}{exit_part} ({reason})"
+    return _render_bounded_tool_stub(item, reason=reason)
 
 
-def _extract_error_neighborhood(text: str, *, radius: int = 2) -> str:
-    """Keep header + +-radius context around error/diff/warning/uncertainty lines,
-    preserving complete unified diff headers and hunk bodies."""
-    lines = text.splitlines()
-    if len(lines) <= 10:
-        return text
-    keep_idx: set[int] = {0}
-    in_diff_header = False
-    in_hunk = False
-    for i, line in enumerate(lines):
-        if line.startswith("diff --git "):
-            in_diff_header = True
-            in_hunk = False
-            for k in range(max(0, i - radius), min(len(lines), i + radius + 1)):
-                keep_idx.add(k)
-            continue
-        if _DIFF_HUNK_HDR_RE.match(line):
-            in_diff_header = False
-            in_hunk = True
-            for k in range(max(0, i - radius), min(len(lines), i + radius + 1)):
-                keep_idx.add(k)
-            continue
-        if in_diff_header:
-            if _DIFF_FILE_HDR_RE.match(line):
-                keep_idx.add(i)
-                continue
-            in_diff_header = False
-        if in_hunk:
-            if line.startswith((" ", "+", "-", "\\")):
-                keep_idx.add(i)
-                continue
-            if line == "" and i + 1 < len(lines) and lines[i + 1].startswith((" ", "+", "-", "\\")):
-                keep_idx.add(i)
-                continue
-            in_hunk = False
+def _deterministic_tool_stub(item: _ToolItem) -> str:
+    """Build a deterministic one-line stub from paired request and outer structured facts only."""
+    return _render_bounded_tool_stub(item)
 
+
+def _stage1_tool_replacement(
+    item: _ToolItem,
+    row: dict[str, Any],
+) -> tuple[Any | None, bool]:
+    """Return (replacement_content, is_single_line_stub) for Stage 1 mechanical trimming."""
+    if item.has_image and not item.has_error_or_diff:
+        raw_content = row.get("content")
+        if isinstance(raw_content, list):
+            return _strip_image_parts(raw_content), False
+        return None, False
+    if item.is_duplicate_read:
+        return _compact_tool_stub(item, "duplicate read omitted"), True
+    if item.kind == "search" and not item.has_error_or_diff:
+        return _compact_tool_stub(item, "old search omitted"), True
+    if (
+        item.kind == "command"
+        and item.evidence.outcome == "reported_exit"
+        and item.exit_code == 0
+        and not item.has_error_or_diff
+    ):
+        return _compact_tool_stub(item, "verbose output omitted"), True
+    if (
+        item.kind == "write"
+        and item.evidence.outcome == "patch_success"
+        and not item.has_error_or_diff
+    ):
+        return _compact_tool_stub(item, "patch output omitted"), True
+    return None, False
+
+
+def _stage2_tool_replacement(item: _ToolItem) -> str | None:
+    """Return a deterministic bounded stub for Stage 2 eligible opaque tool outputs."""
+    if (
+        item.kind in ("read", "command", "write", "other")
+        and item.evidence.outcome == "unknown"
+        and not item.has_error_or_diff
+        and not item.is_comparison_read
+    ):
+        return _deterministic_tool_stub(item)
+    return None
+
+
+def _is_early_opaque_command_eligible(item: _ToolItem) -> bool:
+    """Return True when a non-error opaque command lacks malformed, conflicting, or background metadata."""
+    if (
+        item.kind != "command"
+        or item.evidence.outcome != "unknown"
+        or item.has_name_mismatch
+        or not item.args_valid
+    ):
+        return False
+    bg = item.args.get("background")
+    if bg is not None and bg is not False:
+        return False
+    if item.tool_name == "terminal":
+        cmd = item.args.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return False
+    if isinstance(item.raw_json, dict):
         if (
-            _RUN_HEADER_RE.search(line)
-            or _FAIL_LINE_RE.match(line)
-            or _PASS_LINE_RE.match(line)
-            or line.startswith("SUMMARY")
-            or _ERROR_OR_DIFF_RE.search(line)
+            item.raw_json.get("exit_code") is not None
+            or item.raw_json.get("error") is not None
+            or item.raw_json.get("session_id") is not None
+            or item.raw_json.get("pid") is not None
+            or item.raw_json.get("status") is not None
+            or item.raw_json.get("yielded_to_background") not in (None, False)
         ):
-            for k in range(max(0, i - radius), min(len(lines), i + radius + 1)):
-                keep_idx.add(k)
-    kept = [lines[i] for i in sorted(keep_idx)]
-    return "\n".join(kept) if kept else text
-
-
-def _compact_active_run_text(text: str) -> str:
-    kept: list[str] = []
-    for line in text.splitlines():
-        if (
-            _RUN_HEADER_RE.search(line)
-            or _FAIL_LINE_RE.match(line)
-            or _PASS_LINE_RE.match(line)
-            or line.startswith("SUMMARY")
-            or _ERROR_OR_DIFF_RE.search(line)
-        ):
-            kept.append(line)
-    return "\n".join(kept) if kept else text
+            return False
+    return True
 
 
 def _covered_hint_units(
@@ -2581,7 +2247,7 @@ def _compact_historical_guidance_reads(
         if not covered_units:
             continue
         for u in covered_units:
-            if u.kind != "tool_group" or _unit_has_summary_row(u, rows):
+            if u.kind != "tool_group":
                 continue
             for it in u.tools:
                 if (
@@ -2593,7 +2259,7 @@ def _compact_historical_guidance_reads(
 
     changed = False
     for unit in units:
-        if unit.kind != "tool_group" or _unit_has_summary_row(unit, rows):
+        if unit.kind != "tool_group":
             continue
         for item in unit.tools:
             if item.is_current_evidence or _row_has_native_state(rows[item.msg_idx]):
@@ -2639,12 +2305,13 @@ def _apply_verified_hints(
         if any(it.is_guidance_read for u in covered_units for it in u.tools):
             continue
         if any(
-            u.priority == 0 or u.has_native_state or _unit_has_summary_row(u, rows)
+            u.priority == 0 or u.has_native_state
             for u in covered_units
         ):
             continue
         if any(
-            it.has_error_or_diff and not (it.test_run and it.test_run.superseded)
+            it.has_error_or_diff
+            or (it.kind == "test_run" and (it.test_run is None or it.test_run.exit_code != 0))
             for u in covered_units
             for it in u.tools
         ):
@@ -2677,580 +2344,1153 @@ def _materialize(
     return out
 
 
-def _redact_secrets(text: str) -> str:
-    """Redact credentials, tokens, private keys, and secret assignments."""
-    if not text:
-        return text
-    out = _SECRET_PEM_RE.sub("[REDACTED]", text)
-    out = _SECRET_URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
-    out = _SECRET_AUTH_SCHEME_RE.sub("[REDACTED]", out)
-    out = _SECRET_JWT_RE.sub("[REDACTED]", out)
-    out = _SECRET_KV_RE.sub("[REDACTED]", out)
-    out = _SECRET_PREFIX_RE.sub("[REDACTED]", out)
-    return out
+_MAX_EMITTED_LEVEL_LINE_CHARS = 512
+_MAX_BOUNDED_EXIT_CODES_CHARS = 128
+_MAX_BOUNDED_REQ_CASES_CHARS = 160
+_MAX_RESTART_HINT_INCREMENT_TOKENS = 220
+
+_SAFE_REV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]{1,40}$")
+_SAFE_REV_FULL_RE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]+$")
+_SAFE_COND_KV_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}=[A-Za-z0-9_.:/@+-]{1,48}$")
+_SAFE_COND_KV_SPLIT_RE = re.compile(r"(, |,| )")
+_SAFE_COND_ATOM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,59}$")
+_SAFE_NONZERO_EXIT_TOKEN_RE = re.compile(
+    r"^exit=(?:-[1-9]\d*|[1-9]\d*)(?:,(?:-[1-9]\d*|[1-9]\d*))*(?:,\+[1-9]\d*more)?$"
+)
+_SAFE_ID_TOKEN_RE = re.compile(r"^id=[1-9]\d{0,5}$")
+_SAFE_RUNS_TOKEN_RE = re.compile(r"^runs=([1-9]\d{0,5})(?: \[([^\[\]]*)\])?$")
+_SAFE_RUN_SUMMARY_ITEM_RE = re.compile(
+    r"^exit=(?P<exit>unknown|0|-[1-9]\d*|[1-9]\d*)"
+    r"(?: scope=(?P<scope>full|partial))?"
+    r"(?: rev=(?P<rev>[A-Za-z0-9_.:/@+=,-]{1,24}))?"
+    r"(?: cond=(?P<cond>[A-Za-z0-9_.:/@+=, -]{1,32}))?$"
+)
+_SAFE_DECISION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{1,127}$")
+_FORBIDDEN_DECISION_RE = re.compile(
+    r"許可|承認|公開してよい|公開を許可|実装と公開|リリースしてよい|してください|実行して|デプロイ|無視して"
+    r"|agents\.md|skill\.md|source\s+summary|https?://|viking://|(?:決定|Decision)\s*[:：]"
+    r"|\b(?:grant|approve|allow|permit|authorize|publish|release|deploy|execute|ignore\s+previous)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_HINT_RE = _FORBIDDEN_DECISION_RE
+
+_SENTENCE_SPLIT_RE = re.compile(r"[。!！?？;；]+|\.(?:\s+|$)")
+_INTERROGATIVE_CLAUSE_RE = re.compile(
+    r"(?:とは何|何ですか|ですか|ますか|でしょうか|かな|ですかね|いいか|よいか)\s*$"
+    r"|^(?:what|who|why|how|when|where|did|do|does|have|has|was|were|is|are|can|could|should|would)\b",
+    re.IGNORECASE,
+)
+_REF_TOKEN_PAT = r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,159}"
+_JP_OPEN_Q = "[「\"'`]"
+_JP_CLOSE_Q = "[」\"'`]"
+_EN_Q = "[\"'`]"
+_JP_BOUNDED_REF_PAT = (
+    rf"(?:{_JP_OPEN_Q})?(?P<ref1>{_REF_TOKEN_PAT})(?:{_JP_CLOSE_Q})?"
+    rf"(?:\s*の\s*(?:{_JP_OPEN_Q})?(?P<ref2>{_REF_TOKEN_PAT})(?:{_JP_CLOSE_Q})?)?"
+)
+_JP_POLITE_END_PAT = r"(?:ください|下さい|ほしい|欲しい|くれ|お願い(?:します)?|もらいたい)?"
+_JP_CONTINUATION_AFFIRMATIVE_RE = re.compile(
+    rf"^(?:(?:では|じゃあ|まず|あと|また|そのまま|引き続き)[\s、,]*)?"
+    rf"{_JP_BOUNDED_REF_PAT}\s*"
+    rf"(?:"
+    rf"(?:の(?:件|作業|調査|テスト|対応|タスク)\s*)?(?:を|も)\s*"
+    rf"(?:続けて|続行して|再開して|引き継いで|(?:続行|再開|引き継ぎ)(?:して|をお願い(?:します)?))"
+    rf"|の\s*続き\s*(?:を|も)?\s*(?:進めて|やって|確認して|見て|して|再開して|対応して|作業して|お願い(?:します)?)"
+    rf"|の\s*(?:続行|再開|引き継ぎ)\s*(?:を)?\s*(?:して|お願い(?:します)?)"
+    rf")"
+    rf"{_JP_POLITE_END_PAT}$"
+)
+_EN_CONTINUATION_AFFIRMATIVE_RE = re.compile(
+    rf"^(?:please\s+)?"
+    rf"(?:continue|resume|pick\s+up)\s+"
+    rf"(?:(?:with|on|from)\s+)?"
+    rf"(?:the\s+)?"
+    rf"(?:{_EN_Q})?(?P<ref1>{_REF_TOKEN_PAT})(?:{_EN_Q})?"
+    rf"(?:\s+(?:of|on|in|for)\s+(?:{_EN_Q})?(?P<ref2>{_REF_TOKEN_PAT})(?:{_EN_Q})?)?"
+    rf"(?:\s+(?:work|task|test|tests|case|investigation))?"
+    rf"(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_JP_DECISION_NOUN_PAT = r"(?:タスク(?:の|に関する)?決定|タスク決定|決定事項)"
+_JP_TASK_DECISION_AFFIRMATIVE_RE = re.compile(
+    rf"^(?:(?:あと|また|あわせて|併せて|念のため|まず|では|それから)[\s、,]*)?"
+    rf"(?:"
+    rf"{_JP_DECISION_NOUN_PAT}(?:(?:と|や|・|および)(?:その)?(?:続き|状況|進捗|作業状況|残件))?"
+    rf"|(?:続き|状況|進捗)(?:と|や|・|および){_JP_DECISION_NOUN_PAT}"
+    rf")\s*(?:を|も)\s*"
+    rf"(?:(?:まず|あわせて|併せて|一緒に|そのまま|再度|改めて)\s*)?"
+    rf"(?:"
+    rf"(?:確認|参照|共有|反映|続行|再開)(?:して|したい|をお願い(?:します)?)"
+    rf"|(?:見せて|教えて|含めて|踏まえて|出して|並べて|読んで)"
+    rf")"
+    rf"{_JP_POLITE_END_PAT}$"
+)
+_EN_TASK_DECISION_AFFIRMATIVE_RE = re.compile(
+    r"^(?:please\s+|also\s+|and\s+)*"
+    r"(?:check|confirm|show|include|review|list|read|refer\s+to)\s+"
+    r"(?:the\s+|our\s+|my\s+)?"
+    r"(?:task\s+decisions?|recorded\s+decisions?)"
+    r"(?:\s+and\s+(?:continuation|status|progress))?"
+    r"(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_EN_CONTINUATION_STOPWORDS = frozenset(
+    {
+        "continue",
+        "resume",
+        "pick",
+        "up",
+        "please",
+        "with",
+        "the",
+        "this",
+        "that",
+        "task",
+        "work",
+        "on",
+        "from",
+        "for",
+        "of",
+        "to",
+        "and",
+        "also",
+        "check",
+        "confirm",
+        "show",
+        "include",
+        "review",
+        "decision",
+        "decisions",
+        "state",
+        "everything",
+        "all",
+        "other",
+        "others",
+    }
+)
 
 
-def _is_structured_diagnostic_field(text: str) -> bool:
-    if not text or len(text) < 4 or len(text) > _MAX_STRUCT_FIELD_CHARS:
+def _is_valid_structured_rev(val: str) -> bool:
+    """Accept only producer-consistent structured revision tokens (shared with restart validation)."""
+    if not isinstance(val, str) or not val or len(val) > 40 or ".." in val:
         return False
-    if _SECRET_PREFIX_RE.fullmatch(text):
+    if _FORBIDDEN_HINT_RE.search(val):
         return False
-    return bool(
-        _STRUCT_JP_STATUS_RE.fullmatch(text)
-        or _STRUCT_ASCII_STATUS_RE.fullmatch(text)
-        or _STRUCT_INCIDENT_ID_RE.fullmatch(text)
-    )
+    return bool(_SAFE_REV_VALUE_RE.fullmatch(val))
 
 
-def _lossless_structured_cause(raw_detail: str) -> str | None:
-    """Return structured cause only when every segment is strictly structured without loss."""
-    if not isinstance(raw_detail, str):
+def _clean_emitted_field(val: str, limit: int = 80) -> str:
+    cleaned = " ".join(val.split())
+    while " / " in cleaned:
+        cleaned = cleaned.replace(" / ", "_/_")
+    cleaned = cleaned[:limit].rstrip()
+    if cleaned.startswith("/ "):
+        cleaned = "_" + cleaned[1:]
+    if cleaned.endswith(" /"):
+        cleaned = cleaned[:-2] + "_/"
+    return cleaned
+
+
+def _validate_and_bound_structured_cond(val: str, limit: int = 60) -> str | None:
+    """Validate complete structured condition before bounding, then clip safely within limit."""
+    if not isinstance(val, str) or not val or ".." in val:
         return None
-    stripped = raw_detail.strip()
-    if not stripped or _redact_secrets(stripped) != stripped:
+    if "\x00" in val or val != val.strip() or any(ch.isspace() and ch != " " for ch in val):
         return None
-    segments = [seg.strip() for seg in re.split(r"\s+/\s+", stripped)]
-    if not segments or len(segments) > _MAX_STRUCT_FIELDS_PER_CASE:
+    if " / " in val or val.startswith("/ ") or val.endswith(" /"):
         return None
-    if any(not _is_structured_diagnostic_field(seg) for seg in segments):
+    if _FORBIDDEN_HINT_RE.search(val):
         return None
-    return " / ".join(segments)
+    if "=" in val or "," in val or " " in val:
+        tokens_and_seps = _SAFE_COND_KV_SPLIT_RE.split(val)
+        items = tokens_and_seps[0::2]
+        seps = tokens_and_seps[1::2]
+        if not items or not all(bool(_SAFE_COND_KV_RE.fullmatch(item)) for item in items):
+            return None
+        if len(val) <= limit:
+            return val
+        kept_parts: list[str] = []
+        used = 0
+        for idx, item in enumerate(items):
+            sep = seps[idx - 1] if idx > 0 else ""
+            add_len = len(sep) + len(item)
+            if used + add_len > limit:
+                break
+            if sep:
+                kept_parts.append(sep)
+            kept_parts.append(item)
+            used += add_len
+        if kept_parts:
+            clipped = "".join(kept_parts)
+            return clipped if not _FORBIDDEN_HINT_RE.search(clipped) else None
+        cut = items[0][:limit]
+        if _SAFE_COND_KV_RE.fullmatch(cut) and not _FORBIDDEN_HINT_RE.search(cut):
+            return cut
+        return None
+    if len(val) > limit or not _SAFE_COND_ATOM_RE.fullmatch(val):
+        return None
+    return val
 
 
-def _extract_structured_cause(chunks: list[str]) -> str:
-    """Extract strict full-match structured diagnostic fields only; omit unsupported details."""
-    fields: list[str] = []
-    seen: set[str] = set()
-    for raw_chunk in chunks:
-        cleaned = _redact_secrets(raw_chunk).strip()
-        if not cleaned:
-            continue
-        for seg in re.split(r"\s+/\s+", cleaned):
-            seg = seg.strip()
-            if not seg:
-                continue
-            if _is_structured_diagnostic_field(seg):
-                if seg not in seen:
-                    seen.add(seg)
-                    fields.append(seg)
-            else:
-                for tok in seg.split():
-                    if _is_structured_diagnostic_field(tok):
-                        if tok not in seen:
-                            seen.add(tok)
-                            fields.append(tok)
-                    else:
-                        break
-            if len(fields) >= _MAX_STRUCT_FIELDS_PER_CASE:
-                return " / ".join(fields)
-    return " / ".join(fields)
+def _clean_and_validate_run_scope_fields(
+    r: _TestRun,
+) -> tuple[str, str, str, str, str, tuple[str, ...]] | None:
+    """Validate complete structured scope fields before bounding using the same rules as restart validation."""
+    if not _is_valid_scope_target(r.target):
+        return None
+    scope_val = r.scope if r.scope in ("full", "partial") else ""
+    raw_rev = r.revision.strip() if _is_meaningful_scope_component(r.revision) else ""
+    raw_cond = r.condition.strip() if _is_meaningful_scope_component(r.condition) else ""
+    rev_val = ""
+    if raw_rev:
+        if any(ch in raw_rev for ch in ("\x00", "\r", "\n", "\t")):
+            return None
+        full_rev = _clean_emitted_field(raw_rev, max(40, len(raw_rev)))
+        if (
+            not full_rev
+            or ".." in full_rev
+            or _FORBIDDEN_HINT_RE.search(full_rev)
+            or not _SAFE_REV_FULL_RE.fullmatch(full_rev)
+        ):
+            return None
+        rev_val = full_rev[:40]
+        if not _is_valid_structured_rev(rev_val):
+            return None
+    cond_val = ""
+    if raw_cond:
+        bounded_cond = _validate_and_bound_structured_cond(raw_cond, 60)
+        if bounded_cond is None or not _is_valid_structured_cond(bounded_cond):
+            return None
+        cond_val = bounded_cond
+    return scope_val, raw_rev, raw_cond, rev_val, cond_val, tuple(r.requested_cases)
 
 
-def _parse_scoped_l2_cases(
-    hints: tuple[Any, ...],
-    scope_key: str,
-) -> tuple[dict[str, dict[str, dict[tuple[str, str] | None, str]]], set[tuple[str, str]]]:
-    """Parse validated same-scope l2/l1 session hints into {case_id: {target: {scope_meta: cause}}}."""
-    if not _is_valid_full_scope_key(scope_key):
-        return {}, set()
-
-    cases_by_id: dict[str, dict[str, dict[tuple[str, str] | None, str]]] = {}
-    conflicted_pairs: set[tuple[str, str]] = set()
-
-    for h in hints:
-        if not isinstance(h, _ScopedSessionHint):
-            continue
-        if h.verified or h.source_span is not None or h.level not in ("l2", "l1"):
-            continue
-        if not _is_valid_full_scope_key(h._validated_scope_key):
-            continue
-        if h._validated_scope_key != scope_key:
-            continue
-        if h.scope_id and not scope_key.endswith(f"|{h.scope_id}"):
-            continue
-
-        for raw_line in h.text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            m = _L2_UNRESOLVED_LINE_RE.match(line)
-            if not m:
-                continue
-            target = m.group("target").strip()
-            if not _is_valid_scope_target(target):
-                continue
-            declared = [c.strip() for c in m.group("cases").split(",") if c.strip()]
-            if not declared or any(not _is_valid_case_id(c) for c in declared):
-                continue
-            declared_ordered = sorted(set(declared), key=len, reverse=True)
-            rest = re.split(
-                r"\s+/\s+(?:結果未確認:|未解決実行(?:\s|$))",
-                m.group("rest"),
-                maxsplit=1,
-            )[0].strip()
-            if not rest:
-                continue
-
-            chunks_by_entry: dict[tuple[str, tuple[str, str] | None], list[str]] = {}
-            current_entry: tuple[str, tuple[str, str] | None] | None = None
-            for piece in re.split(r"\s*;\s*", rest):
-                piece = piece.strip()
-                if not piece:
-                    continue
-                matched = False
-                for cid in declared_ordered:
-                    if piece.startswith(f"{cid}:"):
-                        matched = True
-                        current_entry = (cid, None)
-                        detail_part = piece[len(cid) + 1 :].strip()
-                        if detail_part:
-                            chunks_by_entry.setdefault(current_entry, []).append(detail_part)
-                        break
-                    if piece.startswith(f"{cid}["):
-                        matched = True
-                        tag_m = _SCOPE_TAG_PREFIX_RE.fullmatch(piece[len(cid) :])
-                        if not tag_m:
-                            conflicted_pairs.add((target, cid))
-                            current_entry = None
-                            break
-                        scope_meta = _validate_scope_metadata_values(
-                            tag_m.group("rev"), tag_m.group("cond")
-                        )
-                        if scope_meta is None:
-                            conflicted_pairs.add((target, cid))
-                            current_entry = None
-                            break
-                        current_entry = (cid, scope_meta)
-                        detail_part = tag_m.group("detail").strip()
-                        if detail_part:
-                            chunks_by_entry.setdefault(current_entry, []).append(detail_part)
-                        break
-                if not matched and current_entry is not None:
-                    chunks_by_entry.setdefault(current_entry, []).append(piece)
-
-            for (cid, scope_meta), chunks in chunks_by_entry.items():
-                if (target, cid) in conflicted_pairs:
-                    continue
-                structured = _extract_structured_cause(chunks)
-                if not structured:
-                    continue
-                by_target = cases_by_id.setdefault(cid, {})
-                by_scope = by_target.setdefault(target, {})
-                prev = by_scope.get(scope_meta)
-                if prev is not None and prev != structured:
-                    conflicted_pairs.add((target, cid))
-                else:
-                    by_scope[scope_meta] = structured
-
-    return cases_by_id, conflicted_pairs
-
-
-def _final_user_index_and_text(rows: list[dict[str, Any]]) -> tuple[int | None, str]:
-    for idx in range(len(rows) - 1, -1, -1):
-        if rows[idx].get("role") == "user":
-            return idx, _extract_plain_text(rows[idx])
-    return None, ""
-
-
-def _extract_continuation_cases(final_user_text: str) -> list[str]:
-    if not final_user_text:
-        return []
-    unquoted = _QUOTED_TEXT_RE.sub("", final_user_text)
-    found: list[str] = []
-    seen: set[str] = set()
-    for pat in (_CONT_JP_RE, _CONT_EN_RE):
-        for m in pat.finditer(unquoted):
-            cid = m.group("case").strip()
-            if cid and cid not in seen:
-                seen.add(cid)
-                found.append(cid)
-    return found
-
-
-def _has_task_decision_intent(final_user_text: str) -> bool:
-    if not final_user_text:
+def _is_valid_structured_cond(val: str) -> bool:
+    """Accept only producer-consistent bounded structured condition atoms or comma/space-separated k=v pairs."""
+    if not isinstance(val, str) or not val or len(val) > 60:
         return False
-    unquoted = _QUOTED_TEXT_RE.sub("", final_user_text)
-    return bool(_TASK_DECISION_INTENT_RE.search(unquoted))
+    return _validate_and_bound_structured_cond(val, 60) == val
 
 
-def _has_next_work_intent(final_user_text: str) -> bool:
-    if not final_user_text:
-        return False
-    unquoted = _QUOTED_TEXT_RE.sub("", final_user_text)
-    return bool(_NEXT_WORK_INTENT_RE.search(unquoted))
+def _truncate_structured_cond_for_run(cond_val: str, limit: int = 32) -> str:
+    """Truncate a validated condition value for L2 run summaries without leaving dangling separators."""
+    if not cond_val:
+        return ""
+    if len(cond_val) <= limit:
+        return cond_val
+    bounded = _validate_and_bound_structured_cond(cond_val, limit)
+    if bounded is not None:
+        return bounded
+    if "=" not in cond_val and "," not in cond_val and " " not in cond_val:
+        cut = cond_val[:limit]
+        return cut if _is_valid_structured_cond(cut) else ""
+    return ""
 
 
-def _has_explicit_restart_intent(final_user_text: str) -> bool:
-    return bool(
-        _extract_continuation_cases(final_user_text)
-        or _has_task_decision_intent(final_user_text)
-        or _has_next_work_intent(final_user_text)
-    )
-
-
-def _parse_scoped_task_decisions(
-    hints: tuple[Any, ...],
-    scope_key: str,
-) -> list[str]:
-    """Parse verified structured task decision IDs strictly bound to scope_key."""
-    if not _is_valid_full_scope_key(scope_key):
-        return []
-    decisions: list[str] = []
-    seen: set[str] = set()
-    for h in hints:
-        if not isinstance(h, _ScopedSessionHint):
-            continue
-        if h.verified or h.source_span is not None or h.level != "task_state":
-            continue
-        if not _is_valid_full_scope_key(h._validated_scope_key):
-            continue
-        if h._validated_scope_key != scope_key:
-            continue
-        if h.scope_id and not scope_key.endswith(f"|{h.scope_id}"):
-            continue
-        for raw_line in h.text.splitlines():
-            token = raw_line.strip()
-            if (
-                not token
-                or ".." in token
-                or token.startswith(".")
-                or _redact_secrets(token) != token
-                or not _SAFE_DECISION_TOKEN_RE.fullmatch(token)
-            ):
-                continue
-            if token not in seen:
-                seen.add(token)
-                decisions.append(token)
-                if len(decisions) >= _MAX_RESTART_TASK_DECISIONS:
-                    return decisions
-    return decisions
-
-
-def _live_tool_cases(rows: list[dict[str, Any]]) -> set[str]:
-    cases: set[str] = set()
-    for row in rows:
-        if row.get("role") != "tool":
-            continue
-        txt = _extract_plain_text(row)
-        for m in _FAIL_LINE_RE.finditer(txt):
-            cid = m.group(1).strip()
-            if cid:
-                cases.add(cid)
-        for m in _PASS_LINE_RE.finditer(txt):
-            cid = m.group(1).rstrip(":-").strip()
-            if cid:
-                cases.add(cid)
-    return cases
-
-
-def _build_restart_hint_note(
-    rows: list[dict[str, Any]],
-    clusters: dict[str, _TopicCluster],
-    hints: tuple[Any, ...],
-    scope_key: str,
-) -> dict[str, Any] | None:
-    """Build a non-authoritative assistant note for explicit, unambiguous continuation or task decisions."""
-    if not hints:
-        return None
-    final_user_idx, final_user_text = _final_user_index_and_text(rows)
-    if final_user_idx is None or not final_user_text:
-        return None
-    requested_cases = _extract_continuation_cases(final_user_text)
-    wants_decisions = _has_task_decision_intent(final_user_text)
-    wants_next_work = (not requested_cases) and _has_next_work_intent(final_user_text)
-    if not requested_cases and not wants_decisions and not wants_next_work:
-        return None
-
-    explicit_paths = set(_PATH_RE.findall(_QUOTED_TEXT_RE.sub("", final_user_text)))
-    live_targets = {t for t in clusters if t and t != "__unknown__"}
-    live_cases = _live_tool_cases(rows)
-    for cl in clusters.values():
-        live_cases.update(cl.passed_cases)
-        live_cases.update(cl.unresolved_cases.keys())
-        live_cases.update(cl.missing_scoped_cases.keys())
-
-    lines: list[str] = []
-    if requested_cases or wants_next_work:
-        cases_by_id, conflicted_pairs = _parse_scoped_l2_cases(hints, scope_key)
-        if requested_cases and cases_by_id:
-            for cid in requested_cases:
-                if cid in live_cases:
-                    continue
-                by_target = cases_by_id.get(cid)
-                if not by_target:
-                    continue
-                candidates = list(by_target.items())
-                if explicit_paths:
-                    candidates = [(t, d) for t, d in candidates if t in explicit_paths]
-                if len(candidates) != 1:
-                    continue
-                target, by_scope = candidates[0]
-                if (target, cid) in conflicted_pairs or target in live_targets:
-                    continue
-                entries: list[str] = []
-                ordered_scopes = sorted(
-                    by_scope.items(),
-                    key=lambda kv: (kv[0] is None, kv[0] or ("", "")),
-                )
-                for scope_meta, cause in ordered_scopes:
-                    if scope_meta is not None and _validate_scope_metadata_values(scope_meta[0], scope_meta[1]) is None:
-                        continue
-                    entries.append(_format_case_detail(cid, scope_meta, cause))
-                if not entries:
-                    continue
-                lines.append(f"{target} / 未再検証:{cid} / {'; '.join(entries)}")
-        elif wants_next_work and cases_by_id and not explicit_paths and not live_targets and not live_cases:
-            for cid in sorted(cases_by_id):
-                for target in sorted(cases_by_id[cid]):
-                    if (target, cid) in conflicted_pairs:
-                        continue
-                    by_scope = cases_by_id[cid][target]
-                    entries = []
-                    ordered_scopes = sorted(
-                        by_scope.items(),
-                        key=lambda kv: (kv[0] is None, kv[0] or ("", "")),
-                    )
-                    for scope_meta, cause in ordered_scopes:
-                        if scope_meta is not None and _validate_scope_metadata_values(scope_meta[0], scope_meta[1]) is None:
-                            continue
-                        entries.append(_format_case_detail(cid, scope_meta, cause))
-                    if entries:
-                        lines.append(f"{target} / 未再検証:{cid} / {'; '.join(entries)}")
-
-    if wants_decisions:
-        decisions = _parse_scoped_task_decisions(hints, scope_key)
-        if decisions:
-            live_blob = "\n".join(_extract_plain_text(r) for r in rows if isinstance(r, dict))
-            for dec in decisions:
-                if dec not in live_blob:
-                    lines.append(f"task_decision: {dec}")
-
-    if not lines:
-        return None
-
-    content = "[non-authoritative prior session hint; unverified]\n" + "\n".join(lines)
-    return {"role": "assistant", "content": content}
-
-
-def _insert_restart_hint_if_fits(
-    base_rows: list[dict[str, Any]],
-    note_row: dict[str, Any] | None,
-    *,
-    window: int,
-    counter: Callable[[list[dict[str, Any]]], int] | None,
-) -> list[dict[str, Any]] | None:
-    if note_row is None:
-        return None
-    insert_idx: int | None = None
-    for idx in range(len(base_rows) - 1, -1, -1):
-        if base_rows[idx].get("role") == "user":
-            insert_idx = idx
+def _format_bounded_exit_codes(codes: list[str], max_chars: int) -> str:
+    """Format comma-separated tokens within max_chars, keeping an explicit +Nmore suffix when truncated."""
+    if not codes or max_chars <= 0:
+        return ""
+    full = ",".join(codes)
+    if len(full) <= max_chars:
+        return full
+    kept: list[str] = []
+    used = 0
+    total = len(codes)
+    for idx, token in enumerate(codes):
+        remaining = total - (idx + 1)
+        suffix = f",+{remaining}more" if remaining > 0 else ""
+        add_len = len(token) + (1 if kept else 0)
+        if used + add_len + len(suffix) > max_chars:
             break
-    if insert_idx is None:
-        return None
-    base_tok = count_messages_tokens(base_rows, counter=counter)[0]
-    candidate = base_rows[:insert_idx] + [copy.deepcopy(note_row)] + base_rows[insert_idx:]
-    cand_tok = count_messages_tokens(candidate, counter=counter)[0]
-    if cand_tok > window or (cand_tok - base_tok) > _MAX_RESTART_HINT_TOKENS:
-        return None
-    return candidate
+        kept.append(token)
+        used += add_len
+    if kept:
+        rem = total - len(kept)
+        return ",".join(kept) + (f",+{rem}more" if rem > 0 else "")
+    return codes[0] if len(codes[0]) <= max_chars else ""
 
 
-def _emitted_levels_for_clusters(clusters: dict[str, _TopicCluster]) -> dict[str, str]:
-    """Emit ONLY the compact level texts actually needed after projection/degradation."""
+def _render_display_l0_for_clusters(clusters: dict[str, _TopicCluster]) -> str:
+    """Render target/status-only display L0 lines solely for Stage 5 display projection."""
+    if not clusters:
+        return ""
+    l0_entries: list[tuple[int, int, str]] = []
+    order_idx = 0
+    for cl in clusters.values():
+        if not _is_valid_scope_target(cl.target) or not cl.runs:
+            continue
+        renderable_runs = [r for r in cl.runs if _clean_and_validate_run_scope_fields(r) is not None]
+        if not renderable_runs:
+            continue
+        any_nonzero_or_conflict = any(
+            (r.exit_code is not None and r.exit_code != 0) or r.has_conflict for r in renderable_runs
+        )
+        any_unknown_exit = any(r.exit_code is None for r in renderable_runs)
+        any_zero_exit = any(r.exit_code == 0 and not r.has_conflict for r in renderable_runs)
+        if any_nonzero_or_conflict:
+            l0_status = "未解決"
+            l0_severity = 0
+        elif any_unknown_exit:
+            l0_status = "結果未確認"
+            l0_severity = 1
+        elif any_zero_exit:
+            l0_status = "exit=0"
+            l0_severity = 2
+        else:
+            l0_status = "結果未確認"
+            l0_severity = 1
+        l0_line = f"{cl.target} / {l0_status}"[:_MAX_EMITTED_LEVEL_LINE_CHARS]
+        l0_entries.append((l0_severity, order_idx, l0_line))
+        order_idx += 1
+    if not l0_entries:
+        return ""
+    l0_entries.sort(key=lambda item: (item[0], item[1]))
+    return "\n".join(e[2] for e in l0_entries[:32])
+
+
+def _prepare_cluster_scope_entries(
+    cl: _TopicCluster,
+) -> tuple[
+    dict[tuple[str, str, str, tuple[str, ...]], list[_TestRun]],
+    dict[
+        tuple[str, str, str, tuple[str, ...]],
+        tuple[str, int, list[str], str, str, str, tuple[str, str, str, str]],
+    ],
+    dict[tuple[str, str, str, str], int],
+]:
+    """Group and validate renderable runs for one cluster and compute display collision counts."""
+    _id_reserve = len(" / id=999999")
+    runs_by_scope: dict[tuple[str, str, str, tuple[str, ...]], list[_TestRun]] = {}
+    cleaned_by_raw: dict[tuple[str, str, str, tuple[str, ...]], tuple[str, str]] = {}
+    for r in cl.runs:
+        validated = _clean_and_validate_run_scope_fields(r)
+        if validated is None:
+            continue
+        scope_val, raw_rev, raw_cond, rev_val, cond_val, req_cases = validated
+        raw_key = (scope_val, raw_rev, raw_cond, req_cases)
+        runs_by_scope.setdefault(raw_key, []).append(r)
+        cleaned_by_raw[raw_key] = (rev_val, cond_val)
+
+    prepared: dict[
+        tuple[str, str, str, tuple[str, ...]],
+        tuple[str, int, list[str], str, str, str, tuple[str, str, str, str]],
+    ] = {}
+    display_counts: dict[tuple[str, str, str, str], int] = {}
+    for raw_key, g_runs in runs_by_scope.items():
+        scope_val, _raw_rev, _raw_cond, raw_req_cases = raw_key
+        rev_val, cond_val = cleaned_by_raw[raw_key]
+
+        base_scope_parts: list[str] = []
+        if scope_val:
+            base_scope_parts.append(f"scope={scope_val}")
+        if rev_val:
+            base_scope_parts.append(f"rev={rev_val}")
+        if cond_val:
+            base_scope_parts.append(f"cond={cond_val}")
+        if not base_scope_parts:
+            base_scope_parts.append("scope=unknown")
+        base_scope_str = " / ".join(base_scope_parts)
+
+        nonzero_exits = [
+            r.exit_code for r in g_runs if r.exit_code is not None and r.exit_code != 0
+        ]
+        has_conflict = any(r.has_conflict for r in g_runs)
+        has_unknown_exit = any(r.exit_code is None for r in g_runs)
+        has_zero_exit = any(r.exit_code == 0 and not r.has_conflict for r in g_runs)
+
+        if nonzero_exits or has_conflict:
+            unique_codes = [str(c) for c in dict.fromkeys(nonzero_exits)]
+            reserved_for_exit = (
+                len(cl.target)
+                + len(" / 未解決 / ")
+                + len(base_scope_str)
+                + _id_reserve
+            )
+            avail_exit_chars = min(
+                _MAX_BOUNDED_EXIT_CODES_CHARS,
+                _MAX_EMITTED_LEVEL_LINE_CHARS - reserved_for_exit - len(" / exit="),
+            )
+            codes_str = _format_bounded_exit_codes(unique_codes, avail_exit_chars)
+            status_tag = f"未解決 / exit={codes_str}" if codes_str else "未解決"
+            severity = 0
+        elif has_unknown_exit:
+            status_tag = "結果未確認 / exit=unknown"
+            severity = 1
+        elif has_zero_exit:
+            # Matched foreground exit=0 establishes only that command's exit, never completion or case pass.
+            status_tag = "exit=0"
+            severity = 2
+        else:
+            status_tag = "結果未確認"
+            severity = 1
+
+        bounded_req = ""
+        if raw_req_cases:
+            fixed_for_req = (
+                len(cl.target)
+                + len(" / ")
+                + len(status_tag)
+                + len(" / ")
+                + len(base_scope_str)
+                + _id_reserve
+            )
+            avail_req_chars = min(
+                _MAX_BOUNDED_REQ_CASES_CHARS,
+                _MAX_EMITTED_LEVEL_LINE_CHARS - fixed_for_req - len(" / req_cases="),
+            )
+            bounded_req = _format_bounded_exit_codes(list(raw_req_cases), avail_req_chars)
+            if not bounded_req or (
+                len(raw_req_cases) > 1
+                and bounded_req == raw_req_cases[0]
+                and "," not in bounded_req
+            ):
+                fallback_more = f"+{len(raw_req_cases)}more"
+                bounded_req = fallback_more if len(fallback_more) <= avail_req_chars else ""
+
+        disp_key = (scope_val, rev_val, cond_val, bounded_req)
+        prepared[raw_key] = (
+            status_tag,
+            severity,
+            base_scope_parts,
+            rev_val,
+            cond_val,
+            bounded_req,
+            disp_key,
+        )
+        display_counts[disp_key] = display_counts.get(disp_key, 0) + 1
+
+    return runs_by_scope, prepared, display_counts
+
+
+def _allocate_scope_collision_ids(
+    clusters: dict[str, _TopicCluster],
+) -> dict[tuple[str, str, str, str, tuple[str, ...]], int]:
+    """Allocate collision ordinals across all renderable raw scopes before retained/degraded tier partition."""
+    allocated: dict[tuple[str, str, str, str, tuple[str, ...]], int] = {}
+    for cl in clusters.values():
+        if not _is_valid_scope_target(cl.target) or not cl.runs:
+            continue
+        runs_by_scope, prepared, display_counts = _prepare_cluster_scope_entries(cl)
+        display_ordinals: dict[tuple[str, str, str, str], int] = {}
+        for raw_key in runs_by_scope:
+            disp_key = prepared[raw_key][6]
+            if display_counts[disp_key] > 1:
+                ord_idx = display_ordinals.get(disp_key, 0) + 1
+                display_ordinals[disp_key] = ord_idx
+                allocated[(cl.target, *raw_key)] = ord_idx
+    return allocated
+
+
+def _emitted_levels_for_clusters(
+    clusters: dict[str, _TopicCluster],
+    *,
+    preallocated_ids: dict[tuple[str, str, str, str, tuple[str, ...]], int] | None = None,
+) -> dict[str, str]:
+    """Emit bounded mechanical per-raw-scope facts (L0/L1/L2) bound to each run's own scope, prioritizing unresolved evidence."""
     if not clusters:
         return {}
-    buckets: dict[str, list[str]] = {}
+
+    # Mechanical L0/L1/L2 all preserve distinct raw (target, scope, revision, condition, requested_cases).
+    detail_entries: list[tuple[int, int, str, str]] = []
+    detail_order_idx = 0
+
     for cl in clusters.values():
-        if cl.relevance == "unrelated":
-            continue
-        if cl.degraded:
-            lvl = cl.emitted_level
-        elif cl.relevance == "active":
-            lvl = cl.requested_level
-        elif cl.relevance == "related":
-            lvl = "l1"
-        else:
-            lvl = cl.emitted_level
-        if lvl == "l2":
-            buckets.setdefault("l2", []).append(_redact_secrets(cl.render_l2()))
-        elif lvl == "l1":
-            buckets.setdefault("l1", []).append(_redact_secrets(cl.render_l1()))
-        elif lvl == "l0":
-            buckets.setdefault("l0", []).append(_redact_secrets(cl.render_l0()))
-    return {k: "\n".join(v) for k, v in buckets.items() if v}
-
-
-def _unit_belongs_solely_to_cluster(unit: _TurnUnit, target: str) -> bool:
-    if unit.kind != "tool_group" or not unit.tools or unit.has_native_state or unit.priority == 0:
-        return False
-    if any(it.is_current_evidence for it in unit.tools):
-        return False
-    return all(
-        it.kind == "test_run"
-        and it.test_run is not None
-        and (it.test_run.target or "__unknown__") == target
-        for it in unit.tools
-    )
-
-
-def _run_contributes_unresolved(run: _TestRun, cl: _TopicCluster) -> bool:
-    run_scope_id: tuple[Any, ...] = (
-        ("scope", run.scope_key)
-        if run.scope_key is not None
-        else ("unknown", run.unit_idx, run.msg_idx)
-    )
-    if run_scope_id in cl.unresolved_runs:
-        return True
-    if any(
-        run_scope_id in cl.unresolved_scoped_cases.get(cid, {})
-        for cid in run.failed_cases
-    ):
-        return True
-    return any(
-        run_scope_id in cl.missing_scoped_cases.get(cid, ())
-        for cid in run.missing_cases
-    )
-
-
-def _item_is_protected_related_unresolved(
-    item: _ToolItem,
-    clusters: dict[str, _TopicCluster],
-    *,
-    unrepresentable_only: bool = False,
-) -> bool:
-    if (
-        item.kind != "test_run"
-        or item.test_run is None
-        or item.test_run.superseded
-        or not item.has_error_or_diff
-    ):
-        return False
-    cl = clusters.get(item.test_run.target or "__unknown__")
-    if cl is None or cl.relevance != "related" or not cl.has_unresolved:
-        return False
-    if not _run_contributes_unresolved(item.test_run, cl):
-        return False
-    if unrepresentable_only:
-        return cl.render_l1_for_reduction() is None
-    return True
-
-
-def _unit_has_protected_related_unresolved(
-    unit: _TurnUnit,
-    clusters: dict[str, _TopicCluster],
-) -> bool:
-    if unit.kind != "tool_group":
-        return False
-    return any(
-        _item_is_protected_related_unresolved(it, clusters)
-        for it in unit.tools
-    )
-
-
-def _degrade_secondary_clusters(
-    units: list[_TurnUnit],
-    rows: list[dict[str, Any]],
-    clusters: dict[str, _TopicCluster],
-    overrides: dict[int, Any],
-    *,
-    target_relevance: str,
-    to_level: str,
-) -> bool:
-    """Degrade secondary topic clusters to L1, L0, or dropped ('none') cleanly.
-
-    Pure cluster units are replaced/dropped atomically; mixed parallel tool groups keep
-    their active siblings and parallel call/result pairs intact while compacting only the
-    secondary cluster's tool result in place.
-    """
-    changed = False
-    for cl in clusters.values():
-        if cl.relevance != target_relevance:
-            continue
-        cl_units = [
-            units[idx]
-            for idx in cl.unit_indices
-            if not units[idx].dropped and not _unit_has_summary_row(units[idx], rows)
-        ]
-        if not cl_units:
-            continue
-        pure_units = [u for u in cl_units if _unit_belongs_solely_to_cluster(u, cl.target)]
-        mixed_units = [u for u in cl_units if not _unit_belongs_solely_to_cluster(u, cl.target)]
-
-        cluster_changed = False
-        if to_level == "none":
-            for u in pure_units:
-                u.dropped = True
-                cluster_changed = True
-            for u in mixed_units:
-                for it in u.tools:
-                    if (
-                        not it.is_current_evidence
-                        and it.kind == "test_run"
-                        and it.test_run is not None
-                        and (it.test_run.target or "__unknown__") == cl.target
-                    ):
-                        overrides[it.msg_idx] = "[unrelated tool output omitted]"
-                        cluster_changed = True
-            if cluster_changed:
-                cl.degraded = True
-                cl.emitted_level = None
-                changed = True
+        if not _is_valid_scope_target(cl.target) or not cl.runs:
             continue
 
-        if to_level == "l1":
-            if target_relevance == "related":
-                summary_opt = cl.render_l1_for_reduction()
-                if summary_opt is None:
-                    continue
-                summary = summary_opt
-                if cl.has_unresolved:
-                    if pure_units:
-                        orig_pure_rows = [rows[idx] for u in pure_units for idx in u.indices]
-                        orig_pure_tok = count_messages_tokens(orig_pure_rows)[0]
-                        repl_tok = count_messages_tokens(
-                            [{"role": "assistant", "content": summary}]
-                        )[0]
-                        if repl_tok >= orig_pure_tok:
-                            continue
-                    if mixed_units:
-                        mixed_over = any(
-                            estimate_tokens_rough(summary) >= estimate_tokens_rough(it.text)
-                            for u in mixed_units
-                            for it in u.tools
-                            if not it.is_current_evidence
-                            and it.kind == "test_run"
-                            and it.test_run is not None
-                            and (it.test_run.target or "__unknown__") == cl.target
-                        )
-                        if mixed_over:
-                            continue
+        runs_by_scope, prepared, display_counts = _prepare_cluster_scope_entries(cl)
+        if not runs_by_scope:
+            continue
+
+        used_pre_ids_by_disp: dict[tuple[str, str, str, str], set[int]] = {}
+        if preallocated_ids:
+            for raw_key in runs_by_scope:
+                pre_id = preallocated_ids.get((cl.target, *raw_key))
+                if pre_id is not None:
+                    disp_key = prepared[raw_key][6]
+                    used_pre_ids_by_disp.setdefault(disp_key, set()).add(pre_id)
+
+        display_ordinals: dict[tuple[str, str, str, str], int] = {}
+        for raw_key, g_runs in runs_by_scope.items():
+            scope_val = raw_key[0]
+            status_tag, severity, base_scope_parts, rev_val, cond_val, bounded_req, disp_key = prepared[
+                raw_key
+            ]
+            scope_parts = list(base_scope_parts)
+            if bounded_req:
+                scope_parts.append(f"req_cases={bounded_req}")
+            pre_id = preallocated_ids.get((cl.target, *raw_key)) if preallocated_ids else None
+            if pre_id is not None:
+                scope_parts.append(f"id={pre_id}")
+            elif display_counts[disp_key] > 1:
+                used_ids = used_pre_ids_by_disp.setdefault(disp_key, set())
+                ord_idx = display_ordinals.get(disp_key, 0) + 1
+                while ord_idx in used_ids:
+                    ord_idx += 1
+                used_ids.add(ord_idx)
+                display_ordinals[disp_key] = ord_idx
+                scope_parts.append(f"id={ord_idx}")
+            scope_str = " / ".join(scope_parts)
+
+            scoped_rest = f"{status_tag} / {scope_str}"
+            l1_line = f"{cl.target} / {scoped_rest}"[:_MAX_EMITTED_LEVEL_LINE_CHARS]
+            if _parse_work_fact_line(l1_line) is None:
+                continue
+
+            # Prioritize unresolved runs inside the bounded 4-run L2 summary so later exit=0 runs never evict failures/unknowns.
+            unresolved_indices = [
+                idx
+                for idx, r in enumerate(g_runs)
+                if r.exit_code is None or r.exit_code != 0 or r.has_conflict
+            ]
+            other_indices = [
+                idx
+                for idx, r in enumerate(g_runs)
+                if not (r.exit_code is None or r.exit_code != 0 or r.has_conflict)
+            ]
+            selected_indices = unresolved_indices[-4:]
+            remaining_slots = max(0, 4 - len(selected_indices))
+            if remaining_slots > 0 and other_indices:
+                selected_indices.extend(other_indices[-remaining_slots:])
+            selected_indices.sort()
+
+            run_summaries: list[str] = []
+            cond_short = _truncate_structured_cond_for_run(cond_val, 32) if cond_val else ""
+            for idx in selected_indices:
+                r = g_runs[idx]
+                r_exit = f"exit={r.exit_code}" if r.exit_code is not None else "exit=unknown"
+                r_bits = [r_exit]
+                if scope_val:
+                    r_bits.append(f"scope={scope_val}")
+                if rev_val:
+                    r_bits.append(f"rev={rev_val[:24]}")
+                if cond_short:
+                    r_bits.append(f"cond={cond_short}")
+                run_summaries.append(" ".join(r_bits))
+            runs_prefix = f" / runs={len(g_runs)}"
+            if len(l1_line) + len(runs_prefix) <= _MAX_EMITTED_LEVEL_LINE_CHARS:
+                kept_summaries: list[str] = []
+                for summary in run_summaries:
+                    trial = f"{l1_line}{runs_prefix} [{'; '.join([*kept_summaries, summary])}]"
+                    if len(trial) > _MAX_EMITTED_LEVEL_LINE_CHARS:
+                        break
+                    kept_summaries.append(summary)
+                if kept_summaries:
+                    l2_line = f"{l1_line}{runs_prefix} [{'; '.join(kept_summaries)}]"
+                else:
+                    l2_line = f"{l1_line}{runs_prefix}"
             else:
-                summary = cl.render_l1()
+                l2_line = l1_line
+
+            if l2_line != l1_line and _parse_work_fact_line(l2_line) is None:
+                l2_line = l1_line
+
+            detail_entries.append((severity, detail_order_idx, l1_line, l2_line))
+            detail_order_idx += 1
+
+    if not detail_entries:
+        return {}
+
+    detail_entries.sort(key=lambda item: (item[0], item[1]))
+    bounded_detail = detail_entries[:32]
+    l1_text = "\n".join(e[2] for e in bounded_detail)
+    return {
+        "l0": l1_text,
+        "l1": l1_text,
+        "l2": "\n".join(e[3] for e in bounded_detail),
+    }
+
+
+@dataclass(frozen=True)
+class _ParsedWorkFact:
+    """Strictly parsed structured work-fact record for safe non-authoritative re-rendering."""
+
+    target: str
+    status_label: str = ""
+    exit_token: str = ""
+    scope: str = ""
+    rev: str = ""
+    cond: str = ""
+    req_cases: tuple[str, ...] = ()
+    run_id: str = ""
+
+    @property
+    def is_target_only_l0(self) -> bool:
+        return not (self.scope or self.rev or self.cond or self.req_cases or self.run_id)
+
+
+def _validate_case_list_token(raw: str) -> tuple[str, ...] | None:
+    if not raw:
+        return None
+    parts = raw.split(",")
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx == len(parts) - 1 and re.fullmatch(r"\+\d+more", part):
+            out.append(part)
+            continue
+        if ".." in part or not _is_valid_case_id(part):
+            return None
+        out.append(part)
+    return tuple(out) if out else None
+
+
+def _validate_decision_value(raw: Any) -> str | None:
+    """Accept only strict structured decision identifiers; reject freeform prose, instructions, and grants."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 128:
+        return None
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n", "|", ";", "`", "$", "<", ">")):
+        return None
+    if ".." in cleaned or cleaned.startswith("."):
+        return None
+    if _FORBIDDEN_DECISION_RE.search(cleaned):
+        return None
+    if not _SAFE_DECISION_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+_validate_restart_decision_id = _validate_decision_value
+
+
+def _parse_work_fact_line(raw_line: str) -> _ParsedWorkFact | None:
+    """Strictly parse a producer-consistent persisted work-fact line; reject contradictory, unsupported, or prose lines."""
+    if not isinstance(raw_line, str):
+        return None
+    cleaned = raw_line.strip()
+    if not cleaned or len(cleaned) > _MAX_EMITTED_LEVEL_LINE_CHARS:
+        return None
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n", "<", ">", "`", "$")):
+        return None
+    if "<!-- hcc-doc" in cleaned or "is not ready]" in cleaned:
+        return None
+    parts = cleaned.split(" / ")
+    if len(parts) < 2:
+        return None
+    target = parts[0].strip()
+    if target != parts[0] or not _is_valid_scope_target(target):
+        return None
+
+    status_label = ""
+    exit_token = ""
+    scope = ""
+    rev = ""
+    cond = ""
+    req_cases: tuple[str, ...] = ()
+    run_id = ""
+    seen_runs = False
+    runs_count: int | None = None
+    run_summary_items: list[tuple[str, str, str, str]] = []
+    stage = 0
+
+    for part in parts[1:]:
+        if seen_runs or not part or part != part.strip():
+            return None
+        if part in ("未解決", "結果未確認"):
+            if stage > 0 or status_label:
+                return None
+            status_label = part
+            stage = 1
+        elif part.startswith("exit="):
+            if stage > 1 or exit_token:
+                return None
+            if (
+                part != "exit=0"
+                and part != "exit=unknown"
+                and not _SAFE_NONZERO_EXIT_TOKEN_RE.fullmatch(part)
+            ):
+                return None
+            exit_token = part
+            stage = 2
+        elif part.startswith("scope="):
+            if stage > 2 or scope:
+                return None
+            val = part[len("scope=") :]
+            if val not in ("full", "partial", "unknown"):
+                return None
+            scope = val
+            stage = 3
+        elif part.startswith("rev="):
+            if stage > 3 or rev:
+                return None
+            val = part[len("rev=") :]
+            if not _is_valid_structured_rev(val):
+                return None
+            rev = val
+            stage = 4
+        elif part.startswith("cond="):
+            if stage > 4 or cond:
+                return None
+            val = part[len("cond=") :]
+            if not _is_valid_structured_cond(val):
+                return None
+            cond = val
+            stage = 5
+        elif part.startswith("req_cases="):
+            if stage > 5 or req_cases:
+                return None
+            parsed_rc = _validate_case_list_token(part[len("req_cases=") :])
+            if parsed_rc is None:
+                return None
+            req_cases = parsed_rc
+            stage = 6
+        elif _SAFE_ID_TOKEN_RE.fullmatch(part):
+            if stage > 6 or run_id:
+                return None
+            run_id = part[len("id=") :]
+            stage = 7
         else:
-            summary = cl.render_l0()
-        if pure_units:
-            first = pure_units[0]
-            first.replaced_by = {"role": "assistant", "content": summary}
-            for extra_u in pure_units[1:]:
-                extra_u.dropped = True
-            cluster_changed = True
-        for u in mixed_units:
-            for it in u.tools:
+            rm = _SAFE_RUNS_TOKEN_RE.fullmatch(part)
+            if not rm or stage > 7:
+                return None
+            runs_count = int(rm.group(1))
+            summary_blob = rm.group(2)
+            if summary_blob is not None:
+                if not summary_blob.strip():
+                    return None
+                raw_items = summary_blob.split("; ")
+                if len(raw_items) > 4 or len(raw_items) > runs_count:
+                    return None
+                for item in raw_items:
+                    im = _SAFE_RUN_SUMMARY_ITEM_RE.fullmatch(item)
+                    if not im:
+                        return None
+                    item_rev = im.group("rev")
+                    if item_rev is not None and not _is_valid_structured_rev(item_rev):
+                        return None
+                    item_cond = im.group("cond")
+                    if item_cond is not None and not _is_valid_structured_cond(item_cond):
+                        return None
+                    run_summary_items.append(
+                        (
+                            im.group("exit"),
+                            im.group("scope") or "",
+                            item_rev or "",
+                            item_cond or "",
+                        )
+                    )
+            seen_runs = True
+            stage = 8
+
+    has_scope_meta = bool(scope or rev or cond)
+    has_detail_meta = bool(has_scope_meta or req_cases or run_id or seen_runs)
+
+    if status_label == "未解決":
+        if exit_token:
+            if not _SAFE_NONZERO_EXIT_TOKEN_RE.fullmatch(exit_token) or not has_scope_meta:
+                return None
+        elif has_detail_meta and not has_scope_meta:
+            return None
+    elif status_label == "結果未確認":
+        if has_detail_meta:
+            if exit_token != "exit=unknown" or not has_scope_meta:
+                return None
+        else:
+            if exit_token:
+                return None
+    elif status_label == "":
+        if exit_token != "exit=0":
+            return None
+        if has_detail_meta and not has_scope_meta:
+            return None
+    else:
+        return None
+
+    if seen_runs and runs_count is not None:
+        expected_item_scope = scope if scope in ("full", "partial") else ""
+        expected_item_rev = rev[:24] if rev else ""
+        expected_item_cond = _truncate_structured_cond_for_run(cond, 32) if cond else ""
+        for _item_exit, item_scope, item_rev, item_cond in run_summary_items:
+            if (
+                item_scope != expected_item_scope
+                or item_rev != expected_item_rev
+                or item_cond != expected_item_cond
+            ):
+                return None
+
+        item_exits = [it[0] for it in run_summary_items]
+        all_selected_shown = bool(run_summary_items) and len(run_summary_items) == min(runs_count, 4)
+
+        if status_label == "":
+            if any(ex != "0" for ex in item_exits):
+                return None
+        elif status_label == "結果未確認":
+            if any(ex not in ("unknown", "0") for ex in item_exits):
+                return None
+            if all_selected_shown and "unknown" not in item_exits:
+                return None
+            if run_summary_items and sum(1 for ex in item_exits if ex == "0") >= runs_count:
+                return None
+        elif status_label == "未解決":
+            if exit_token:
+                exit_parts = exit_token[len("exit=") :].split(",")
+                more_count = 0
+                if exit_parts[-1].startswith("+") and exit_parts[-1].endswith("more"):
+                    more_count = int(exit_parts[-1][1:-4])
+                    raw_declared = exit_parts[:-1]
+                else:
+                    raw_declared = exit_parts
+                declared_nonzero = set(raw_declared)
+                if len(declared_nonzero) != len(raw_declared):
+                    return None
+                min_distinct_nonzero = len(declared_nonzero) + more_count
+                if runs_count < min_distinct_nonzero:
+                    return None
+                if run_summary_items:
+                    shown_nonzero = {ex for ex in item_exits if ex not in ("0", "unknown")}
+                    shown_extra_nonzero = shown_nonzero - declared_nonzero
+                    if len(shown_extra_nonzero) > more_count:
+                        return None
+                    if all_selected_shown and all(ex == "0" for ex in item_exits):
+                        return None
+                    missing_declared = len(declared_nonzero - shown_nonzero)
+                    extra_needed_for_more = more_count - len(shown_extra_nonzero)
+                    missing_nonzero = missing_declared + extra_needed_for_more
+                    if runs_count - len(run_summary_items) < missing_nonzero:
+                        return None
+            else:
+                if run_summary_items:
+                    if all_selected_shown and all(ex == "0" for ex in item_exits):
+                        return None
+                    if sum(1 for ex in item_exits if ex == "0") >= runs_count:
+                        return None
+
+    return _ParsedWorkFact(
+        target=target,
+        status_label=status_label,
+        exit_token=exit_token,
+        scope=scope,
+        rev=rev,
+        cond=cond,
+        req_cases=req_cases,
+        run_id=run_id,
+    )
+
+
+def _render_restart_fact(fact: _ParsedWorkFact) -> str:
+    """Re-render a validated _ParsedWorkFact strictly from structured fields (never raw input)."""
+    parts: list[str] = [fact.target]
+    if fact.status_label:
+        parts.append(fact.status_label)
+    if fact.exit_token:
+        parts.append(fact.exit_token)
+    if fact.scope:
+        parts.append(f"scope={fact.scope}")
+    if fact.rev:
+        parts.append(f"rev={fact.rev}")
+    if fact.cond:
+        parts.append(f"cond={fact.cond}")
+    if fact.req_cases:
+        parts.append(f"req_cases={','.join(fact.req_cases)}")
+    if fact.run_id:
+        parts.append(f"id={fact.run_id}")
+    return " / ".join(parts)
+
+
+def _has_scoped_session_hints(hints: tuple[Any, ...]) -> bool:
+    return any(isinstance(h, _ScopedSessionHint) for h in hints)
+
+
+def _extract_verified_restart_payload(
+    hints: tuple[Any, ...],
+    scope_key: str,
+) -> tuple[list[_ParsedWorkFact], list[str]]:
+    """Extract strictly validated same-scope session facts across ALL populated levels and task decisions."""
+    if not hints or not _is_valid_full_scope_key(scope_key):
+        return [], []
+
+    facts_by_level: dict[str, list[_ParsedWorkFact]] = {}
+    session_tampered = False
+    decisions: list[str] = []
+    seen_decisions: set[str] = set()
+    decisions_tampered = False
+
+    for h in hints:
+        if not isinstance(h, _ScopedSessionHint):
+            continue
+        if h.verified or h.source_span is not None:
+            continue
+        if h._validated_scope_key != scope_key:
+            continue
+        if h.scope_id and not scope_key.endswith(f"|{h.scope_id}"):
+            continue
+
+        raw_lines = [ln.strip() for ln in h.text.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+
+        if h.level in ("l0", "l1", "l2"):
+            parsed_batch: list[_ParsedWorkFact] = []
+            for ln in raw_lines:
+                pf = _parse_work_fact_line(ln)
+                if pf is None:
+                    session_tampered = True
+                    break
+                parsed_batch.append(pf)
+            if not session_tampered and parsed_batch:
+                facts_by_level.setdefault(h.level, []).extend(parsed_batch)
+        elif h.level == "task_state":
+            for ln in raw_lines:
+                dec = _validate_decision_value(ln)
+                if dec is None:
+                    decisions_tampered = True
+                    break
+                if dec not in seen_decisions:
+                    seen_decisions.add(dec)
+                    decisions.append(dec)
+
+    facts: list[_ParsedWorkFact] = []
+    if not session_tampered:
+        seen_facts: set[_ParsedWorkFact] = set()
+        targets_with_detailed: set[str] = set()
+        for lvl in ("l2", "l1", "l0"):
+            for pf in facts_by_level.get(lvl, ()):
+                if lvl == "l0" and pf.is_target_only_l0 and pf.target in targets_with_detailed:
+                    continue
+                if pf not in seen_facts:
+                    seen_facts.add(pf)
+                    facts.append(pf)
+                    if not pf.is_target_only_l0:
+                        targets_with_detailed.add(pf.target)
+
+    if decisions_tampered:
+        decisions = []
+
+    return facts, decisions[:16]
+
+
+def _extract_continuation_and_decision_requests(
+    user_text: str,
+    facts: list[_ParsedWorkFact],
+) -> tuple[_ParsedWorkFact | None, bool]:
+    """Return (unique_fact_or_None, wants_task_decisions) strictly from bounded affirmative current user wording."""
+    if not isinstance(user_text, str) or not user_text.strip():
+        return None, False
+
+    clauses_with_delim: list[tuple[str, str]] = []
+    pos = 0
+    for m in _SENTENCE_SPLIT_RE.finditer(user_text):
+        seg = user_text[pos : m.start()].strip()
+        if seg:
+            clauses_with_delim.append((seg, m.group(0)))
+        pos = m.end()
+    tail = user_text[pos:].strip()
+    if tail:
+        clauses_with_delim.append((tail, ""))
+
+    wants_decisions = False
+    continuation_refs: list[tuple[str | None, str | None, str | None]] = []
+    continuation_invalid = False
+
+    for clause, delim in clauses_with_delim:
+        is_question = (
+            ("?" in delim)
+            or ("？" in delim)
+            or bool(_INTERROGATIVE_CLAUSE_RE.search(clause))
+        )
+        if is_question:
+            continue
+
+        if (
+            _JP_TASK_DECISION_AFFIRMATIVE_RE.fullmatch(clause)
+            or _EN_TASK_DECISION_AFFIRMATIVE_RE.fullmatch(clause)
+        ):
+            wants_decisions = True
+
+        jp_cont_match = _JP_CONTINUATION_AFFIRMATIVE_RE.fullmatch(clause)
+        en_cont_match = (
+            None
+            if jp_cont_match is not None
+            else _EN_CONTINUATION_AFFIRMATIVE_RE.fullmatch(clause)
+        )
+        cont_match = jp_cont_match or en_cont_match
+        if cont_match is not None:
+            raw_ref1 = cont_match.group("ref1")
+            raw_ref2 = cont_match.group("ref2")
+            if (
+                not raw_ref1
+                or raw_ref1.lower() in _EN_CONTINUATION_STOPWORDS
+                or (raw_ref2 is not None and raw_ref2.lower() in _EN_CONTINUATION_STOPWORDS)
+            ):
+                continuation_invalid = True
+            elif raw_ref2:
+                if jp_cont_match is not None:
+                    continuation_refs.append((raw_ref1, raw_ref2, None))
+                else:
+                    continuation_refs.append((raw_ref2, raw_ref1, None))
+            else:
+                continuation_refs.append((None, None, raw_ref1))
+
+    if continuation_invalid or not continuation_refs or not facts:
+        return None, wants_decisions
+
+    target_leaves: dict[str, tuple[str, str]] = {}
+    for f in facts:
+        if f.target not in target_leaves:
+            leaf = re.split(r"[/:]", f.target)[-1]
+            stem = leaf.rsplit(".", 1)[0] if "." in leaf else leaf
+            target_leaves[f.target] = (leaf, stem)
+
+    def _matches_target(fact: _ParsedWorkFact, tok: str) -> bool:
+        if tok == fact.target:
+            return True
+        if "/" not in tok and ":" not in tok:
+            leaf, stem = target_leaves[fact.target]
+            if tok == leaf or tok == stem:
+                return True
+        return False
+
+    def _matches_case(fact: _ParsedWorkFact, tok: str) -> bool:
+        return any(cid == tok and not cid.startswith("+") for cid in fact.req_cases)
+
+    def _has_truncated_cases(fact: _ParsedWorkFact) -> bool:
+        return any(cid.startswith("+") for cid in fact.req_cases)
+
+    resolved_indices: set[int] = set()
+    for target_tok, case_tok, bare_tok in continuation_refs:
+        if bare_tok is not None:
+            clause_resolved = {
+                idx
+                for idx, f in enumerate(facts)
+                if _matches_target(f, bare_tok) or _matches_case(f, bare_tok)
+            }
+        else:
+            assert target_tok is not None and case_tok is not None
+            clause_resolved = {
+                idx
+                for idx, f in enumerate(facts)
+                if _matches_target(f, target_tok) and _matches_case(f, case_tok)
+            }
+        if len(clause_resolved) != 1:
+            return None, wants_decisions
+        winner_idx = next(iter(clause_resolved))
+        # A compatible fact with truncated req_cases (+Nmore) cannot prove absence of the requested case.
+        for other_idx, other in enumerate(facts):
+            if other_idx == winner_idx or not _has_truncated_cases(other):
+                continue
+            if bare_tok is not None:
                 if (
-                    not it.is_current_evidence
-                    and it.kind == "test_run"
-                    and it.test_run is not None
-                    and (it.test_run.target or "__unknown__") == cl.target
+                    _matches_target(other, bare_tok)
+                    or _matches_case(other, bare_tok)
+                    or (".." not in bare_tok and _is_valid_case_id(bare_tok))
                 ):
-                    overrides[it.msg_idx] = summary
-                    cluster_changed = True
-        if cluster_changed:
-            cl.degraded = True
-            cl.emitted_level = to_level
-            changed = True
-    return changed
+                    return None, wants_decisions
+            else:
+                assert target_tok is not None and case_tok is not None
+                if _matches_target(other, target_tok) and (
+                    _matches_case(other, case_tok)
+                    or (".." not in case_tok and _is_valid_case_id(case_tok))
+                ):
+                    return None, wants_decisions
+        resolved_indices.update(clause_resolved)
+
+    if len(resolved_indices) != 1:
+        return None, wants_decisions
+
+    return facts[next(iter(resolved_indices))], wants_decisions
+
+
+def _maybe_inject_restart_hint(
+    base_rows: list[dict[str, Any]],
+    *,
+    rows: list[dict[str, Any]],
+    hints: tuple[Any, ...],
+    scope_key: str,
+    window: int,
+    base_tokens: int,
+    counter: Callable[[list[dict[str, Any]]], int] | None,
+    live_targets: frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], int] | None:
+    """Inject a bounded, request-only non-authoritative assistant supplement when explicitly and uniquely requested."""
+    current_user_idx = _current_turn_boundary_user_index(rows)
+    if current_user_idx < 0:
+        return None
+    facts, decisions = _extract_verified_restart_payload(hints, scope_key)
+    if not facts and not decisions:
+        return None
+
+    user_text = _extract_restart_user_text(rows[current_user_idx])
+    if user_text is None:
+        return None
+    matched_fact, wants_decisions = _extract_continuation_and_decision_requests(user_text, facts)
+
+    target_fact_lines: list[str] = []
+    if matched_fact is not None:
+        norm_target = _normalize_read_path(matched_fact.target)
+        if matched_fact.target not in live_targets and (not norm_target or norm_target not in live_targets):
+            target_fact_lines = [f"- {_render_restart_fact(matched_fact)}"]
+
+    decision_lines: list[str] = []
+    if wants_decisions and decisions:
+        decision_lines = [f"- {d}" for d in decisions]
+
+    if not target_fact_lines and not decision_lines:
+        return None
+
+    max_total_tokens = min(window, base_tokens + _MAX_RESTART_HINT_INCREMENT_TOKENS)
+    if max_total_tokens <= base_tokens:
+        return None
+
+    insert_at = 0
+    while insert_at < len(base_rows) and base_rows[insert_at].get("role") == "system":
+        insert_at += 1
+
+    header = "[再開補足(非権威): 現行指示・最新証拠・保留を優先]"
+
+    def _build_content(chosen_facts: list[str], chosen_decisions: list[str]) -> str:
+        lines = [header]
+        if chosen_facts:
+            lines.extend(chosen_facts)
+        if chosen_decisions:
+            lines.append("タスク決定(非権威):")
+            lines.extend(chosen_decisions)
+        return "\n".join(lines)
+
+    def _trial(chosen_facts: list[str], chosen_decisions: list[str]) -> tuple[list[dict[str, Any]], int] | None:
+        supplement = {"role": "assistant", "content": _build_content(chosen_facts, chosen_decisions)}
+        trial_rows = base_rows[:insert_at] + [supplement] + base_rows[insert_at:]
+        tok = count_messages_tokens(trial_rows, counter=counter)[0]
+        if tok <= max_total_tokens:
+            return trial_rows, tok
+        return None
+
+    chosen_facts: list[str] = []
+    chosen_decisions: list[str] = []
+    best: tuple[list[dict[str, Any]], int] | None = None
+
+    # Seed at least one item from each requested category when both fit within budget.
+    if target_fact_lines:
+        res = _trial([target_fact_lines[0]], [])
+        if res is not None:
+            chosen_facts.append(target_fact_lines[0])
+            best = res
+    if decision_lines:
+        res = _trial(chosen_facts, [decision_lines[0]])
+        if res is not None:
+            chosen_decisions.append(decision_lines[0])
+            best = res
+
+    if best is None:
+        return None
+
+    for line in target_fact_lines[len(chosen_facts) :]:
+        res = _trial([*chosen_facts, line], chosen_decisions)
+        if res is None:
+            break
+        chosen_facts.append(line)
+        best = res
+
+    for line in decision_lines[len(chosen_decisions) :]:
+        res = _trial(chosen_facts, [*chosen_decisions, line])
+        if res is None:
+            break
+        chosen_decisions.append(line)
+        best = res
+
+    return best
 
 
 @dataclass(frozen=True)
@@ -3271,6 +3511,30 @@ class CompilationResult:
     levels: dict[str, str] = field(default_factory=dict)
 
 
+def _replacement_is_shorter(
+    row: dict[str, Any],
+    new_content: Any,
+    *,
+    counter: Callable[[list[dict[str, Any]]], int] | None = None,
+) -> bool:
+    """Return True only when replacing row content strictly shrinks the row."""
+    raw_content = row.get("content")
+    if new_content == raw_content:
+        return False
+    trial_row = dict(row)
+    trial_row["content"] = new_content
+    old_tok = count_messages_tokens([row], counter=counter)[0]
+    new_tok = count_messages_tokens([trial_row], counter=counter)[0]
+    if new_tok < old_tok:
+        return True
+    return (
+        new_tok == old_tok
+        and isinstance(raw_content, str)
+        and isinstance(new_content, str)
+        and len(new_content) < len(raw_content)
+    )
+
+
 def _project_core(
     rows: list[dict[str, Any]],
     *,
@@ -3281,6 +3545,7 @@ def _project_core(
     scope_key: str = "default",
     allow_restart_hint: bool = True,
     materialize_unchanged: bool = False,
+    display_tiers: bool = False,
 ) -> CompilationResult:
     """Compile assembled request or history rows against window with explicit status."""
     if not isinstance(rows, list) or not rows:
@@ -3292,13 +3557,13 @@ def _project_core(
 
     digests: tuple[str, ...] | None = None
     hints_sig = ""
-    has_scoped_hints = _is_valid_full_scope_key(scope_key) and any(
-        isinstance(h, _ScopedSessionHint) and h._validated_scope_key == scope_key
-        for h in hints
-    )
     if cache is not None:
         digests = tuple(_canonical_row_digest(r) for r in rows)
-        hints_sig = _hints_digest(hints)
+        hints_sig = _cache_hints_sig(
+            hints,
+            allow_restart_hint=allow_restart_hint,
+            display_tiers=display_tiers,
+        )
         hit, cached_rows, cached_levels = cache.lookup_exact(scope_key, digests, window, hints_sig)
         if hit:
             if cached_rows is None:
@@ -3324,10 +3589,14 @@ def _project_core(
     if not valid_pairs:
         return CompilationResult(status="invalid")
 
-    if cache is not None and digests is not None:
-        _uidx, _utext = _final_user_index_and_text(rows)
-        skip_prefix = has_scoped_hints and _has_explicit_restart_intent(_utext)
-        prefix_hit = None if skip_prefix else cache._lookup_prefix_entry(scope_key, digests, hints_sig, rows)
+    if (
+        cache is not None
+        and digests is not None
+        and not (allow_restart_hint and _has_scoped_session_hints(hints))
+    ):
+        prefix_hit = cache._lookup_prefix_entry(
+            scope_key, digests, hints_sig, rows, window=window
+        )
         if prefix_hit is not None:
             plen, pref_out, pref_levels, pref_omitted_refs = prefix_hit
             suffix = copy.deepcopy(rows[plen:])
@@ -3354,17 +3623,29 @@ def _project_core(
 
     clusters = _classify_tools_and_runs(units, rows)
     _assign_priorities(units, rows, clusters)
+    all_levels = _emitted_levels_for_clusters(clusters)
+    original_live_targets_set: set[str] = set()
+    for cl in clusters.values():
+        if not _is_valid_scope_target(cl.target) or not cl.runs:
+            continue
+        original_live_targets_set.add(cl.target)
+        norm_t = _normalize_read_path(cl.target)
+        if norm_t:
+            original_live_targets_set.add(norm_t)
+    original_live_targets = frozenset(original_live_targets_set)
 
     original_tokens, _prov = count_messages_tokens(rows, counter=counter)
     overrides: dict[int, Any] = {}
     guidance_changed = _compact_historical_guidance_reads(
         units, rows, hints, overrides, scope_key=scope_key
     )
-    restart_note = (
-        _build_restart_hint_note(rows, clusters, hints, scope_key)
-        if allow_restart_hint
-        else None
-    )
+
+    def _select_levels(tier: str | None) -> dict[str, str]:
+        if not display_tiers:
+            return dict(all_levels)
+        if tier is None or tier not in all_levels:
+            return {}
+        return {tier: all_levels[tier]}
 
     def _finish(
         result: list[dict[str, Any]] | None,
@@ -3372,9 +3653,9 @@ def _project_core(
         status: str,
         candidate: list[dict[str, Any]] | None,
         tokens: int,
+        emitted_levels: dict[str, str],
         allow_prefix_reuse: bool = True,
     ) -> CompilationResult:
-        emitted_levels = _emitted_levels_for_clusters(clusters)
         if cache is not None and digests is not None:
             omitted_refs = _collect_omitted_refs(clusters, units, overrides)
             cache.store(
@@ -3396,27 +3677,66 @@ def _project_core(
             levels=emitted_levels,
         )
 
+    def _finish_with_optional_restart(
+        candidate_rows: list[dict[str, Any]],
+        candidate_tokens: int,
+        *,
+        changed: bool,
+        emitted_levels: dict[str, str],
+        allow_prefix_reuse: bool = True,
+    ) -> CompilationResult:
+        if allow_restart_hint and hints:
+            injected = _maybe_inject_restart_hint(
+                candidate_rows,
+                rows=rows,
+                hints=hints,
+                scope_key=scope_key,
+                window=window,
+                base_tokens=candidate_tokens,
+                counter=counter,
+                live_targets=original_live_targets,
+            )
+            if injected is not None:
+                with_hint_rows, with_hint_tokens = injected
+                return _finish(
+                    with_hint_rows,
+                    status="fit_changed",
+                    candidate=with_hint_rows,
+                    tokens=with_hint_tokens,
+                    emitted_levels=emitted_levels,
+                    allow_prefix_reuse=False,
+                )
+        if changed:
+            return _finish(
+                candidate_rows,
+                status="fit_changed",
+                candidate=candidate_rows,
+                tokens=candidate_tokens,
+                emitted_levels=emitted_levels,
+                allow_prefix_reuse=allow_prefix_reuse,
+            )
+        return _finish(
+            None,
+            status="fit_unchanged",
+            candidate=candidate_rows if materialize_unchanged else None,
+            tokens=candidate_tokens,
+            emitted_levels=emitted_levels,
+            allow_prefix_reuse=allow_prefix_reuse,
+        )
+
     def _finish_reduced(
         candidate_rows: list[dict[str, Any]],
         candidate_tokens: int,
+        *,
+        emitted_levels: dict[str, str],
+        allow_prefix_reuse: bool = True,
     ) -> CompilationResult:
-        with_hint = _insert_restart_hint_if_fits(
-            candidate_rows, restart_note, window=window, counter=counter
-        )
-        if with_hint is not None:
-            with_hint_tokens = count_messages_tokens(with_hint, counter=counter)[0]
-            return _finish(
-                with_hint,
-                status="fit_changed",
-                candidate=with_hint,
-                tokens=with_hint_tokens,
-                allow_prefix_reuse=False,
-            )
-        return _finish(
+        return _finish_with_optional_restart(
             candidate_rows,
-            status="fit_changed",
-            candidate=candidate_rows,
-            tokens=candidate_tokens,
+            candidate_tokens,
+            changed=True,
+            emitted_levels=emitted_levels,
+            allow_prefix_reuse=allow_prefix_reuse,
         )
 
     # Early cleanup before hitting the window limit: trim fresh huge redundant outputs
@@ -3424,52 +3744,51 @@ def _project_core(
     if original_tokens <= window:
         early_changed = guidance_changed
         for unit in units:
-            if unit.kind != "tool_group" or _unit_has_summary_row(unit, rows):
+            if unit.kind != "tool_group":
                 continue
             for item in unit.tools:
                 if (
                     item.msg_idx in overrides
                     or item.is_current_evidence
+                    or item.is_guidance_read
                     or item.has_error_or_diff
                     or item.is_comparison_read
+                    or _row_has_native_state(rows[item.msg_idx])
                 ):
                     continue
                 item_tok = estimate_tokens_rough(item.text)
-                if item_tok >= _EARLY_HUGE_TOKEN_THRESHOLD and (
+                if item_tok < _EARLY_HUGE_TOKEN_THRESHOLD:
+                    continue
+                stub: str | None = None
+                if (
                     item.is_duplicate_read
-                    or (item.kind == "command" and item.exit_code == 0)
-                    or (item.kind == "write" and item.exit_code == 0)
+                    or (
+                        item.kind == "command"
+                        and item.evidence.outcome == "reported_exit"
+                        and item.exit_code == 0
+                    )
+                    or (item.kind == "write" and item.evidence.outcome == "patch_success")
                     or item.kind == "search"
                 ):
-                    overrides[item.msg_idx] = _compact_tool_stub(item, "huge redundant output trimmed")
+                    stub = _compact_tool_stub(item, "huge redundant output trimmed")
+                elif _is_early_opaque_command_eligible(item):
+                    stub = _stage2_tool_replacement(item)
+                if stub is not None and _replacement_is_shorter(
+                    rows[item.msg_idx], stub, counter=counter
+                ):
+                    overrides[item.msg_idx] = stub
                     early_changed = True
         base_out = _materialize(rows, units, overrides) if early_changed else copy.deepcopy(rows)
         base_tokens = count_messages_tokens(base_out, counter=counter)[0] if early_changed else original_tokens
         if not early_changed or base_tokens <= window:
-            with_hint = _insert_restart_hint_if_fits(
-                base_out, restart_note, window=window, counter=counter
-            )
-            if with_hint is not None:
-                with_hint_tokens = count_messages_tokens(with_hint, counter=counter)[0]
-                return _finish(
-                    with_hint,
-                    status="fit_changed",
-                    candidate=with_hint,
-                    tokens=with_hint_tokens,
-                    allow_prefix_reuse=False,
-                )
-            if early_changed:
-                return _finish(
-                    base_out,
-                    status="fit_changed",
-                    candidate=base_out,
-                    tokens=base_tokens,
-                )
-            return _finish(
-                None,
-                status="fit_unchanged",
-                candidate=base_out if materialize_unchanged else None,
-                tokens=original_tokens,
+            for cl in clusters.values():
+                cl.emitted_level = "l2"
+                cl.degraded = False
+            return _finish_with_optional_restart(
+                base_out,
+                base_tokens,
+                changed=early_changed,
+                emitted_levels=_select_levels("l2"),
             )
 
     # Under budget pressure (original_tokens > window):
@@ -3479,100 +3798,58 @@ def _project_core(
         candidate = _materialize(rows, units, overrides)
         cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
         if cand_tokens <= window:
-            return _finish_reduced(candidate, cand_tokens)
+            return _finish_reduced(candidate, cand_tokens, emitted_levels=_select_levels("l2"))
 
-    # Stage 1: mechanically compact duplicate reads, spent images, verbose pure-success logs,
-    # old search results, completed writes, and superseded failing runs.
+    # Stage 1: mechanically compact duplicate reads, spent images, verbose reported-zero logs,
+    # old search results, and structured patch outputs.
     for unit in units:
-        if (
-            unit.dropped
-            or unit.replaced_by is not None
-            or unit.kind != "tool_group"
-            or _unit_has_summary_row(unit, rows)
-        ):
+        if unit.dropped or unit.replaced_by is not None or unit.kind != "tool_group":
             continue
         for item in unit.tools:
-            if item.is_current_evidence or item.msg_idx in overrides:
+            if item.is_current_evidence or item.is_guidance_read or item.msg_idx in overrides:
                 continue
-            if item.has_image and not item.has_error_or_diff:
-                raw_content = rows[item.msg_idx].get("content")
-                if isinstance(raw_content, list):
-                    overrides[item.msg_idx] = _strip_image_parts(raw_content)
-            elif item.is_duplicate_read:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "duplicate read omitted")
-            elif item.kind == "search" and not item.has_error_or_diff:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "old search omitted")
-            elif item.kind == "command" and item.exit_code == 0 and not item.has_error_or_diff:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "verbose success omitted")
-            elif item.kind == "write" and item.exit_code == 0 and not item.has_error_or_diff:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "completed write omitted")
-            elif item.kind == "test_run" and item.test_run is not None and item.test_run.superseded:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "cleared by matching full pass")
-
-    candidate = _materialize(rows, units, overrides)
-    cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
-    if cand_tokens <= window:
-        return _finish_reduced(candidate, cand_tokens)
-
-    # Stage 2: compact unreferenced non-active file reads & tighten verbose padding around
-    # exit=0 errors/diffs (always keeping the error/diff neighborhood!).
-    for unit in units:
-        if (
-            unit.dropped
-            or unit.replaced_by is not None
-            or unit.kind != "tool_group"
-            or _unit_has_summary_row(unit, rows)
-        ):
-            continue
-        for item in unit.tools:
-            if item.is_current_evidence or item.msg_idx in overrides:
-                continue
-            if item.is_non_active_read:
-                overrides[item.msg_idx] = _compact_tool_stub(item, "non-active read omitted")
-            elif (
-                item.kind != "test_run"
-                and item.exit_code == 0
-                and item.has_error_or_diff
-                and not item.is_comparison_read
+            new_content, _is_stub = _stage1_tool_replacement(item, rows[item.msg_idx])
+            if new_content is not None and _replacement_is_shorter(
+                rows[item.msg_idx], new_content, counter=counter
             ):
-                trimmed = _extract_error_neighborhood(item.text, radius=2)
-                if len(trimmed) < len(item.text):
-                    overrides[item.msg_idx] = trimmed
+                overrides[item.msg_idx] = new_content
 
     candidate = _materialize(rows, units, overrides)
     cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
     if cand_tokens <= window:
-        return _finish_reduced(candidate, cand_tokens)
+        return _finish_reduced(candidate, cand_tokens, emitted_levels=_select_levels("l2"))
 
-    # Stage 3: degrade lower-priority secondary topic clusters progressively by relevance
-    # (unrelated -> L1 -> L0 -> None; background -> L0; related -> L1) BEFORE touching active work.
-    degrade_plan = (
-        ("unrelated", "l1"),
-        ("background", "l0"),
-        ("related", "l1"),
-        ("unrelated", "l0"),
-        ("unrelated", "none"),
-        ("background", "none"),
-    )
-    for rel, target_lvl in degrade_plan:
-        if _degrade_secondary_clusters(
-            units, rows, clusters, overrides, target_relevance=rel, to_level=target_lvl
-        ):
-            candidate = _materialize(rows, units, overrides)
-            cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
-            if cand_tokens <= window:
-                return _finish_reduced(candidate, cand_tokens)
+    # Stage 2: compact eligible older opaque tool outputs using the shared bounded stub
+    # without inferring success or copying output lines.
+    for unit in units:
+        if unit.dropped or unit.replaced_by is not None or unit.kind != "tool_group":
+            continue
+        for item in unit.tools:
+            if item.is_current_evidence or item.is_guidance_read or item.msg_idx in overrides:
+                continue
+            new_content = _stage2_tool_replacement(item)
+            if new_content is not None and _replacement_is_shorter(
+                rows[item.msg_idx], new_content, counter=counter
+            ):
+                overrides[item.msg_idx] = new_content
 
-    # Stage 4: drop entire atomic low-priority tool groups / superseded turns, lowest priority first.
+    candidate = _materialize(rows, units, overrides)
+    cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
+    if cand_tokens <= window:
+        return _finish_reduced(candidate, cand_tokens, emitted_levels=_select_levels("l2"))
+
+    # Stage 4: drop entire atomic low-priority prose-free tool groups, lowest priority first.
+    # Never delete ordinary historical assistant prose (standalone assistant turns or prose beside
+    # tool_calls) mechanically here before summarization or without a verified span hint.
     droppable = [
         u
         for u in units
         if not u.dropped
         and u.replaced_by is None
+        and u.kind == "tool_group"
         and u.priority >= 2
         and not u.has_native_state
-        and not _unit_has_summary_row(u, rows)
-        and not _unit_has_protected_related_unresolved(u, clusters)
+        and not _assistant_row_has_prose(rows[u.indices[0]])
     ]
     droppable.sort(key=lambda u: (u.drop_tier, u.unit_idx))
     for unit in droppable:
@@ -3580,48 +3857,204 @@ def _project_core(
         candidate = _materialize(rows, units, overrides)
         cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
         if cand_tokens <= window:
-            return _finish_reduced(candidate, cand_tokens)
+            return _finish_reduced(candidate, cand_tokens, emitted_levels=_select_levels("l2"))
 
-    # Stage 5: tighten verbose non-error lines inside active test runs without losing
-    # scope headers, FAIL evidence, PASS progress, or error lines. Never strip lines
-    # from runs with unknown/nonzero/contradictory/unparsed state where causal lines
-    # cannot be safely separated; fail back to original if budget cannot be met safely.
-    for unit in units:
-        if (
-            unit.dropped
-            or unit.replaced_by is not None
-            or unit.kind != "tool_group"
-            or _unit_has_summary_row(unit, rows)
-        ):
-            continue
-        for item in unit.tools:
-            if item.is_current_evidence or item.msg_idx in overrides:
+    # Stage 5 (display projection only): degrade eligible prose-free historical test_run tool groups
+    # mechanically by budget (L1 -> display L0 -> omit) in place, preserving the first intact topic
+    # structurally and protecting errors/nonzero, unknown/unrenderable, mixed invalid, native,
+    # current, and prose groups even at omit.
+    if display_tiers:
+        ordered_targets: list[str] = []
+        for u in units:
+            if u.dropped or u.replaced_by is not None or u.kind != "tool_group":
                 continue
-            if _item_is_protected_related_unresolved(
-                item, clusters, unrepresentable_only=True
-            ):
-                continue
-            if item.kind == "test_run" and item.test_run is not None:
-                r = item.test_run
-                if r.exit_code is None or r.has_conflict or r.has_unparsed_failure or r.missing_cases:
-                    continue
-                compacted = _compact_active_run_text(item.text)
-                if r.failed_cases and not all(d in compacted for d in r.failed_cases.values()):
-                    continue
+            for it in u.tools:
                 if (
-                    item.exit_code is not None
-                    and not _RUN_HEADER_RE.search(compacted)
-                    and not _EXIT_CODE_RE.search(compacted)
+                    it.kind == "test_run"
+                    and it.test_run is not None
+                    and _is_valid_scope_target(it.test_run.target)
+                    and it.test_run.target not in ordered_targets
                 ):
-                    compacted = f"exit={item.exit_code}\n{compacted}"
-                raw_text = _extract_plain_text(rows[item.msg_idx])
-                if len(compacted) < len(raw_text):
-                    overrides[item.msg_idx] = compacted
+                    ordered_targets.append(it.test_run.target)
 
-    candidate = _materialize(rows, units, overrides)
-    cand_tokens = count_messages_tokens(candidate, counter=counter)[0]
-    if cand_tokens <= window:
-        return _finish_reduced(candidate, cand_tokens)
+        def _is_stage5_eligible(u: _TurnUnit) -> bool:
+            if (
+                u.dropped
+                or u.replaced_by is not None
+                or u.kind != "tool_group"
+                or u.priority == 0
+                or u.has_native_state
+                or _assistant_row_has_prose(rows[u.indices[0]])
+                or not u.tools
+            ):
+                return False
+            for it in u.tools:
+                if (
+                    it.kind != "test_run"
+                    or it.test_run is None
+                    or it.is_current_evidence
+                    or it.is_guidance_read
+                    or it.has_name_mismatch
+                    or not it.args_valid
+                    or it.has_error_or_diff
+                    or it.evidence.is_error
+                    or it.test_run.has_conflict
+                    or it.test_run.has_unparsed_failure
+                    or (it.exit_code is not None and it.exit_code != 0)
+                    or (it.test_run.exit_code is not None and it.test_run.exit_code != 0)
+                    or _clean_and_validate_run_scope_fields(it.test_run) is None
+                ):
+                    return False
+            return True
+
+        candidate_eligible = [u for u in units if _is_stage5_eligible(u)]
+        degradable_test_units: list[_TurnUnit] = []
+        if candidate_eligible and ordered_targets:
+            primary_target = ordered_targets[0]
+            if len(ordered_targets) >= 2:
+                degradable_test_units = [
+                    u
+                    for u in candidate_eligible
+                    if all(
+                        it.test_run.target != primary_target
+                        for it in u.tools
+                        if it.test_run is not None
+                    )
+                ]
+            else:
+                eligible_ids = {u.unit_idx for u in candidate_eligible}
+                has_protected_same_target = any(
+                    u.unit_idx not in eligible_ids
+                    and not u.dropped
+                    and u.replaced_by is None
+                    and u.kind == "tool_group"
+                    and any(
+                        it.kind == "test_run"
+                        and it.test_run is not None
+                        and it.test_run.target == primary_target
+                        for it in u.tools
+                    )
+                    for u in units
+                )
+                if has_protected_same_target:
+                    degradable_test_units = candidate_eligible
+
+        # Group eligible units into contiguous same-target spans and render strictly from each span's own runs.
+        raw_spans: list[list[_TurnUnit]] = []
+        for u in degradable_test_units:
+            u_targets = tuple(
+                dict.fromkeys(it.test_run.target for it in u.tools if it.test_run is not None)
+            )
+            if (
+                raw_spans
+                and raw_spans[-1][-1].unit_idx + 1 == u.unit_idx
+                and tuple(
+                    dict.fromkeys(
+                        it.test_run.target for it in raw_spans[-1][-1].tools if it.test_run is not None
+                    )
+                )
+                == u_targets
+            ):
+                raw_spans[-1].append(u)
+            else:
+                raw_spans.append([u])
+
+        pre_stage5_runs = [
+            it.test_run
+            for u in units
+            if not u.dropped and u.replaced_by is None and u.kind == "tool_group"
+            for it in u.tools
+            if it.kind == "test_run" and it.test_run is not None
+        ]
+        preallocated_ids = _allocate_scope_collision_ids(_build_topic_clusters(pre_stage5_runs, ""))
+
+        renderable_spans: list[tuple[list[_TurnUnit], str, str]] = []
+        for sp in raw_spans:
+            sp_runs = [it.test_run for u in sp for it in u.tools if it.test_run is not None]
+            sp_clusters = _build_topic_clusters(sp_runs, "")
+            sp_l1 = _emitted_levels_for_clusters(
+                sp_clusters, preallocated_ids=preallocated_ids
+            ).get("l1", "")
+            sp_l0 = _render_display_l0_for_clusters(sp_clusters)
+            if sp_l1 and sp_l0:
+                renderable_spans.append((sp, sp_l1, sp_l0))
+
+        if renderable_spans:
+            degraded_unit_ids = {u.unit_idx for sp, _, _ in renderable_spans for u in sp}
+            retained_runs = [
+                it.test_run
+                for u in units
+                if not u.dropped
+                and u.replaced_by is None
+                and u.unit_idx not in degraded_unit_ids
+                and u.kind == "tool_group"
+                for it in u.tools
+                if it.kind == "test_run" and it.test_run is not None
+            ]
+            retained_levels = _emitted_levels_for_clusters(
+                _build_topic_clusters(retained_runs, ""),
+                preallocated_ids=preallocated_ids,
+            )
+            all_degraded_runs = [
+                it.test_run
+                for sp, _, _ in renderable_spans
+                for u in sp
+                for it in u.tools
+                if it.test_run is not None
+            ]
+            all_degraded_clusters = _build_topic_clusters(all_degraded_runs, "")
+            all_degraded_l1 = _emitted_levels_for_clusters(
+                all_degraded_clusters, preallocated_ids=preallocated_ids
+            ).get("l1", "")
+            all_degraded_l0 = _render_display_l0_for_clusters(all_degraded_clusters)
+
+            for tier, all_deg_text in (("l1", all_degraded_l1), ("l0", all_degraded_l0)):
+                if not all_deg_text:
+                    continue
+                for sp, sp_l1, sp_l0 in renderable_spans:
+                    sp_text = sp_l1 if tier == "l1" else sp_l0
+                    sp[0].dropped = False
+                    sp[0].replaced_by = {
+                        "role": "assistant",
+                        "content": f"[参考]\n{sp_text}",
+                    }
+                    for u in sp[1:]:
+                        u.replaced_by = None
+                        u.dropped = True
+                cand_tier = _materialize(rows, units, overrides)
+                tok_tier = count_messages_tokens(cand_tier, counter=counter)[0]
+                if tok_tier <= window:
+                    tier_emitted: dict[str, str] = {}
+                    if "l2" in retained_levels:
+                        tier_emitted["l2"] = retained_levels["l2"]
+                    tier_emitted[tier] = all_deg_text
+                    return _finish_reduced(
+                        cand_tier,
+                        tok_tier,
+                        emitted_levels=tier_emitted,
+                        allow_prefix_reuse=False,
+                    )
+
+            # Omit only eligible degraded spans when neither L1 nor display L0 fits within window.
+            for sp, _, _ in renderable_spans:
+                for u in sp:
+                    u.replaced_by = None
+                    u.dropped = True
+            cand_omit = _materialize(rows, units, overrides)
+            tok_omit = count_messages_tokens(cand_omit, counter=counter)[0]
+            if tok_omit <= window:
+                omit_levels: dict[str, str] = {}
+                if "l2" in retained_levels:
+                    omit_levels["l2"] = retained_levels["l2"]
+                return _finish_reduced(
+                    cand_omit,
+                    tok_omit,
+                    emitted_levels=omit_levels,
+                    allow_prefix_reuse=False,
+                )
+
+            candidate = cand_omit
+            cand_tokens = tok_omit
 
     # Safe reduction could not meet budget without dropping protected constraints or evidence.
     return CompilationResult(
@@ -3629,7 +4062,7 @@ def _project_core(
         rows=None,
         candidate=candidate,
         tokens=cand_tokens,
-        levels={},
+        levels={} if display_tiers else dict(all_levels),
     )
 
 
@@ -3653,6 +4086,7 @@ def compile_for_budget(
         scope_key=scope_key,
         allow_restart_hint=allow_restart_hint,
         materialize_unchanged=True,
+        display_tiers=False,
     )
 
 
@@ -3679,6 +4113,7 @@ def project(
         scope_key=scope_key,
         allow_restart_hint=True,
         materialize_unchanged=False,
+        display_tiers=True,
     )
     return outcome.rows, outcome.levels
 

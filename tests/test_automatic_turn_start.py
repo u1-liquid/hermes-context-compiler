@@ -20,7 +20,9 @@ Explicit scope limitations (not covered by this dispatcher-level test):
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -229,6 +231,18 @@ def _canonical_conversation_rows(rows: list[dict[str, Any]]) -> list[dict[str, A
 
 
 _PERSISTENCE_IDENTITY_KEYS = ("message_uid", "_db_persisted", "_row_id")
+_NEW_EVENT_CAS_KEYS = frozenset({"_db_row_snapshot"})
+_NEW_EVENT_ROW_ANNOTATION_KEYS = frozenset({"_db_persisted", "_row_id"})
+_NEW_EVENT_ALLOWED_GETTER_KEYS: dict[str, frozenset[str]] = {
+    "tool": frozenset(
+        {"role", "content", "tool_call_id", "tool_name", "timestamp", "_tool_call_uid", "message_uid"}
+    ),
+    "summary": frozenset({"role", "content", "timestamp", "message_uid"}),
+    "user": frozenset({"role", "content", "timestamp", "message_uid"}),
+}
+_EXPECTED_VERBOSE_TOOL_NAME = "terminal"
+_EXPECTED_VERBOSE_TOOL_ARGS: dict[str, Any] = {"command": "echo build_ok"}
+_EXPECTED_VERBOSE_TOOL_STUB = "[tool:terminal] command=echo build_ok status=unknown"
 
 
 def _row_content_key(row: dict[str, Any]) -> str:
@@ -411,6 +425,222 @@ def _classify_originals_by_content(
     }
 
 
+def _compact_row_meta(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return compact non-sensitive structural metadata for one conversation row."""
+    if not isinstance(row, dict):
+        return None
+    content = row.get("content")
+    content_serial = (
+        content
+        if isinstance(content, str)
+        else json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
+    )
+    tool_calls = row.get("tool_calls")
+    tc_ids = (
+        [tc.get("id") for tc in tool_calls if isinstance(tc, dict)]
+        if isinstance(tool_calls, list)
+        else []
+    )
+    return {
+        "role": row.get("role"),
+        "message_uid": row.get("message_uid"),
+        "row_id": row.get("_row_id"),
+        "tool_call_id": row.get("tool_call_id"),
+        "tool_name": row.get("tool_name"),
+        "tool_call_uid": row.get("_tool_call_uid"),
+        "timestamp": row.get("timestamp"),
+        "tool_call_ids": tc_ids,
+        "content_len": len(content_serial),
+        "content_sha12": hashlib.sha256(content_serial.encode("utf-8", "replace")).hexdigest()[:12],
+        "has_summary_marker": "[HCC COMPACTED SUMMARY]" in content_serial,
+        "keys": sorted(str(k) for k in row.keys()),
+    }
+
+
+def _collect_db_originals_diagnostics(
+    frozen_originals: list[dict[str, Any]],
+    *,
+    active_rows: list[dict[str, Any]],
+    full_rows: list[dict[str, Any]],
+    inactive_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build compact non-sensitive diagnostics comparing frozen originals against real SessionDB views."""
+    n_orig = len(frozen_originals)
+    orig_keys = [_row_content_key(r) for r in frozen_originals]
+    orig_uids = [r.get("message_uid") for r in frozen_originals]
+    non_null_orig_uids = [u for u in orig_uids if u is not None]
+    orig_uid_set = set(non_null_orig_uids)
+
+    def _diagnose_view(view_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        prefix_exact = len(view_rows) >= n_orig and view_rows[:n_orig] == frozen_originals
+        first_diff: dict[str, Any] | None = None
+        if not prefix_exact:
+            for idx in range(n_orig):
+                if idx >= len(view_rows):
+                    first_diff = {
+                        "index": idx,
+                        "expected": _compact_row_meta(frozen_originals[idx]),
+                        "actual": None,
+                        "differing_keys": ["<missing_row>"],
+                    }
+                    break
+                if view_rows[idx] != frozen_originals[idx]:
+                    all_keys = sorted(
+                        set(frozen_originals[idx].keys()) | set(view_rows[idx].keys())
+                    )
+                    diff_keys = [
+                        str(k)
+                        for k in all_keys
+                        if frozen_originals[idx].get(k) != view_rows[idx].get(k)
+                    ]
+                    first_diff = {
+                        "index": idx,
+                        "expected": _compact_row_meta(frozen_originals[idx]),
+                        "actual": _compact_row_meta(view_rows[idx]),
+                        "differing_keys": diff_keys,
+                    }
+                    break
+
+        view_keys = [_row_content_key(r) for r in view_rows]
+        positions_by_content: dict[str, list[int]] = {}
+        positions_by_uid: dict[Any, list[int]] = {}
+        for pos, (vr, vk) in enumerate(zip(view_rows, view_keys)):
+            positions_by_content.setdefault(vk, []).append(pos)
+            vuid = vr.get("message_uid")
+            if vuid is not None:
+                positions_by_uid.setdefault(vuid, []).append(pos)
+
+        exact_missing: list[int] = []
+        exact_duplicated: list[int] = []
+        exact_moved: list[list[int]] = []
+        content_missing: list[int] = []
+        uid_missing: list[int] = []
+        uid_changed_dict: list[int] = []
+        uid_changed_content: list[int] = []
+        uid_dup_counts: dict[str, int] = {}
+        present_uid_first_pos: list[int] = []
+        matched_view_positions: set[int] = set()
+
+        for orig_idx, (orig_row, orig_key, orig_uid) in enumerate(
+            zip(frozen_originals, orig_keys, orig_uids)
+        ):
+            cand_positions = positions_by_content.get(orig_key, [])
+            if not cand_positions:
+                content_missing.append(orig_idx)
+            exact_pos = [p for p in cand_positions if view_rows[p] == orig_row]
+            if not exact_pos:
+                exact_missing.append(orig_idx)
+            else:
+                matched_view_positions.update(exact_pos)
+                if len(exact_pos) > 1:
+                    exact_duplicated.append(orig_idx)
+                if orig_idx not in exact_pos:
+                    exact_moved.append([orig_idx, exact_pos[0]])
+            if orig_uid is not None:
+                upos = positions_by_uid.get(orig_uid, [])
+                if not upos:
+                    uid_missing.append(orig_idx)
+                else:
+                    matched_view_positions.update(upos)
+                    present_uid_first_pos.append(upos[0])
+                    if len(upos) > 1:
+                        uid_dup_counts[str(orig_uid)] = len(upos)
+                    if any(view_rows[p] != orig_row for p in upos):
+                        uid_changed_dict.append(orig_idx)
+                    if any(view_keys[p] != orig_key for p in upos):
+                        uid_changed_content.append(orig_idx)
+
+        uid_order_increasing = all(
+            present_uid_first_pos[i] < present_uid_first_pos[i + 1]
+            for i in range(len(present_uid_first_pos) - 1)
+        )
+        extra_positions = [
+            p
+            for p, vr in enumerate(view_rows)
+            if p not in matched_view_positions
+            and (vr.get("message_uid") is None or vr.get("message_uid") not in orig_uid_set)
+        ]
+        return {
+            "row_count": len(view_rows),
+            "prefix_exact_equal": prefix_exact,
+            "first_prefix_diff": first_diff,
+            "exact_missing_count": len(exact_missing),
+            "exact_missing_sample": exact_missing[:12],
+            "exact_duplicated_count": len(exact_duplicated),
+            "exact_duplicated_sample": exact_duplicated[:12],
+            "exact_moved_count": len(exact_moved),
+            "exact_moved_sample": exact_moved[:12],
+            "content_missing_count": len(content_missing),
+            "content_missing_sample": content_missing[:12],
+            "uid_missing_count": len(uid_missing),
+            "uid_missing_sample": uid_missing[:12],
+            "uid_duplicate_counts": uid_dup_counts,
+            "uid_changed_dict_sample": uid_changed_dict[:12],
+            "uid_changed_content_sample": uid_changed_content[:12],
+            "uid_order_increasing": uid_order_increasing,
+            "extra_count": len(extra_positions),
+            "extras_sample": [
+                {"view_idx": p, "meta": _compact_row_meta(view_rows[p])}
+                for p in extra_positions[:12]
+            ],
+        }
+
+    cross_view = _classify_originals_by_content(
+        frozen_originals,
+        reopened_active=active_rows,
+        reopened_full=full_rows,
+        reopened_inactive=inactive_rows,
+    )
+    return {
+        "frozen_count": n_orig,
+        "frozen_uid_count": len(non_null_orig_uids),
+        "frozen_unique_uid_count": len(orig_uid_set),
+        "cross_view_row_class_counts": cross_view["row_class_counts"],
+        "cross_view_changed_uid_idx": cross_view["changed_uid_idx"],
+        "active": _diagnose_view(active_rows),
+        "full": _diagnose_view(full_rows),
+        "inactive": _diagnose_view(inactive_rows),
+    }
+
+
+def _read_session_db_views(
+    db: Any,
+    session_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read (active, include_compacted, include_inactive) views from an open SessionDB."""
+    return (
+        db.get_messages_as_conversation(session_id),
+        db.get_messages_as_conversation(session_id, include_compacted=True),
+        db.get_messages_as_conversation(session_id, include_inactive=True),
+    )
+
+
+def _reopen_session_db_views(
+    hermes_state_mod: Any,
+    db_path: pathlib.Path,
+    session_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Reopen SessionDB independently and read (active, include_compacted, include_inactive) views."""
+    reopened_db = hermes_state_mod.SessionDB(db_path)
+    try:
+        return _read_session_db_views(reopened_db, session_id)
+    finally:
+        reopened_db.close()
+
+
+def _reopen_session_db_raw_messages(
+    hermes_state_mod: Any,
+    db_path: pathlib.Path,
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """Reopen SessionDB independently and read raw rows via get_messages(include_compacted=True)."""
+    reopened_db = hermes_state_mod.SessionDB(db_path)
+    try:
+        return reopened_db.get_messages(session_id, include_compacted=True)
+    finally:
+        reopened_db.close()
+
+
 _X1_SYSTEM_OVERHEAD_MARKER = "HCC_X1_SYSTEM_OVERHEAD_MARKER"
 
 
@@ -431,6 +661,7 @@ def _build_x1_seed_history(
     tail_turns: int,
     retained_turns: int,
     retained_words_per_turn: int,
+    pad_user_rows: bool = True,
 ) -> list[dict[str, Any]]:
     """Build automatic turn-start over-window seed history plus non-removable neutral turns so compiled rows fit budget while leaving headroom below context_length."""
     rows = _build_seed_history(
@@ -440,10 +671,15 @@ def _build_x1_seed_history(
     )
     for i in range(max(0, retained_turns)):
         pad = f"session_audit_note_{i:02d} " * max(1, retained_words_per_turn)
+        user_content = (
+            f"確認記録 {i:02d}: 認証セッション仕様の補助メモ。 {pad}"
+            if pad_user_rows
+            else f"確認記録 {i:02d}: 認証セッション仕様の補助メモ。"
+        )
         rows.append(
             {
                 "role": "user",
-                "content": f"確認記録 {i:02d}: 認証セッション仕様の補助メモ。 {pad}",
+                "content": user_content,
             }
         )
         rows.append(
@@ -1930,6 +2166,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         *,
         preamble_turns: int,
         tail_turns: int,
+        pad_user_rows: bool = True,
     ) -> tuple[list[dict[str, Any]], str, str, dict[str, int]]:
         """Calibrate over-window overhead seed history plus synthetic system-prompt overhead against the real host estimator."""
         import selection
@@ -1948,6 +2185,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 tail_turns=tail_turns,
                 retained_turns=retained_turns,
                 retained_words_per_turn=10,
+                pad_user_rows=pad_user_rows,
             )
             + [user_row]
         )
@@ -1958,6 +2196,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 tail_turns=tail_turns,
                 retained_turns=retained_turns,
                 retained_words_per_turn=110,
+                pad_user_rows=pad_user_rows,
             )
             + [user_row]
         )
@@ -1978,6 +2217,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     tail_turns=tail_turns,
                     retained_turns=retained_turns,
                     retained_words_per_turn=retained_words,
+                    pad_user_rows=pad_user_rows,
                 )
                 + [user_row]
             )
@@ -2000,6 +2240,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 tail_turns=tail_turns,
                 retained_turns=retained_turns,
                 retained_words_per_turn=retained_words,
+                pad_user_rows=pad_user_rows,
             )
             + [user_row]
         )
@@ -2010,6 +2251,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 tail_turns=tail_turns,
                 retained_turns=retained_turns,
                 retained_words_per_turn=retained_words,
+                pad_user_rows=pad_user_rows,
             )
             + [user_row]
         )
@@ -2028,6 +2270,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 tail_turns=tail_turns,
                 retained_turns=retained_turns,
                 retained_words_per_turn=retained_words,
+                pad_user_rows=pad_user_rows,
             )
             turn_probe = seed_rows + [user_row]
             raw_tok, _ = selection.count_messages_tokens(turn_probe)
@@ -2189,6 +2432,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                         agent_turn_context._preflight_request_tokens,
                         preamble_turns=preamble_turns,
                         tail_turns=tail_turns,
+                        pad_user_rows=False,
                     )
                 )
                 _persist_seed_history(db, session_id, seed_rows)
@@ -2225,6 +2469,16 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     agent,
                     turn_messages,
                     active_system_prompt,
+                )
+                independent_user_floor_tokens = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    [r for r in frozen_turn_messages if r.get("role") == "user"],
+                    active_system_prompt,
+                )
+                self.assertLessEqual(
+                    independent_user_floor_tokens,
+                    eng.context_length,
+                    "gate:x1_precondition_independent_user_floor_fits_window",
                 )
                 pre_compile = selection.compile_for_budget(
                     turn_messages,
@@ -2414,6 +2668,10 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                         outcome.active_system_prompt or "",
                     )
 
+                commit_active, commit_full, commit_inactive = _read_session_db_views(
+                    db, session_id
+                )
+
                 db.close()
                 db_closed = True
             finally:
@@ -2433,6 +2691,23 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
             finally:
                 reopened_db.close()
+
+            x1_diag = {
+                "scope": "dispatcher_x1_originals_diagnostics",
+                "at_commit": _collect_db_originals_diagnostics(
+                    frozen_persisted,
+                    active_rows=commit_active,
+                    full_rows=commit_full,
+                    inactive_rows=commit_inactive,
+                ),
+                "at_reopen": _collect_db_originals_diagnostics(
+                    frozen_persisted,
+                    active_rows=reopened_active,
+                    full_rows=reopened_full,
+                    inactive_rows=reopened_inactive,
+                ),
+            }
+            print("hcc_diag_x1=" + json.dumps(x1_diag, sort_keys=True), flush=True)
 
             candidate_orig_status = _classify_originals_by_content(
                 frozen_persisted,
@@ -2603,9 +2878,785 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 "gate:x1_originals_count_preserved",
             )
             self.assertEqual(
+                candidate_orig_status["row_class_counts"]["missing"],
+                0,
+                "gate:x1_originals_retrievable_via_include_compacted",
+            )
+            self.assertEqual(
+                candidate_orig_status["changed_uid_idx"],
+                [],
+                "gate:x1_originals_no_uid_mutation",
+            )
+            self.assertEqual(
                 reopened_full[: len(frozen_persisted)],
                 frozen_persisted,
-                "gate:x1_originals_retrievable_via_include_compacted",
+                "gate:x1_originals_prefix_exact_equal",
+            )
+
+    def _emit_originals_diagnostics(
+        self,
+        tag: str,
+        scope: str,
+        frozen_originals: list[dict[str, Any]],
+        *,
+        sampled_views: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]],
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        diag: dict[str, Any] = {"scope": scope}
+        if extra:
+            diag.update(extra)
+        for label, (active_rows, full_rows, inactive_rows) in sampled_views.items():
+            diag[label] = _collect_db_originals_diagnostics(
+                frozen_originals,
+                active_rows=active_rows,
+                full_rows=full_rows,
+                inactive_rows=inactive_rows,
+            )
+        print(f"{tag}=" + json.dumps(diag, sort_keys=True), flush=True)
+
+    def _project_new_event_getter_view(
+        self,
+        row: Any,
+        *,
+        event_kind: str,
+        allow_cas_metadata: bool,
+        gate_prefix: str,
+    ) -> dict[str, Any]:
+        """Project one NEW event row to its default DB getter shape, keeping timestamp/_tool_call_uid/message_uid and rejecting unexpected fields."""
+        self.assertIsInstance(row, dict, f"gate:{gate_prefix}_{event_kind}_is_dict")
+        assert isinstance(row, dict)
+        allowed_getter = _NEW_EVENT_ALLOWED_GETTER_KEYS[event_kind]
+        allowed_keys = set(allowed_getter) | set(_NEW_EVENT_ROW_ANNOTATION_KEYS)
+        if allow_cas_metadata:
+            allowed_keys |= set(_NEW_EVENT_CAS_KEYS)
+        unexpected = sorted(str(k) for k in set(row.keys()) - allowed_keys)
+        self.assertEqual(
+            unexpected,
+            [],
+            f"gate:{gate_prefix}_{event_kind}_no_unexpected_fields",
+        )
+        if "_db_persisted" in row:
+            self.assertIs(
+                row["_db_persisted"],
+                True,
+                f"gate:{gate_prefix}_{event_kind}_db_persisted_true",
+            )
+        if "_row_id" in row:
+            rid = row["_row_id"]
+            self.assertTrue(
+                isinstance(rid, int) and not isinstance(rid, bool),
+                f"gate:{gate_prefix}_{event_kind}_row_id_int",
+            )
+        return {k: copy.deepcopy(v) for k, v in row.items() if k in allowed_getter}
+
+    def _assert_valid_event_timestamp(self, value: Any, gate_name: str) -> None:
+        is_valid_num = isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        is_valid_str = isinstance(value, str) and bool(value.strip())
+        self.assertTrue(is_valid_num or is_valid_str, gate_name)
+
+    def _locate_active_new_events(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        expected_current_turn_user_content: str,
+        gate_prefix: str,
+    ) -> tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Locate the 3 expected new compaction events (tool, summary, user) in an outcome/active view."""
+        self.assertTrue(rows, f"gate:{gate_prefix}_nonempty_rows")
+        tool_matches = [
+            (idx, r)
+            for idx, r in enumerate(rows)
+            if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+        ]
+        self.assertEqual(len(tool_matches), 1, f"gate:{gate_prefix}_single_verbose_tool_event")
+        tool_idx, tool_row = tool_matches[0]
+
+        summary_matches = [
+            r
+            for r in rows
+            if r.get("role") == "assistant"
+            and not r.get("tool_calls")
+            and isinstance(r.get("content"), str)
+            and "[HCC COMPACTED SUMMARY]" in r["content"]
+        ]
+        self.assertEqual(len(summary_matches), 1, f"gate:{gate_prefix}_single_summary_event")
+        summary_row = summary_matches[0]
+
+        user_row = rows[-1]
+        self.assertEqual(user_row.get("role"), "user", f"gate:{gate_prefix}_tail_is_user")
+        self.assertFalse(user_row.get("tool_calls"), f"gate:{gate_prefix}_user_no_tool_calls")
+        self.assertEqual(
+            user_row.get("content"),
+            expected_current_turn_user_content,
+            f"gate:{gate_prefix}_user_exact_content",
+        )
+        return tool_idx, tool_row, summary_row, user_row
+
+    def _assert_verbose_tool_call_linkage(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        tool_row_idx: int,
+        expected_tool_name: str,
+        expected_tool_args: dict[str, Any] | None = None,
+        expected_owner_uid: str | None = None,
+        gate_prefix: str,
+    ) -> str:
+        """Verify call_verbose_ok tool row links to one preceding assistant tool call by ID, name/args, and owner UID map."""
+        tool_row = rows[tool_row_idx]
+        target_args = _EXPECTED_VERBOSE_TOOL_ARGS if expected_tool_args is None else expected_tool_args
+        self.assertEqual(
+            expected_tool_name,
+            _EXPECTED_VERBOSE_TOOL_NAME,
+            f"gate:{gate_prefix}_expected_tool_name_terminal",
+        )
+        self.assertEqual(tool_row.get("role"), "tool", f"gate:{gate_prefix}_tool_role")
+        self.assertEqual(
+            tool_row.get("tool_call_id"),
+            "call_verbose_ok",
+            f"gate:{gate_prefix}_tool_call_id",
+        )
+        self.assertEqual(
+            tool_row.get("tool_name"),
+            expected_tool_name,
+            f"gate:{gate_prefix}_tool_name",
+        )
+
+        # Count individual tool_calls entries by ID (never collapse duplicates within one assistant row).
+        matched_calls: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        for idx in range(tool_row_idx):
+            cand = rows[idx]
+            if cand.get("role") != "assistant":
+                continue
+            tcs = cand.get("tool_calls")
+            if not isinstance(tcs, list):
+                continue
+            for call_pos, tc in enumerate(tcs):
+                if isinstance(tc, dict) and tc.get("id") == "call_verbose_ok":
+                    matched_calls.append((call_pos, cand, tc))
+
+        self.assertEqual(
+            len(matched_calls),
+            1,
+            f"gate:{gate_prefix}_single_preceding_assistant_call_linkage",
+        )
+        call_pos, owner_row, matched_tc = matched_calls[0]
+        fn = matched_tc.get("function")
+        self.assertIsInstance(fn, dict, f"gate:{gate_prefix}_owner_call_function_dict")
+        assert isinstance(fn, dict)
+        self.assertEqual(
+            fn.get("name"),
+            expected_tool_name,
+            f"gate:{gate_prefix}_owner_call_function_name",
+        )
+        raw_args = fn.get("arguments")
+        self.assertIsInstance(raw_args, str, f"gate:{gate_prefix}_owner_call_arguments_str")
+        assert isinstance(raw_args, str)
+        self.assertEqual(
+            json.loads(raw_args),
+            target_args,
+            f"gate:{gate_prefix}_owner_call_arguments_exact",
+        )
+
+        actual_call_uid = tool_row.get("_tool_call_uid")
+        self.assertIsInstance(
+            actual_call_uid,
+            str,
+            f"gate:{gate_prefix}_tool_call_uid_str",
+        )
+        assert isinstance(actual_call_uid, str)
+        self.assertTrue(
+            bool(actual_call_uid.strip()),
+            f"gate:{gate_prefix}_tool_call_uid_nonempty",
+        )
+        raw_owner_uids = owner_row.get("_tool_call_uids")
+        self.assertIsInstance(
+            raw_owner_uids,
+            dict,
+            f"gate:{gate_prefix}_owner_tool_call_uids_dict",
+        )
+        assert isinstance(raw_owner_uids, dict)
+        self.assertIn(
+            "call_verbose_ok",
+            raw_owner_uids,
+            f"gate:{gate_prefix}_owner_tool_call_uids_has_call",
+        )
+        owner_uid = raw_owner_uids["call_verbose_ok"]
+
+        self.assertIsInstance(owner_uid, str, f"gate:{gate_prefix}_owner_map_uid_str")
+        assert isinstance(owner_uid, str)
+        self.assertTrue(bool(owner_uid.strip()), f"gate:{gate_prefix}_owner_map_uid_nonempty")
+        self.assertEqual(
+            actual_call_uid,
+            owner_uid,
+            f"gate:{gate_prefix}_tool_call_uid_matches_owner_map",
+        )
+        if expected_owner_uid is not None:
+            self.assertEqual(
+                actual_call_uid,
+                expected_owner_uid,
+                f"gate:{gate_prefix}_tool_call_uid_matches_frozen_owner",
+            )
+        return actual_call_uid
+
+    def _assert_expected_new_event_projection(
+        self,
+        row: Any,
+        *,
+        event_kind: str,
+        expected_events: dict[str, Any],
+        gate_prefix: str,
+    ) -> None:
+        """Verify one DB-read new event row matches its frozen getter projection and exact UID."""
+        proj = self._project_new_event_getter_view(
+            row,
+            event_kind=event_kind,
+            allow_cas_metadata=False,
+            gate_prefix=gate_prefix,
+        )
+        self.assertEqual(
+            proj.get("message_uid"),
+            expected_events["uids"][event_kind],
+            f"gate:{gate_prefix}_{event_kind}_uid_exact",
+        )
+        self.assertEqual(
+            proj,
+            expected_events["getter"][event_kind],
+            f"gate:{gate_prefix}_{event_kind}_getter_projection_exact",
+        )
+
+    def _freeze_committed_compaction_events(
+        self,
+        frozen_originals: list[dict[str, Any]],
+        *,
+        committed_outcome: list[dict[str, Any]],
+        commit_active: list[dict[str, Any]],
+        expected_summary_text: str,
+        expected_current_turn_user_content: str,
+        expected_getter_user_content: str | None = None,
+        gate_prefix: str,
+    ) -> dict[str, Any]:
+        """Freeze and independently verify the 3 committed compaction events against contract expectations and commit_active, deriving full-view positions independently of full_rows."""
+        import summarizer
+
+        getter_user_content = (
+            expected_current_turn_user_content
+            if expected_getter_user_content is None
+            else expected_getter_user_content
+        )
+        outcome_snap = copy.deepcopy(committed_outcome)
+        active_snap = copy.deepcopy(commit_active)
+        n_orig = len(frozen_originals)
+        self.assertGreater(n_orig, 0, f"gate:{gate_prefix}_nonempty_originals")
+
+        orig_uids = [r.get("message_uid") for r in frozen_originals]
+        self.assertTrue(all(u is not None for u in orig_uids), f"gate:{gate_prefix}_originals_have_uids")
+        orig_uid_set = set(orig_uids)
+        self.assertEqual(len(orig_uid_set), n_orig, f"gate:{gate_prefix}_originals_unique_uids")
+        self.assertEqual(
+            frozen_originals[-1].get("role"),
+            "assistant",
+            f"gate:{gate_prefix}_final_original_is_assistant",
+        )
+        self.assertTrue(
+            any(r.get("message_uid") == frozen_originals[-1].get("message_uid") for r in outcome_snap),
+            f"gate:{gate_prefix}_final_original_active_in_outcome",
+        )
+
+        orig_verbose_matches = [
+            (idx, r)
+            for idx, r in enumerate(frozen_originals)
+            if r.get("role") == "tool" and r.get("tool_call_id") == "call_verbose_ok"
+        ]
+        self.assertEqual(len(orig_verbose_matches), 1, f"gate:{gate_prefix}_single_orig_verbose_tool")
+        orig_verbose_idx, orig_verbose_row = orig_verbose_matches[0]
+        orig_verbose_name = orig_verbose_row.get("tool_name")
+        self.assertEqual(
+            orig_verbose_name,
+            _EXPECTED_VERBOSE_TOOL_NAME,
+            f"gate:{gate_prefix}_orig_verbose_tool_name_terminal",
+        )
+        orig_owner_uid = self._assert_verbose_tool_call_linkage(
+            frozen_originals,
+            tool_row_idx=orig_verbose_idx,
+            expected_tool_name=_EXPECTED_VERBOSE_TOOL_NAME,
+            expected_tool_args=_EXPECTED_VERBOSE_TOOL_ARGS,
+            gate_prefix=f"{gate_prefix}_orig",
+        )
+        self.assertIn(
+            _REMOVABLE_SENTINEL,
+            str(orig_verbose_row.get("content", "")),
+            f"gate:{gate_prefix}_orig_verbose_has_sentinel",
+        )
+
+        expected_summary_row = summarizer.make_summary_row(expected_summary_text)
+        expected_summary_content = str(expected_summary_row.get("content", ""))
+        self.assertEqual(
+            expected_summary_row.get("role"),
+            "assistant",
+            f"gate:{gate_prefix}_contract_summary_role",
+        )
+        self.assertEqual(
+            expected_summary_content.count("[HCC COMPACTED SUMMARY]"),
+            1,
+            f"gate:{gate_prefix}_contract_summary_single_marker",
+        )
+        self.assertEqual(
+            expected_summary_content.count(expected_summary_text),
+            1,
+            f"gate:{gate_prefix}_contract_summary_single_text",
+        )
+
+        out_tool_idx, out_tool, out_summary, out_user = self._locate_active_new_events(
+            outcome_snap,
+            expected_current_turn_user_content=expected_current_turn_user_content,
+            gate_prefix=f"{gate_prefix}_outcome",
+        )
+        self._assert_verbose_tool_call_linkage(
+            outcome_snap,
+            tool_row_idx=out_tool_idx,
+            expected_tool_name=_EXPECTED_VERBOSE_TOOL_NAME,
+            expected_tool_args=_EXPECTED_VERBOSE_TOOL_ARGS,
+            expected_owner_uid=orig_owner_uid,
+            gate_prefix=f"{gate_prefix}_outcome",
+        )
+        self.assertNotIn(
+            _REMOVABLE_SENTINEL,
+            str(out_tool.get("content", "")),
+            f"gate:{gate_prefix}_compacted_verbose_removed_sentinel",
+        )
+        self.assertLess(
+            len(str(out_tool.get("content", ""))),
+            len(str(orig_verbose_row.get("content", ""))),
+            f"gate:{gate_prefix}_compacted_verbose_strictly_shorter",
+        )
+        self.assertNotEqual(
+            _row_content_key(out_tool),
+            _row_content_key(orig_verbose_row),
+            f"gate:{gate_prefix}_compacted_verbose_content_changed",
+        )
+        self.assertEqual(
+            out_tool.get("content"),
+            _EXPECTED_VERBOSE_TOOL_STUB,
+            f"gate:{gate_prefix}_compacted_verbose_exact_stub",
+        )
+
+        out_summary_text = str(out_summary.get("content", ""))
+        self.assertEqual(
+            out_summary_text.count("[HCC COMPACTED SUMMARY]"),
+            1,
+            f"gate:{gate_prefix}_committed_summary_single_marker",
+        )
+        self.assertEqual(
+            out_summary_text.count(expected_summary_text),
+            1,
+            f"gate:{gate_prefix}_committed_summary_single_stub_text",
+        )
+        self.assertEqual(
+            out_summary_text,
+            expected_summary_content,
+            f"gate:{gate_prefix}_committed_summary_exact_framed_output",
+        )
+
+        act_tool_idx, act_tool, act_summary, act_user = self._locate_active_new_events(
+            active_snap,
+            expected_current_turn_user_content=getter_user_content,
+            gate_prefix=f"{gate_prefix}_commit_active",
+        )
+        self._assert_verbose_tool_call_linkage(
+            active_snap,
+            tool_row_idx=act_tool_idx,
+            expected_tool_name=_EXPECTED_VERBOSE_TOOL_NAME,
+            expected_tool_args=_EXPECTED_VERBOSE_TOOL_ARGS,
+            expected_owner_uid=orig_owner_uid,
+            gate_prefix=f"{gate_prefix}_commit_active",
+        )
+
+        shared_contract_fields: dict[str, dict[str, Any]] = {
+            "tool": {
+                "role": "tool",
+                "tool_call_id": "call_verbose_ok",
+                "tool_name": _EXPECTED_VERBOSE_TOOL_NAME,
+                "_tool_call_uid": orig_owner_uid,
+                "content": _EXPECTED_VERBOSE_TOOL_STUB,
+            },
+            "summary": {
+                "role": "assistant",
+                "content": expected_summary_content,
+            },
+        }
+        expected_live_fields: dict[str, dict[str, Any]] = {
+            **shared_contract_fields,
+            "user": {
+                "role": "user",
+                "content": expected_current_turn_user_content,
+            },
+        }
+        expected_getter_fields: dict[str, dict[str, Any]] = {
+            **shared_contract_fields,
+            "user": {
+                "role": "user",
+                "content": getter_user_content,
+            },
+        }
+        frozen_getter: dict[str, dict[str, Any]] = {}
+        frozen_uids: dict[str, Any] = {}
+        for kind, live_row, active_row in (
+            ("tool", out_tool, act_tool),
+            ("summary", out_summary, act_summary),
+            ("user", out_user, act_user),
+        ):
+            live_proj = self._project_new_event_getter_view(
+                live_row,
+                event_kind=kind,
+                allow_cas_metadata=True,
+                gate_prefix=f"{gate_prefix}_outcome",
+            )
+            active_proj = self._project_new_event_getter_view(
+                active_row,
+                event_kind=kind,
+                allow_cas_metadata=False,
+                gate_prefix=f"{gate_prefix}_commit_active",
+            )
+            self._assert_valid_event_timestamp(
+                active_proj.get("timestamp"),
+                f"gate:{gate_prefix}_{kind}_active_timestamp_valid",
+            )
+            for field_name, field_val in expected_live_fields[kind].items():
+                self.assertEqual(
+                    live_proj.get(field_name),
+                    field_val,
+                    f"gate:{gate_prefix}_{kind}_outcome_{field_name}_exact",
+                )
+            for field_name, field_val in expected_getter_fields[kind].items():
+                self.assertEqual(
+                    active_proj.get(field_name),
+                    field_val,
+                    f"gate:{gate_prefix}_{kind}_active_{field_name}_exact",
+                )
+
+            expected_active_as_live = dict(active_proj)
+            if kind == "user":
+                expected_active_as_live["content"] = expected_current_turn_user_content
+
+            if kind == "tool":
+                self.assertIn(
+                    "timestamp",
+                    live_proj,
+                    f"gate:{gate_prefix}_tool_outcome_timestamp_present",
+                )
+            if "timestamp" in live_proj:
+                self._assert_valid_event_timestamp(
+                    live_proj.get("timestamp"),
+                    f"gate:{gate_prefix}_{kind}_outcome_timestamp_valid",
+                )
+                self.assertEqual(
+                    live_proj,
+                    expected_active_as_live,
+                    f"gate:{gate_prefix}_{kind}_outcome_matches_active_getter",
+                )
+            else:
+                self.assertEqual(
+                    live_proj,
+                    {k: v for k, v in expected_active_as_live.items() if k != "timestamp"},
+                    f"gate:{gate_prefix}_{kind}_outcome_matches_active_getter_fields",
+                )
+
+            uid = live_proj.get("message_uid")
+            self.assertIsNotNone(uid, f"gate:{gate_prefix}_{kind}_outcome_uid_present")
+            self.assertNotIn(uid, orig_uid_set, f"gate:{gate_prefix}_{kind}_uid_fresh")
+            self.assertEqual(
+                active_proj.get("message_uid"),
+                uid,
+                f"gate:{gate_prefix}_{kind}_active_uid_matches_outcome",
+            )
+            frozen_getter[kind] = copy.deepcopy(active_proj)
+            frozen_uids[kind] = uid
+
+        self.assertEqual(
+            len(set(frozen_uids.values())),
+            3,
+            f"gate:{gate_prefix}_new_events_distinct_uids",
+        )
+
+        # Derive exact full-view positions independently of full_rows (never inspect full_rows as oracle):
+        # compacted replacement tool & summary precede the surviving final historical assistant row,
+        # followed by the current-turn user row.
+        return {
+            "n_orig": n_orig,
+            "tool_name": _EXPECTED_VERBOSE_TOOL_NAME,
+            "owner_uid": orig_owner_uid,
+            "expected_raw_user_content": expected_current_turn_user_content,
+            "expected_getter_user_content": getter_user_content,
+            "getter": frozen_getter,
+            "uids": frozen_uids,
+            "full_positions": {
+                "tool": n_orig - 1,
+                "summary": n_orig,
+                "final_original": n_orig + 1,
+                "user": n_orig + 2,
+            },
+        }
+
+    def _assert_sampled_db_states_preserve_originals_and_events(
+        self,
+        frozen_originals: list[dict[str, Any]],
+        *,
+        sampled_states: list[
+            tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]
+        ],
+        expected_events: dict[str, Any],
+        gate_prefix: str,
+    ) -> None:
+        """Verify split active/full new-event getter projections, raw untrimmed user storage by UID, per-event UIDs, positions, and exact original sequence across sampled DB states."""
+        n_orig = expected_events["n_orig"]
+        pos = expected_events["full_positions"]
+        new_pos_set = {pos["tool"], pos["summary"], pos["user"]}
+
+        for state_label, active_rows, full_rows, raw_rows in sampled_states:
+            prefix = f"{gate_prefix}_{state_label}"
+
+            with self.subTest(state=prefix, check="active_new_events"):
+                act_tool_idx, act_tool, act_summary, act_user = self._locate_active_new_events(
+                    active_rows,
+                    expected_current_turn_user_content=expected_events["expected_getter_user_content"],
+                    gate_prefix=f"{prefix}_active",
+                )
+                self._assert_verbose_tool_call_linkage(
+                    active_rows,
+                    tool_row_idx=act_tool_idx,
+                    expected_tool_name=expected_events["tool_name"],
+                    expected_tool_args=_EXPECTED_VERBOSE_TOOL_ARGS,
+                    expected_owner_uid=expected_events["owner_uid"],
+                    gate_prefix=f"{prefix}_active",
+                )
+                for kind, row in (("tool", act_tool), ("summary", act_summary), ("user", act_user)):
+                    self._assert_expected_new_event_projection(
+                        row,
+                        event_kind=kind,
+                        expected_events=expected_events,
+                        gate_prefix=f"{prefix}_active",
+                    )
+
+            with self.subTest(state=prefix, check="full_count_and_linkage"):
+                self.assertEqual(
+                    len(full_rows),
+                    n_orig + 3,
+                    f"gate:{prefix}_exact_full_row_count_plus_3_expected_events",
+                )
+                self._assert_verbose_tool_call_linkage(
+                    full_rows,
+                    tool_row_idx=pos["tool"],
+                    expected_tool_name=expected_events["tool_name"],
+                    expected_tool_args=_EXPECTED_VERBOSE_TOOL_ARGS,
+                    expected_owner_uid=expected_events["owner_uid"],
+                    gate_prefix=f"{prefix}_full",
+                )
+
+            for kind in ("tool", "summary", "user"):
+                with self.subTest(state=prefix, check=f"full_event_{kind}"):
+                    self._assert_expected_new_event_projection(
+                        full_rows[pos[kind]],
+                        event_kind=kind,
+                        expected_events=expected_events,
+                        gate_prefix=f"{prefix}_full",
+                    )
+
+            with self.subTest(state=prefix, check="raw_user_storage_exact"):
+                user_uid = expected_events["uids"]["user"]
+                raw_user_matches = [
+                    row
+                    for row in raw_rows
+                    if isinstance(row, dict) and row.get("message_uid") == user_uid
+                ]
+                self.assertEqual(
+                    len(raw_user_matches),
+                    1,
+                    f"gate:{prefix}_raw_user_unique_message_uid",
+                )
+                raw_user_row = raw_user_matches[0]
+                self.assertEqual(
+                    raw_user_row.get("role"),
+                    "user",
+                    f"gate:{prefix}_raw_user_role",
+                )
+                self.assertEqual(
+                    raw_user_row.get("content"),
+                    expected_events["expected_raw_user_content"],
+                    f"gate:{prefix}_raw_user_exact_untrimmed_content",
+                )
+
+            with self.subTest(state=prefix, check="originals_exact_sequence"):
+                self.assertEqual(
+                    full_rows[: n_orig - 1],
+                    frozen_originals[: n_orig - 1],
+                    f"gate:{prefix}_originals_prefix_before_compaction_boundary",
+                )
+                self.assertEqual(
+                    full_rows[pos["final_original"]],
+                    frozen_originals[n_orig - 1],
+                    f"gate:{prefix}_final_original_exact_at_expected_position",
+                )
+                remaining_originals = [
+                    row for idx, row in enumerate(full_rows) if idx not in new_pos_set
+                ]
+                self.assertEqual(
+                    remaining_originals,
+                    frozen_originals,
+                    f"gate:{prefix}_exact_originals_sequence_preserved",
+                )
+
+    def test_detector_x1_user_floor_window_fit_above_threshold_control(self) -> None:
+        """Explicit D1 control: when independently measured protected user rows + overhead sit between threshold_tokens and context_length, host commits window-fitting output, marks blocked=True on the follow-up pass, and preserves exact originals and UIDs."""
+        home_x1_floor = self.root / "hermes_home_x1_user_floor_ctrl"
+        with mock.patch.dict(os.environ, self._isolated_env(home_x1_floor)):
+            home_x1_floor.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_x1_floor)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+            _write_config(
+                home_x1_floor,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            fl_db_path = home_x1_floor / "state.db"
+            fl_sid = "bz_detector_x1_user_floor_ctrl_1"
+            fl_db = hermes_state.SessionDB(fl_db_path)
+            try:
+                fl_db.create_session(fl_sid, "cli")
+                fl_agent = _build_isolated_agent(
+                    home_x1_floor,
+                    self.work_cwd,
+                    session_db=fl_db,
+                    session_id=fl_sid,
+                )
+                fl_eng = fl_agent.context_compressor
+                self.assertGreaterEqual(
+                    fl_eng.context_length,
+                    64000,
+                    "gate:x1_floor_context_length_ge_64000",
+                )
+                pf = int(getattr(fl_eng, "protect_first_n", 3) or 3)
+                pl = int(getattr(fl_eng, "protect_last_n", 6) or 6)
+                fl_seed, fl_sys, _, _ = self._size_x1_seed_history_and_overhead(
+                    fl_eng,
+                    fl_agent,
+                    agent_turn_context._preflight_request_tokens,
+                    preamble_turns=max(0, (pf - 5 + 1) // 2),
+                    tail_turns=max(12, pf + pl + 6),
+                    pad_user_rows=True,
+                )
+                _persist_seed_history(fl_db, fl_sid, fl_seed)
+                fl_persisted = fl_db.get_messages_as_conversation(fl_sid)
+                fl_frozen = copy.deepcopy(fl_persisted)
+                fl_turn = copy.deepcopy(fl_persisted) + [{"role": "user", "content": _USER_MESSAGE}]
+                fl_frozen_turn = copy.deepcopy(fl_turn)
+                _admit_agent_turn(fl_agent, admission_ts=time.time())
+                fl_active_sys = fl_agent._build_system_prompt(fl_sys)
+                fl_independent_floor_tok = agent_turn_context._preflight_request_tokens(
+                    fl_agent,
+                    [r for r in fl_frozen_turn if r.get("role") == "user"],
+                    fl_active_sys,
+                )
+                self.assertGreater(
+                    fl_independent_floor_tok,
+                    fl_eng.threshold_tokens,
+                    "gate:x1_floor_independent_user_floor_above_threshold",
+                )
+                self.assertLessEqual(
+                    fl_independent_floor_tok,
+                    fl_eng.context_length,
+                    "gate:x1_floor_independent_user_floor_fits_window",
+                )
+                fl_stub_summary_text = "X1 floor control summary."
+                fl_aux_calls, fl_stub_aux = _make_aux_llm_stub(fl_stub_summary_text)
+                with (
+                    mock.patch.object(fl_eng._stock, "compress", wraps=fl_eng._stock.compress) as fl_stock_spy,
+                    mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=fl_stub_aux),
+                ):
+                    fl_outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                        fl_agent,
+                        messages=fl_turn,
+                        system_message=fl_sys,
+                        active_system_prompt=fl_active_sys,
+                        conversation_history=fl_persisted,
+                        current_turn_user_idx=len(fl_turn) - 1,
+                        user_message=_USER_MESSAGE,
+                        effective_task_id="bz_detector_x1_floor_task_1",
+                    )
+                    fl_stock_calls = fl_stock_spy.call_count
+                fl_committed_outcome = copy.deepcopy(fl_outcome.messages)
+                fl_post_tok = agent_turn_context._preflight_request_tokens(
+                    fl_agent,
+                    fl_outcome.messages,
+                    fl_outcome.active_system_prompt or fl_active_sys,
+                )
+                fl_commit_active, fl_commit_full, fl_commit_inactive = _read_session_db_views(
+                    fl_db, fl_sid
+                )
+                fl_commit_raw = copy.deepcopy(fl_db.get_messages(fl_sid, include_compacted=True))
+                fl_frozen_commit_active = copy.deepcopy(fl_commit_active)
+            finally:
+                fl_db.close()
+
+            fl_reopened_active, fl_reopened_full, fl_reopened_inactive = _reopen_session_db_views(
+                hermes_state, fl_db_path, fl_sid
+            )
+            fl_reopened_raw = _reopen_session_db_raw_messages(hermes_state, fl_db_path, fl_sid)
+            fl_status = _classify_originals_by_content(
+                fl_frozen,
+                reopened_active=fl_reopened_active,
+                reopened_full=fl_reopened_full,
+                reopened_inactive=fl_reopened_inactive,
+            )
+            self._emit_originals_diagnostics(
+                "hcc_diag_x1_floor",
+                "dispatcher_x1_floor_control_diagnostics",
+                fl_frozen,
+                sampled_views={
+                    "at_commit": (fl_commit_active, fl_commit_full, fl_commit_inactive),
+                    "at_reopen": (fl_reopened_active, fl_reopened_full, fl_reopened_inactive),
+                },
+                extra={"independent_user_floor_tokens": fl_independent_floor_tok},
+            )
+            self.assertEqual(fl_stock_calls, 0, "gate:x1_floor_stock_zero")
+            self.assertGreaterEqual(len(fl_aux_calls), 1, "gate:x1_floor_aux_called")
+            self.assertLessEqual(fl_post_tok, fl_eng.context_length, "gate:x1_floor_fits_window")
+            self.assertGreater(fl_post_tok, fl_eng.threshold_tokens, "gate:x1_floor_above_threshold")
+            self.assertIs(fl_outcome.blocked, True, "gate:x1_floor_host_blocked_after_window_fit")
+            self.assertEqual(fl_status["row_class_counts"]["missing"], 0, "gate:x1_floor_zero_missing_originals")
+            self.assertEqual(fl_status["changed_uid_idx"], [], "gate:x1_floor_zero_uid_mutations")
+            fl_expected_events = self._freeze_committed_compaction_events(
+                fl_frozen,
+                committed_outcome=fl_committed_outcome,
+                commit_active=fl_frozen_commit_active,
+                expected_summary_text=fl_stub_summary_text,
+                expected_current_turn_user_content=_USER_MESSAGE,
+                gate_prefix="x1_floor",
+            )
+            self._assert_sampled_db_states_preserve_originals_and_events(
+                fl_frozen,
+                sampled_states=[
+                    ("commit", fl_commit_active, fl_commit_full, fl_commit_raw),
+                    ("reopen", fl_reopened_active, fl_reopened_full, fl_reopened_raw),
+                ],
+                expected_events=fl_expected_events,
+                gate_prefix="x1_floor",
             )
 
     def _bind_recover_from_overflow_args(
@@ -7371,14 +8422,19 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     tail_turns=tail_turns,
                     retained_turns=12,
                     retained_words_per_turn=150,
+                    pad_user_rows=False,
                 )
                 _persist_seed_history(db, session_id, seed_rows)
                 persisted_history = db.get_messages_as_conversation(session_id)
                 frozen_persisted = copy.deepcopy(persisted_history)
                 large_user_text = "DIAG_LARGE_PASTE " + ("paste_word " * 20700)
+                expected_m3_getter_user_text = (
+                    "DIAG_LARGE_PASTE " + ("paste_word " * 20699) + "paste_word"
+                )
                 turn_messages = copy.deepcopy(persisted_history) + [
                     {"role": "user", "content": large_user_text}
                 ]
+                frozen_turn_messages = copy.deepcopy(turn_messages)
 
                 _admit_agent_turn(agent, admission_ts=time.time())
                 active_system_prompt = agent._build_system_prompt(_SYSTEM_PROMPT)
@@ -7391,6 +8447,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 overhead_tokens = max(0, pre_request_tokens - msg_tokens)
                 user_only_tokens, _ = selection.count_messages_tokens(
                     [{"role": "user", "content": large_user_text}]
+                )
+                m3_protected_user_floor = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    [r for r in frozen_turn_messages if r.get("role") == "user"],
+                    active_system_prompt,
                 )
                 self.assertGreater(
                     pre_request_tokens,
@@ -7406,6 +8467,16 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     user_only_tokens + overhead_tokens,
                     eng.context_length,
                     "gate:m3_o1_precondition_current_turn_fits_window",
+                )
+                self.assertGreater(
+                    m3_protected_user_floor,
+                    eng.threshold_tokens,
+                    "gate:m3_o1_precondition_protected_user_floor_above_threshold",
+                )
+                self.assertLessEqual(
+                    m3_protected_user_floor,
+                    eng.context_length,
+                    "gate:m3_o1_precondition_protected_user_floor_fits_window",
                 )
 
                 stub_summary_text = "M3 O1 要約: 非保護の中間記録を要約済み。"
@@ -7533,6 +8604,13 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "gate:m3_o1_current_turn_user_tail",
                 )
 
+                committed_outcome = copy.deepcopy(outcome.messages)
+                commit_active, commit_full, commit_inactive = _read_session_db_views(
+                    db, session_id
+                )
+                commit_raw = copy.deepcopy(db.get_messages(session_id, include_compacted=True))
+                frozen_commit_active = copy.deepcopy(commit_active)
+
                 # Prove through pinned run_preflight_gate + request assembly that the turn
                 # proceeds to the provider call even with outcome.blocked=True and post >= threshold.
                 gate_compress_calls: list[dict[str, Any]] = []
@@ -7610,10 +8688,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "gate:m3_o1_reached_provider_transport",
                 )
                 # Pinned host request assembly/payload build strips trailing whitespace from
-                # user message wire content; compare full equality against rstrip().
+                # user message wire content; compare full equality against the independent
+                # final-word-without-trailing-space expectation.
                 self.assertEqual(
                     wire_api[-1].get("content"),
-                    large_user_text.rstrip(),
+                    expected_m3_getter_user_text,
                     "gate:m3_o1_wire_carries_current_turn",
                 )
 
@@ -7671,24 +8750,256 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "gate:m3_o1_next_turn_latch_retained",
                 )
 
+                next_turn_active, next_turn_full, next_turn_inactive = _read_session_db_views(
+                    db, session_id
+                )
+                next_turn_raw = copy.deepcopy(db.get_messages(session_id, include_compacted=True))
+
                 db.close()
                 db_closed = True
             finally:
                 if not db_closed:
                     db.close()
 
-            reopened_db = hermes_state.SessionDB(db_path)
+            reopened_active, reopened_full, reopened_inactive = _reopen_session_db_views(
+                hermes_state, db_path, session_id
+            )
+            reopened_raw = _reopen_session_db_raw_messages(hermes_state, db_path, session_id)
+
+            m3_reopen_status = _classify_originals_by_content(
+                frozen_persisted,
+                reopened_active=reopened_active,
+                reopened_full=reopened_full,
+                reopened_inactive=reopened_inactive,
+            )
+            self._emit_originals_diagnostics(
+                "hcc_diag_m3",
+                "cm_m3_o1_originals_diagnostics",
+                frozen_persisted,
+                sampled_views={
+                    "at_commit": (commit_active, commit_full, commit_inactive),
+                    "at_next_turn": (next_turn_active, next_turn_full, next_turn_inactive),
+                    "at_reopen": (reopened_active, reopened_full, reopened_inactive),
+                },
+                extra={"protected_user_floor_tokens": m3_protected_user_floor},
+            )
+            self.assertEqual(
+                m3_reopen_status["row_class_counts"]["missing"],
+                0,
+                "gate:m3_o1_originals_zero_missing",
+            )
+            self.assertEqual(
+                m3_reopen_status["changed_uid_idx"],
+                [],
+                "gate:m3_o1_originals_no_uid_mutation",
+            )
+            m3_expected_events = self._freeze_committed_compaction_events(
+                frozen_persisted,
+                committed_outcome=committed_outcome,
+                commit_active=frozen_commit_active,
+                expected_summary_text=stub_summary_text,
+                expected_current_turn_user_content=large_user_text,
+                expected_getter_user_content=expected_m3_getter_user_text,
+                gate_prefix="m3_o1",
+            )
+            self._assert_sampled_db_states_preserve_originals_and_events(
+                frozen_persisted,
+                sampled_states=[
+                    ("commit", commit_active, commit_full, commit_raw),
+                    ("next_turn", next_turn_active, next_turn_full, next_turn_raw),
+                    ("reopen", reopened_active, reopened_full, reopened_raw),
+                ],
+                expected_events=m3_expected_events,
+                gate_prefix="m3_o1",
+            )
+
+    def test_m3_x1_protected_user_floor_exceeds_window_safe_stop_control(self) -> None:
+        """Explicit D1 safe-stop control: when protected user rows + large current turn + overhead exceed context_length, pinned host raises PreflightCompressionTimedOut with zero stock calls, zero dispatch/commit, unchanged frozen input, and intact DB across reopen."""
+        home_m3_floor = self.root / "hermes_home_m3_o1_user_floor_safe_stop"
+        with mock.patch.dict(os.environ, self._isolated_env(home_m3_floor)):
+            home_m3_floor.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_m3_floor)
+            hermes_src = _require_isolated_offline_host_env()
+            import hermes_state
+            from agent import auxiliary_client as agent_auxiliary_client
+            from agent import turn_context as agent_turn_context
+            from agent import turn_context_compaction as agent_turn_context_compaction
+
+            _assert_hermes_module_identity(hermes_state, hermes_src)
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context_compaction, hermes_src)
+            _write_config(
+                home_m3_floor,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            mf_db_path = home_m3_floor / "state.db"
+            mf_sid = "cm_m3_o1_user_floor_1"
+            mf_db = hermes_state.SessionDB(mf_db_path)
+            mf_compress_calls: list[dict[str, Any]] = []
+            mf_outcome: Any = None
             try:
-                reopened_full = reopened_db.get_messages_as_conversation(
-                    session_id,
-                    include_compacted=True,
+                mf_db.create_session(mf_sid, "cli")
+                mf_agent = _build_isolated_agent(
+                    home_m3_floor,
+                    self.work_cwd,
+                    session_db=mf_db,
+                    session_id=mf_sid,
+                )
+                mf_eng = mf_agent.context_compressor
+                self.assertEqual(
+                    mf_eng.name,
+                    "hermes-context-compiler",
+                    "gate:m3_o1_floor_compiler_loaded",
+                )
+                self.assertGreaterEqual(
+                    mf_eng.context_length,
+                    64000,
+                    "gate:m3_o1_floor_context_length_ge_64000",
+                )
+                pf = int(getattr(mf_eng, "protect_first_n", 3) or 3)
+                pl = int(getattr(mf_eng, "protect_last_n", 6) or 6)
+                mf_seed = _build_x1_seed_history(
+                    removable_repeats=200,
+                    preamble_turns=max(0, (pf - 5 + 1) // 2),
+                    tail_turns=max(12, pf + pl + 6),
+                    retained_turns=12,
+                    retained_words_per_turn=150,
+                    pad_user_rows=True,
+                )
+                _persist_seed_history(mf_db, mf_sid, mf_seed)
+                mf_persisted = mf_db.get_messages_as_conversation(mf_sid)
+                mf_frozen = copy.deepcopy(mf_persisted)
+                mf_large_user = "DIAG_LARGE_PASTE " + ("paste_word " * 20700)
+                mf_turn = copy.deepcopy(mf_persisted) + [{"role": "user", "content": mf_large_user}]
+                mf_frozen_turn = copy.deepcopy(mf_turn)
+                _admit_agent_turn(mf_agent, admission_ts=time.time())
+                mf_sys = mf_agent._build_system_prompt(_SYSTEM_PROMPT)
+                mf_user_floor = agent_turn_context._preflight_request_tokens(
+                    mf_agent,
+                    [r for r in mf_frozen_turn if r.get("role") == "user"],
+                    mf_sys,
+                )
+                self.assertGreater(
+                    mf_user_floor,
+                    mf_eng.context_length,
+                    "gate:m3_o1_floor_exceeds_window",
+                )
+                _, mf_stub_aux = _make_aux_llm_stub("M3 O1 floor summary.")
+                mf_observe_compress = _make_compress_observer(mf_eng.compress, mf_compress_calls)
+                mf_transport = _SyntheticChatCompletionsTransport()
+                mf_dispatch_spy = mock.Mock(wraps=_assemble_and_capture_chat_messages)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(mf_eng, "compress", new=mf_observe_compress))
+                    mf_stock_spy = stack.enter_context(
+                        mock.patch.object(mf_eng._stock, "compress", wraps=mf_eng._stock.compress)
+                    )
+                    mf_select_spy = stack.enter_context(
+                        mock.patch.object(mf_eng, "select_context", wraps=mf_eng.select_context)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=mf_stub_aux)
+                    )
+                    mf_client_spies: list[Any] = []
+                    mf_client = getattr(mf_agent, "client", None)
+                    mf_chat_completions = getattr(getattr(mf_client, "chat", None), "completions", None)
+                    if mf_chat_completions is not None and callable(
+                        getattr(mf_chat_completions, "create", None)
+                    ):
+                        mf_client_spies.append(
+                            stack.enter_context(
+                                mock.patch.object(
+                                    mf_chat_completions,
+                                    "create",
+                                    wraps=mf_chat_completions.create,
+                                )
+                            )
+                        )
+                    mf_responses = getattr(mf_client, "responses", None)
+                    if mf_responses is not None and callable(getattr(mf_responses, "create", None)):
+                        mf_client_spies.append(
+                            stack.enter_context(
+                                mock.patch.object(
+                                    mf_responses,
+                                    "create",
+                                    wraps=mf_responses.create,
+                                )
+                            )
+                        )
+                    with self.assertRaises(agent_turn_context.PreflightCompressionTimedOut) as stop_ctx:
+                        mf_outcome = agent_turn_context_compaction.run_turn_start_compaction(
+                            mf_agent,
+                            messages=mf_turn,
+                            system_message=_SYSTEM_PROMPT,
+                            active_system_prompt=mf_sys,
+                            conversation_history=mf_persisted,
+                            current_turn_user_idx=len(mf_turn) - 1,
+                            user_message=mf_large_user,
+                            effective_task_id="cm_m3_o1_floor_task_1",
+                        )
+                        mf_dispatch_spy(
+                            mf_agent,
+                            mf_outcome.messages,
+                            current_turn_user_idx=len(mf_outcome.messages) - 1,
+                            active_system_prompt=mf_outcome.active_system_prompt or mf_sys,
+                            transport=mf_transport,
+                            api_request_id="cm_m3_o1_floor_req_1",
+                            effective_task_id="cm_m3_o1_floor_task_1",
+                            turn_id="cm_m3_o1_floor_turn_1",
+                        )
+                    mf_stock_calls = mf_stock_spy.call_count
+                    mf_select_calls = mf_select_spy.call_count
+                    mf_client_calls = sum(s.call_count for s in mf_client_spies)
+                mf_commit_active, mf_commit_full, mf_commit_inactive = _read_session_db_views(
+                    mf_db, mf_sid
                 )
             finally:
-                reopened_db.close()
+                mf_db.close()
+
+            mf_reopened_active, mf_reopened_full, mf_reopened_inactive = _reopen_session_db_views(
+                hermes_state, mf_db_path, mf_sid
+            )
+            self.assertIsInstance(
+                stop_ctx.exception,
+                agent_turn_context.PreflightCompressionTimedOut,
+                "gate:m3_o1_floor_specific_timeout_stop",
+            )
+            self.assertIsNone(mf_outcome, "gate:m3_o1_floor_no_dispatch_outcome")
+            self.assertEqual(mf_dispatch_spy.call_count, 0, "gate:m3_o1_floor_dispatch_spy_zero")
+            self.assertEqual(len(mf_transport.captured_messages), 0, "gate:m3_o1_floor_transport_zero")
+            self.assertEqual(mf_select_calls, 0, "gate:m3_o1_floor_select_context_zero")
+            self.assertEqual(mf_client_calls, 0, "gate:m3_o1_floor_client_dispatch_zero")
+            self.assertEqual(mf_stock_calls, 0, "gate:m3_o1_floor_stock_zero")
+            self.assertEqual(mf_eng.compression_count, 0, "gate:m3_o1_floor_compression_count_zero")
+            self.assertGreaterEqual(len(mf_compress_calls), 1, "gate:m3_o1_floor_compiler_invoked")
+            self.assertTrue(
+                all(not c["returned_new_list"] for c in mf_compress_calls),
+                "gate:m3_o1_floor_compiler_returned_input_unchanged",
+            )
+            self.assertEqual(mf_agent.session_id, mf_sid, "gate:m3_o1_floor_session_id_unchanged")
+            self.assertEqual(mf_turn, mf_frozen_turn, "gate:m3_o1_floor_frozen_turn_input_intact")
             self.assertEqual(
-                reopened_full[: len(frozen_persisted)],
-                frozen_persisted,
-                "gate:m3_o1_originals_retrievable",
+                mf_persisted,
+                mf_frozen,
+                "gate:m3_o1_floor_frozen_persisted_input_intact",
+            )
+            self.assertEqual(mf_commit_active, mf_frozen, "gate:m3_o1_floor_no_commit_active")
+            self.assertEqual(mf_commit_full, mf_frozen, "gate:m3_o1_floor_no_commit_full")
+            self.assertEqual(mf_commit_inactive, mf_frozen, "gate:m3_o1_floor_no_commit_inactive")
+            self.assertEqual(mf_reopened_active, mf_frozen, "gate:m3_o1_floor_reopen_active_exact")
+            self.assertEqual(mf_reopened_full, mf_frozen, "gate:m3_o1_floor_reopen_full_exact")
+            self.assertEqual(
+                mf_reopened_inactive,
+                mf_frozen,
+                "gate:m3_o1_floor_reopen_inactive_exact",
             )
 
     def test_m3_x1_direct_commit_between_threshold_and_window(self) -> None:
@@ -9567,6 +10878,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             *,
             gate_prefix: str,
             check_full_chain: bool,
+            expected_tail_row: dict[str, Any] | None = None,
         ) -> None:
             wire_items = to_responses_fn(
                 rows_out,
@@ -9616,8 +10928,18 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                         f"gate:{gate_prefix}_wire_preserves_{expected_blob}",
                     )
             else:
-                expected_blob = expected_tail_items[0]["encrypted_content"]
-                expected_tail_content = over_turn_start[-3].get("content")
+                tail_source = (
+                    expected_tail_row
+                    if expected_tail_row is not None
+                    else over_turn_start[-3]
+                )
+                tail_items = (
+                    tail_source.get("codex_reasoning_items")
+                    if expected_tail_row is not None
+                    else expected_tail_items
+                )
+                expected_blob = tail_items[0]["encrypted_content"]
+                expected_tail_content = tail_source.get("content")
                 surviving_tail_rows = [
                     r
                     for r in rows_out
@@ -9637,7 +10959,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     )
                     self.assertEqual(
                         surviving_tail_rows[0].get("codex_reasoning_items"),
-                        expected_tail_items,
+                        tail_items,
                         f"gate:{gate_prefix}_tail_row_survives_byte_identical",
                     )
                     self.assertTrue(
@@ -9715,6 +11037,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 eng = agent.context_compressor
                 seed_live = self._persist_and_reattach_opaque_rows(db, sid, over_turn_start[:-1])
                 turn_msgs = copy.deepcopy(seed_live) + [copy.deepcopy(over_turn_start[-1])]
+                expected_auto_tail_row = copy.deepcopy(turn_msgs[-3])
                 raw_tok = selection.count_messages_tokens(turn_msgs)[0]
                 self.assertGreater(raw_tok, eng.context_length, "gate:codex_auto_precondition_over_window")
 
@@ -9759,6 +11082,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     agent_codex_adapter._chat_messages_to_responses_input,
                     gate_prefix="codex_auto",
                     check_full_chain=False,
+                    expected_tail_row=expected_auto_tail_row,
                 )
 
                 # Mid-turn automatic over-window with multi-step current-turn chain and protect_last_n=1.
@@ -10816,6 +12140,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertGreater(raw_tok, eng.context_length, "gate:inflight_anth_auto_over_window")
 
                 _admit_agent_turn(agent, admission_ts=time.time())
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(live_rows),
+                    _SYSTEM_PROMPT,
+                )
                 aux_calls, stub_aux = _make_aux_llm_stub(
                     "Compact summary of earlier Anthropic in-flight tool steps."
                 )
@@ -10843,12 +12172,32 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertIsInstance(out_msgs, list, "gate:inflight_anth_auto_output_list")
                 assert isinstance(out_msgs, list)
                 self.assertEqual(stock_calls, 0, "gate:inflight_anth_auto_stock_zero")
-                self.assertLess(len(out_msgs), len(live_rows), "gate:inflight_anth_auto_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    out_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(out_msgs),
+                    len(live_rows),
+                    "gate:inflight_anth_auto_no_row_growth",
+                )
+                if len(out_msgs) == len(live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_anth_auto_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_anth_auto_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(out_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_anth_auto_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_auto_fits_target")
                 self.assertLessEqual(
-                    agent_turn_context._preflight_request_tokens(agent, out_msgs, _SYSTEM_PROMPT),
+                    host_tok_after,
                     eng.context_length,
                     "gate:inflight_anth_auto_request_fits_window",
                 )
@@ -10889,6 +12238,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             from agent import auxiliary_client as agent_auxiliary_client
             from agent import error_classifier as agent_error_classifier
             from agent import model_metadata as agent_model_metadata
+            from agent import turn_context as agent_turn_context
             from agent import turn_overflow as agent_turn_overflow
             from agent import turn_retry_state as agent_turn_retry_state
 
@@ -10897,6 +12247,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
             _assert_hermes_module_identity(agent_error_classifier, hermes_src)
             _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
             _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
             _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
 
@@ -10925,11 +12276,17 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 eng = agent.context_compressor
                 live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
-                raw_tok = selection.count_messages_tokens(live_rows)[0]
-                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
-                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+                frozen_live_rows = copy.deepcopy(live_rows)
+                raw_tok = selection.count_messages_tokens(frozen_live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(frozen_live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(frozen_live_rows)
 
                 _admit_agent_turn(agent, admission_ts=time.time())
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(frozen_live_rows),
+                    _SYSTEM_PROMPT,
+                )
                 error_msg = (
                     f"This model's maximum context length is {eng.context_length} tokens. "
                     f"However, your messages resulted in {eng.context_length + 8192} tokens."
@@ -10983,10 +12340,35 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(getattr(verdict, "action", None), "break", "gate:inflight_anth_rec_break")
                 self.assertIsNone(getattr(verdict, "result", None), "gate:inflight_anth_rec_no_exhausted")
                 verdict_msgs = verdict.messages
-                self.assertLess(len(verdict_msgs), len(live_rows), "gate:inflight_anth_rec_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    verdict_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(verdict_msgs),
+                    len(frozen_live_rows),
+                    "gate:inflight_anth_rec_no_row_growth",
+                )
+                if len(verdict_msgs) == len(frozen_live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_anth_rec_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_anth_rec_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(verdict_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_anth_rec_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_rec_fits_target")
+                self.assertLessEqual(
+                    host_tok_after,
+                    eng.context_length,
+                    "gate:inflight_anth_rec_request_fits_window",
+                )
                 self.assertEqual(len(aux_calls), 1, "gate:inflight_anth_rec_aux_once")
                 aux_flat = _flatten_rows(aux_calls[0]["messages"])
                 self.assertNotIn("sig_inflight_anth_", aux_flat, "gate:inflight_anth_rec_no_sig_to_aux")
@@ -11023,12 +12405,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             from agent import auxiliary_client as agent_auxiliary_client
             from agent import conversation_compression as agent_conv_comp
             from agent import conversation_compression_manual as agent_manual_comp
+            from agent import turn_context as agent_turn_context
 
             _assert_hermes_module_identity(hermes_state, hermes_src)
             _assert_hermes_module_identity(agent_anth_conv, hermes_src)
             _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
             _assert_hermes_module_identity(agent_conv_comp, hermes_src)
             _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
 
             _write_config(
                 home_man,
@@ -11055,8 +12439,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 eng = agent.context_compressor
                 live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
-                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                frozen_live_rows = copy.deepcopy(live_rows)
+                raw_tok = selection.count_messages_tokens(frozen_live_rows)[0]
                 _admit_agent_turn(agent, admission_ts=time.time())
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(frozen_live_rows),
+                    _SYSTEM_PROMPT,
+                )
                 aux_calls, stub_aux = _make_aux_llm_stub(
                     "Compact manual summary of earlier Anthropic in-flight tool steps."
                 )
@@ -11089,10 +12479,35 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "gate:inflight_anth_manual_status_compressed",
                 )
                 after_msgs = manual_result.after_messages
-                self.assertLess(len(after_msgs), len(live_rows), "gate:inflight_anth_manual_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    after_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(after_msgs),
+                    len(frozen_live_rows),
+                    "gate:inflight_anth_manual_no_row_growth",
+                )
+                if len(after_msgs) == len(frozen_live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_anth_manual_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_anth_manual_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(after_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_anth_manual_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_anth_manual_fits_target")
+                self.assertLessEqual(
+                    host_tok_after,
+                    eng.context_length,
+                    "gate:inflight_anth_manual_request_fits_window",
+                )
                 self.assertEqual(len(aux_calls), 1, "gate:inflight_anth_manual_aux_once")
                 aux_flat = _flatten_rows(aux_calls[0]["messages"])
                 self.assertNotIn("sig_inflight_anth_", aux_flat, "gate:inflight_anth_manual_no_sig_to_aux")
@@ -11210,26 +12625,291 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             )
         return rows, cur_user_idx
 
+    @staticmethod
+    def _make_marked_aux_llm_stub(
+        base_summary_text: str,
+        *,
+        marker_prefix: str,
+    ) -> tuple[list[dict[str, Any]], Any]:
+        aux_calls: list[dict[str, Any]] = []
+
+        def _stub_call_llm(*args: Any, **kwargs: Any) -> Any:
+            marker = f"{marker_prefix}_{len(aux_calls) + 1:02d}"
+            response_text = f"{base_summary_text} [{marker}]"
+            aux_calls.append(
+                {
+                    "args": copy.deepcopy(args),
+                    "task": kwargs.get("task"),
+                    "messages": copy.deepcopy(kwargs.get("messages")),
+                    "max_tokens": kwargs.get("max_tokens"),
+                    "timeout": kwargs.get("timeout"),
+                    "marker": marker,
+                    "response_text": response_text,
+                }
+            )
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(
+                            content=response_text,
+                            reasoning_content=None,
+                        )
+                    )
+                ]
+            )
+
+        return aux_calls, _stub_call_llm
+
     def _assert_codex_inflight_wire_valid(
         self,
         rows_out: list[dict[str, Any]],
         to_responses_fn: Any,
         *,
+        orig_rows: list[dict[str, Any]],
+        orig_turn_start: int,
+        aux_calls: list[dict[str, Any]],
         latest_call_id: str,
         gate_prefix: str,
     ) -> None:
         import selection
 
+        # Derive eligible older in-flight steps strictly from the original fixture.
+        orig_turn_user_text = str(orig_rows[orig_turn_start].get("content", ""))
+        orig_asst_steps: list[tuple[str, dict[str, Any]]] = []
+        orig_prose_by_call_id: dict[str, str] = {}
+        orig_call_pairs_by_call_id: dict[str, list[tuple[str, str]]] = {}
+        orig_name_by_call_id: dict[str, str] = {}
+        orig_other_msg_items_by_call_id: dict[str, list[Any]] = {}
+        for row in orig_rows[orig_turn_start + 1 :]:
+            if row.get("role") != "assistant":
+                continue
+            tcs = row.get("tool_calls")
+            self.assertIsInstance(tcs, list, f"gate:{gate_prefix}_codex_orig_asst_has_tool_calls")
+            assert isinstance(tcs, list)
+            call_pairs: list[tuple[str, str]] = []
+            for tc in tcs:
+                self.assertIsInstance(tc, dict, f"gate:{gate_prefix}_codex_orig_tc_dict")
+                cid = tc.get("id")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                cname = fn.get("name")
+                self.assertIsInstance(cid, str, f"gate:{gate_prefix}_codex_orig_tc_id")
+                self.assertIsInstance(cname, str, f"gate:{gate_prefix}_codex_orig_tc_name")
+                assert isinstance(cid, str) and isinstance(cname, str)
+                call_pairs.append((cid, cname))
+                orig_name_by_call_id[cid] = cname
+            self.assertEqual(len(call_pairs), 1, f"gate:{gate_prefix}_codex_orig_single_call_step")
+            step_call_id = call_pairs[0][0]
+            step_prose = str(row.get("content", ""))
+            self.assertTrue(bool(step_prose.strip()), f"gate:{gate_prefix}_codex_orig_prose_nonempty")
+            orig_other_items: list[Any] = []
+            for item in row.get("codex_message_items") or ():
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "message"
+                    and item.get("role", "assistant") == "assistant"
+                ):
+                    continue
+                if isinstance(item, dict):
+                    orig_other_items.append(
+                        {k: copy.deepcopy(v) for k, v in item.items() if k != "id"}
+                    )
+                else:
+                    orig_other_items.append(copy.deepcopy(item))
+            orig_asst_steps.append((step_call_id, row))
+            orig_prose_by_call_id[step_call_id] = step_prose
+            orig_call_pairs_by_call_id[step_call_id] = call_pairs
+            orig_other_msg_items_by_call_id[step_call_id] = orig_other_items
+
+        self.assertGreaterEqual(len(orig_asst_steps), 2, f"gate:{gate_prefix}_codex_orig_has_older_steps")
+        self.assertEqual(
+            orig_asst_steps[-1][0],
+            latest_call_id,
+            f"gate:{gate_prefix}_codex_orig_latest_call_id_matches",
+        )
+        older_fixture_call_ids = [cid for cid, _ in orig_asst_steps[:-1]]
+
+        # Bind the actual committed summary row to its unique auxiliary request (never a union).
+        aux_markers = [call.get("marker") for call in aux_calls]
+        self.assertEqual(
+            len(aux_markers),
+            len(set(aux_markers)),
+            f"gate:{gate_prefix}_codex_aux_markers_distinct",
+        )
+        summary_rows = [
+            row
+            for row in rows_out
+            if row.get("role") == "assistant"
+            and str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]")
+        ]
+        self.assertEqual(
+            len(summary_rows),
+            1,
+            f"gate:{gate_prefix}_codex_single_committed_summary_row",
+        )
+        committed_summary_text = str(summary_rows[0].get("content", ""))
+        matched_aux_calls = [
+            call
+            for call in aux_calls
+            if isinstance(call.get("marker"), str)
+            and bool(call["marker"])
+            and call["marker"] in committed_summary_text
+            and isinstance(call.get("response_text"), str)
+            and call["response_text"] in committed_summary_text
+        ]
+        self.assertEqual(
+            len(matched_aux_calls),
+            1,
+            f"gate:{gate_prefix}_codex_committed_summary_binds_unique_aux_request",
+        )
+        committed_aux_messages = matched_aux_calls[0].get("messages")
+        self.assertIsInstance(
+            committed_aux_messages,
+            list,
+            f"gate:{gate_prefix}_codex_committed_aux_messages_list",
+        )
+        self.assertTrue(
+            bool(committed_aux_messages),
+            f"gate:{gate_prefix}_codex_committed_aux_messages_nonempty",
+        )
+        committed_aux_flat = _flatten_rows(committed_aux_messages)
+        self.assertNotIn(
+            "enc_inflight_codex_",
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_committed_aux_no_enc",
+        )
+        self.assertNotIn(
+            orig_prose_by_call_id[latest_call_id],
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_latest_prose_not_in_committed_aux",
+        )
+        self.assertNotIn(
+            orig_turn_user_text,
+            committed_aux_flat,
+            f"gate:{gate_prefix}_codex_turn_user_not_in_committed_aux",
+        )
+
+        # Prove covered older non-protected call IDs against that unique committed request alone.
+        covered_older_call_ids = [
+            cid
+            for cid in older_fixture_call_ids
+            if orig_prose_by_call_id[cid] in committed_aux_flat
+        ]
+        self.assertGreaterEqual(
+            len(covered_older_call_ids),
+            1,
+            f"gate:{gate_prefix}_codex_at_least_one_older_step_covered_by_committed_aux",
+        )
+        self.assertEqual(
+            covered_older_call_ids,
+            older_fixture_call_ids[: len(covered_older_call_ids)],
+            f"gate:{gate_prefix}_codex_covered_older_steps_oldest_first_prefix",
+        )
+        covered_older_set = frozenset(covered_older_call_ids)
+
+        # Globally on rows_out, no assistant message item may have all-blank text parts.
+        for row_i, row in enumerate(rows_out):
+            msg_items = row.get("codex_message_items")
+            if not isinstance(msg_items, list):
+                continue
+            for item_i, item in enumerate(msg_items):
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "message"
+                    and item.get("role", "assistant") == "assistant"
+                ):
+                    item_content = item.get("content")
+                    if isinstance(item_content, list):
+                        text_parts = [
+                            p.get("text")
+                            for p in item_content
+                            if isinstance(p, dict) and isinstance(p.get("text"), str)
+                        ]
+                        self.assertTrue(
+                            any(bool(t.strip()) for t in text_parts),
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_no_blank_asst_message_item",
+                        )
+                    elif isinstance(item_content, str):
+                        self.assertTrue(
+                            bool(item_content.strip()),
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_no_blank_asst_message_str",
+                        )
+                    else:
+                        self.fail(
+                            f"gate:{gate_prefix}_codex_row_{row_i}_item_{item_i}_unexpected_asst_message_content"
+                        )
+
         out_turn_start = selection._current_turn_start_index(rows_out)
         self.assertGreaterEqual(out_turn_start, 0, f"gate:{gate_prefix}_codex_turn_start")
         turn_rows = rows_out[out_turn_start:]
         checked_msg_items = 0
+        checked_summarized_emptied = 0
+        seen_latest_preserved = False
         for rel_i, row in enumerate(turn_rows):
             if row.get("role") != "assistant":
                 continue
             if str(row.get("content", "")).lstrip().startswith("[HCC COMPACTED SUMMARY]"):
                 continue
+            tcs = row.get("tool_calls")
+            self.assertIsInstance(
+                tcs,
+                list,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_keeps_tool_calls",
+            )
+            assert isinstance(tcs, list)
+            row_call_pairs: list[tuple[str, str]] = []
+            for tc in tcs:
+                self.assertIsInstance(tc, dict, f"gate:{gate_prefix}_codex_turn_row_{rel_i}_tc_dict")
+                cid = tc.get("id")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                cname = fn.get("name")
+                self.assertIn(
+                    cid,
+                    orig_call_pairs_by_call_id,
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_known_call_id",
+                )
+                assert isinstance(cid, str) and isinstance(cname, str)
+                row_call_pairs.append((cid, cname))
+            self.assertEqual(
+                len(row_call_pairs),
+                1,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_single_call",
+            )
+            row_call_id = row_call_pairs[0][0]
+            self.assertEqual(
+                row_call_pairs,
+                orig_call_pairs_by_call_id[row_call_id],
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_call_id_and_name_unchanged",
+            )
             msg_items = row.get("codex_message_items")
+            if row_call_id in covered_older_set:
+                checked_summarized_emptied += 1
+                self.assertEqual(
+                    row.get("content"),
+                    "",
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_prose_empty",
+                )
+                expected_other = orig_other_msg_items_by_call_id[row_call_id]
+                self.assertEqual(
+                    msg_items,
+                    expected_other if expected_other else None,
+                    f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_message_items_match_retained_other",
+                )
+                if not expected_other:
+                    self.assertNotIn(
+                        "codex_message_items",
+                        row,
+                        f"gate:{gate_prefix}_codex_turn_row_{rel_i}_summarized_drops_empty_message_items_key",
+                    )
+                continue
+
+            if row_call_id == latest_call_id:
+                seen_latest_preserved = True
+            expected_prose = orig_prose_by_call_id[row_call_id]
+            self.assertEqual(
+                row.get("content"),
+                expected_prose,
+                f"gate:{gate_prefix}_codex_turn_row_{rel_i}_unsummarized_prose_preserved",
+            )
             self.assertIsInstance(
                 msg_items,
                 list,
@@ -11254,13 +12934,22 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 self.assertEqual(
                     item.get("content"),
-                    [{"type": "output_text", "text": row.get("content")}],
+                    [{"type": "output_text", "text": expected_prose}],
                     f"gate:{gate_prefix}_codex_turn_row_{rel_i}_item_{item_i}_content_unchanged",
                 )
+        self.assertTrue(
+            seen_latest_preserved,
+            f"gate:{gate_prefix}_codex_latest_preserved_checked",
+        )
         self.assertGreaterEqual(
             checked_msg_items,
             1,
             f"gate:{gate_prefix}_codex_checked_at_least_one_message_item",
+        )
+        self.assertGreaterEqual(
+            checked_summarized_emptied,
+            1,
+            f"gate:{gate_prefix}_codex_checked_at_least_one_summarized_emptied",
         )
 
         wire_items = to_responses_fn(
@@ -11287,6 +12976,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             [c.get("call_id") for c in fn_calls],
             f"gate:{gate_prefix}_codex_wire_latest_call_present",
         )
+        for c in fn_calls:
+            cid = c.get("call_id")
+            if cid in orig_name_by_call_id:
+                self.assertEqual(
+                    c.get("name"),
+                    orig_name_by_call_id[cid],
+                    f"gate:{gate_prefix}_codex_wire_call_name_unchanged_{cid}",
+                )
         reasoning_items = [
             it for it in wire_items if isinstance(it, dict) and it.get("type") == "reasoning"
         ]
@@ -11302,6 +12999,46 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             current_issuer_model="gpt-5.4",
             replay_encrypted_reasoning=True,
         )
+        for wire_label, items in (("full_wire", wire_items), ("turn_wire", turn_wire_items)):
+            output_texts: list[str] = []
+            for it_i, it in enumerate(items):
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") == "output_text":
+                    txt = it.get("text")
+                    self.assertTrue(
+                        isinstance(txt, str) and bool(txt.strip()),
+                        f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_no_blank_output_text",
+                    )
+                    output_texts.append(txt)
+                    continue
+                if it.get("type") != "message":
+                    continue
+                content = it.get("content")
+                if it.get("role") == "assistant" and isinstance(content, str):
+                    self.assertTrue(
+                        bool(content.strip()),
+                        f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_no_blank_asst_text",
+                    )
+                if isinstance(content, list):
+                    if it.get("role") == "assistant":
+                        self.assertTrue(
+                            bool(content),
+                            f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_asst_content_nonempty",
+                        )
+                    for part_i, part in enumerate(content):
+                        if isinstance(part, dict) and part.get("type") == "output_text":
+                            txt = part.get("text")
+                            self.assertTrue(
+                                isinstance(txt, str) and bool(txt.strip()),
+                                f"gate:{gate_prefix}_codex_{wire_label}_item_{it_i}_part_{part_i}_no_blank_output_text",
+                            )
+                            output_texts.append(txt)
+            self.assertIn(
+                orig_prose_by_call_id[latest_call_id],
+                output_texts,
+                f"gate:{gate_prefix}_codex_{wire_label}_latest_output_text_present",
+            )
         turn_wire_asst_ids = [
             it.get("id")
             for it in turn_wire_items
@@ -11399,8 +13136,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertGreater(raw_tok, eng.context_length, "gate:inflight_codex_auto_over_window")
 
                 _admit_agent_turn(agent, admission_ts=time.time())
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact summary of earlier Codex in-flight tool steps."
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(live_rows),
+                    _SYSTEM_PROMPT,
+                )
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_AUTO_AUX_ATTEMPT",
                 )
                 raised_timeout = False
                 out_msgs: list[dict[str, Any]] | None = None
@@ -11426,12 +13169,32 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertIsInstance(out_msgs, list, "gate:inflight_codex_auto_output_list")
                 assert isinstance(out_msgs, list)
                 self.assertEqual(stock_calls, 0, "gate:inflight_codex_auto_stock_zero")
-                self.assertLess(len(out_msgs), len(live_rows), "gate:inflight_codex_auto_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    out_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(out_msgs),
+                    len(live_rows),
+                    "gate:inflight_codex_auto_no_row_growth",
+                )
+                if len(out_msgs) == len(live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_codex_auto_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_codex_auto_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(out_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_codex_auto_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_auto_fits_target")
                 self.assertLessEqual(
-                    agent_turn_context._preflight_request_tokens(agent, out_msgs, _SYSTEM_PROMPT),
+                    host_tok_after,
                     eng.context_length,
                     "gate:inflight_codex_auto_request_fits_window",
                 )
@@ -11449,6 +13212,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     out_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_auto",
                 )
@@ -11469,6 +13235,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             from agent import codex_responses_adapter as agent_codex_adapter
             from agent import error_classifier as agent_error_classifier
             from agent import model_metadata as agent_model_metadata
+            from agent import turn_context as agent_turn_context
             from agent import turn_overflow as agent_turn_overflow
             from agent import turn_retry_state as agent_turn_retry_state
 
@@ -11477,6 +13244,7 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
             _assert_hermes_module_identity(agent_error_classifier, hermes_src)
             _assert_hermes_module_identity(agent_model_metadata, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
             _assert_hermes_module_identity(agent_turn_overflow, hermes_src)
             _assert_hermes_module_identity(agent_turn_retry_state, hermes_src)
 
@@ -11505,11 +13273,17 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 eng = agent.context_compressor
                 live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
-                raw_tok = selection.count_messages_tokens(live_rows)[0]
-                approx_before = agent_model_metadata.estimate_messages_tokens_rough(live_rows)
-                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(live_rows)
+                frozen_live_rows = copy.deepcopy(live_rows)
+                raw_tok = selection.count_messages_tokens(frozen_live_rows)[0]
+                approx_before = agent_model_metadata.estimate_messages_tokens_rough(frozen_live_rows)
+                api_messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + copy.deepcopy(frozen_live_rows)
 
                 _admit_agent_turn(agent, admission_ts=time.time())
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(frozen_live_rows),
+                    _SYSTEM_PROMPT,
+                )
                 error_msg = (
                     f"This model's maximum context length is {eng.context_length} tokens. "
                     f"However, your messages resulted in {eng.context_length + 8192} tokens."
@@ -11549,8 +13323,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 if "wrapped_output_cap_budget" in kw_args:
                     kw_args["wrapped_output_cap_budget"] = None
 
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact recovery summary of earlier Codex in-flight tool steps."
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact recovery summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_REC_AUX_ATTEMPT",
                 )
                 with (
                     mock.patch.object(eng._stock, "compress", wraps=eng._stock.compress) as stock_spy,
@@ -11563,10 +13338,35 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(getattr(verdict, "action", None), "break", "gate:inflight_codex_rec_break")
                 self.assertIsNone(getattr(verdict, "result", None), "gate:inflight_codex_rec_no_exhausted")
                 verdict_msgs = verdict.messages
-                self.assertLess(len(verdict_msgs), len(live_rows), "gate:inflight_codex_rec_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    verdict_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(verdict_msgs),
+                    len(frozen_live_rows),
+                    "gate:inflight_codex_rec_no_row_growth",
+                )
+                if len(verdict_msgs) == len(frozen_live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_codex_rec_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_codex_rec_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(verdict_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_codex_rec_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_rec_fits_target")
+                self.assertLessEqual(
+                    host_tok_after,
+                    eng.context_length,
+                    "gate:inflight_codex_rec_request_fits_window",
+                )
                 self.assertEqual(len(aux_calls), 1, "gate:inflight_codex_rec_aux_once")
                 aux_flat = _flatten_rows(aux_calls[0]["messages"])
                 self.assertNotIn("enc_inflight_codex_", aux_flat, "gate:inflight_codex_rec_no_enc_to_aux")
@@ -11581,6 +13381,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     verdict_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_rec",
                 )
@@ -11601,12 +13404,14 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             from agent import codex_responses_adapter as agent_codex_adapter
             from agent import conversation_compression as agent_conv_comp
             from agent import conversation_compression_manual as agent_manual_comp
+            from agent import turn_context as agent_turn_context
 
             _assert_hermes_module_identity(hermes_state, hermes_src)
             _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
             _assert_hermes_module_identity(agent_codex_adapter, hermes_src)
             _assert_hermes_module_identity(agent_conv_comp, hermes_src)
             _assert_hermes_module_identity(agent_manual_comp, hermes_src)
+            _assert_hermes_module_identity(agent_turn_context, hermes_src)
 
             _write_config(
                 home_man,
@@ -11633,10 +13438,17 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 )
                 eng = agent.context_compressor
                 live_rows = self._persist_and_reattach_inflight_rows(db, sid, rows)
-                raw_tok = selection.count_messages_tokens(live_rows)[0]
+                frozen_live_rows = copy.deepcopy(live_rows)
+                raw_tok = selection.count_messages_tokens(frozen_live_rows)[0]
                 _admit_agent_turn(agent, admission_ts=time.time())
-                aux_calls, stub_aux = _make_aux_llm_stub(
-                    "Compact manual summary of earlier Codex in-flight tool steps."
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(frozen_live_rows),
+                    _SYSTEM_PROMPT,
+                )
+                aux_calls, stub_aux = self._make_marked_aux_llm_stub(
+                    "Compact manual summary of earlier Codex in-flight tool steps.",
+                    marker_prefix="CODEX_MANUAL_AUX_ATTEMPT",
                 )
                 req = agent_manual_comp.parse_compress_args("")
                 prev_sid = agent.session_id
@@ -11667,10 +13479,35 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "gate:inflight_codex_manual_status_compressed",
                 )
                 after_msgs = manual_result.after_messages
-                self.assertLess(len(after_msgs), len(live_rows), "gate:inflight_codex_manual_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    after_msgs,
+                    _SYSTEM_PROMPT,
+                )
+                self.assertLessEqual(
+                    len(after_msgs),
+                    len(frozen_live_rows),
+                    "gate:inflight_codex_manual_no_row_growth",
+                )
+                if len(after_msgs) == len(frozen_live_rows):
+                    self.assertLess(
+                        host_tok_after,
+                        host_tok_before,
+                        "gate:inflight_codex_manual_inplace_host_tokens_reduced",
+                    )
+                    self.assertLessEqual(
+                        host_tok_after,
+                        eng.context_length,
+                        "gate:inflight_codex_manual_inplace_request_fits_window",
+                    )
                 out_tok = selection.count_messages_tokens(after_msgs)[0]
                 self.assertLess(out_tok, raw_tok, "gate:inflight_codex_manual_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, "gate:inflight_codex_manual_fits_target")
+                self.assertLessEqual(
+                    host_tok_after,
+                    eng.context_length,
+                    "gate:inflight_codex_manual_request_fits_window",
+                )
                 self.assertEqual(len(aux_calls), 1, "gate:inflight_codex_manual_aux_once")
                 aux_flat = _flatten_rows(aux_calls[0]["messages"])
                 self.assertNotIn("enc_inflight_codex_", aux_flat, "gate:inflight_codex_manual_no_enc_to_aux")
@@ -11685,6 +13522,9 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self._assert_codex_inflight_wire_valid(
                     after_msgs,
                     agent_codex_adapter._chat_messages_to_responses_input,
+                    orig_rows=rows,
+                    orig_turn_start=cur_user_idx,
+                    aux_calls=aux_calls,
                     latest_call_id=latest_call_id,
                     gate_prefix="inflight_codex_manual",
                 )
@@ -11862,8 +13702,10 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 _install_candidate_plugin(home_dir)
                 hermes_src = _require_isolated_offline_host_env()
                 from agent import auxiliary_client as agent_auxiliary_client
+                from agent import turn_context as agent_turn_context
 
                 _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_turn_context, hermes_src)
                 _write_config(
                     home_dir,
                     (
@@ -11880,7 +13722,12 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 eng = agent.context_compressor
                 stamped = _attach_persistence_ids(base_rows)
                 frozen = copy.deepcopy(stamped)
-                raw_tok = selection.count_messages_tokens(stamped)[0]
+                raw_tok = selection.count_messages_tokens(frozen)[0]
+                host_tok_before = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    copy.deepcopy(frozen),
+                    _SYSTEM_PROMPT,
+                )
 
                 if aux_fails:
                     aux_calls, aux_fn = _make_failing_aux_llm_stub(
@@ -11906,9 +13753,38 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:persist_{label}_stock_zero")
                 self.assertEqual(stamped, frozen, f"gate:persist_{label}_input_unmutated")
                 self.assertIsNot(out, stamped, f"gate:persist_{label}_committed")
-                self.assertLess(len(out), len(stamped), f"gate:persist_{label}_fewer_rows")
+                host_tok_after = agent_turn_context._preflight_request_tokens(
+                    agent,
+                    out,
+                    _SYSTEM_PROMPT,
+                )
+                if label == "anthropic_mech_drop":
+                    self.assertLessEqual(
+                        len(out),
+                        len(frozen),
+                        f"gate:persist_{label}_no_row_growth",
+                    )
+                    if len(out) == len(frozen):
+                        self.assertLess(
+                            host_tok_after,
+                            host_tok_before,
+                            f"gate:persist_{label}_inplace_host_tokens_reduced",
+                        )
+                        self.assertLessEqual(
+                            host_tok_after,
+                            eng.context_length,
+                            f"gate:persist_{label}_inplace_request_fits_window",
+                        )
+                else:
+                    self.assertLess(len(out), len(frozen), f"gate:persist_{label}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:persist_{label}_fewer_tokens")
                 self.assertLessEqual(out_tok, eng.threshold_tokens, f"gate:persist_{label}_fits_target")
+                self.assertLessEqual(
+                    host_tok_after,
+                    eng.context_length,
+                    f"gate:persist_{label}_request_fits_window",
+                )
 
                 out_turn_start = selection._current_turn_start_index(out)
                 self.assertGreaterEqual(out_turn_start, 0, f"gate:persist_{label}_turn_start")
@@ -12129,8 +14005,10 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 _install_candidate_plugin(home_dir)
                 hermes_src = _require_isolated_offline_host_env()
                 from agent import auxiliary_client as agent_auxiliary_client
+                from agent import model_metadata as agent_model_metadata
 
                 _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
                 _write_config(
                     home_dir,
                     (
@@ -12216,13 +14094,24 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:latest_step_{label}_stock_zero")
                 if expect_commit:
                     self.assertIsNot(out, inp, f"gate:latest_step_{label}_committed")
-                    self.assertLess(len(out), len(inp), f"gate:latest_step_{label}_fewer_rows")
                     out_tok = selection.count_messages_tokens(out)[0]
+                    self.assertLess(out_tok, raw_tok, f"gate:latest_step_{label}_fewer_tokens")
                     self.assertLessEqual(
                         out_tok,
                         eng.threshold_tokens,
                         f"gate:latest_step_{label}_fits_target",
                     )
+                    if leg == "recovery":
+                        host_in = agent_model_metadata.estimate_messages_tokens_rough(frozen)
+                        host_out = agent_model_metadata.estimate_messages_tokens_rough(out)
+                        self.assertTrue(
+                            len(out) < len(frozen) or host_out * 100 <= host_in * 90,
+                            f"gate:latest_step_{label}_recovery_host_progress_margin",
+                        )
+                        self.assertTrue(
+                            len(out) < len(frozen) or host_out < host_in * 0.95,
+                            f"gate:latest_step_{label}_recovery_host_progress_floor",
+                        )
                     self.assertGreaterEqual(len(aux_calls), 1, f"gate:latest_step_{label}_aux_called")
                     self.assertEqual(
                         out[0].get("role"),
@@ -12558,9 +14447,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 hermes_src = _require_isolated_offline_host_env()
                 from agent import anthropic_message_convert as agent_anth_conv
                 from agent import auxiliary_client as agent_auxiliary_client
+                from agent import model_metadata as agent_model_metadata
 
                 _assert_hermes_module_identity(agent_anth_conv, hermes_src)
                 _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+                _assert_hermes_module_identity(agent_model_metadata, hermes_src)
                 _write_config(
                     home_dir,
                     (
@@ -12604,24 +14495,114 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:short_loop_{leg}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:short_loop_{leg}_aux_once")
                 self.assertIsNot(out, inp, f"gate:short_loop_{leg}_committed")
-                self.assertLess(len(out), len(inp), f"gate:short_loop_{leg}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
+                self.assertLess(out_tok, raw_tok, f"gate:short_loop_{leg}_fewer_tokens")
                 self.assertLessEqual(
                     out_tok,
                     eng.threshold_tokens,
                     f"gate:short_loop_{leg}_fits_target",
                 )
+                if leg == "recovery":
+                    host_in = agent_model_metadata.estimate_messages_tokens_rough(rows)
+                    host_out = agent_model_metadata.estimate_messages_tokens_rough(out)
+                    self.assertTrue(
+                        len(out) < len(rows) or host_out * 100 <= host_in * 90,
+                        f"gate:short_loop_{leg}_recovery_host_progress_margin",
+                    )
+                    self.assertTrue(
+                        len(out) < len(rows) or host_out < host_in * 0.95,
+                        f"gate:short_loop_{leg}_recovery_host_progress_floor",
+                    )
                 flat_out = _flatten_rows(out)
                 self.assertIn(
                     "[HCC COMPACTED SUMMARY]",
                     flat_out,
                     f"gate:short_loop_{leg}_summary_present",
                 )
-                self.assertNotIn(
-                    "SHORT_LOOP_MARKER_00",
-                    flat_out,
-                    f"gate:short_loop_{leg}_oldest_step_summarized",
+                input_loop_tools = [
+                    r
+                    for r in rows
+                    if r.get("role") == "tool"
+                    and str(r.get("tool_call_id", "")).startswith("toolu_short_loop_")
+                ]
+                for aux_idx, aux_call in enumerate(aux_calls):
+                    aux_flat = _flatten_rows(aux_call["messages"])
+                    self.assertNotIn(
+                        "SHORT_LOOP_MARKER_00",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_step0_marker",
+                    )
+                    self.assertNotIn(
+                        "toolu_short_loop_",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_call_id",
+                    )
+                    self.assertNotIn(
+                        "[tool",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_header",
+                    )
+                    self.assertNotIn(
+                        "tool_calls=",
+                        aux_flat,
+                        f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_calls",
+                    )
+                    for t_idx, trow in enumerate(input_loop_tools):
+                        tcontent = str(trow.get("content", "")).strip()
+                        if tcontent:
+                            self.assertNotIn(
+                                tcontent,
+                                aux_flat,
+                                f"gate:short_loop_{leg}_aux_{aux_idx}_no_tool_output_{t_idx}",
+                            )
+                step0_in_tool = next(
+                    r
+                    for r in rows
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
                 )
+                step0_tools = [
+                    r
+                    for r in out
+                    if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_short_loop_00"
+                ]
+                step0_calls = [
+                    r
+                    for r in out
+                    if r.get("role") == "assistant"
+                    and any(
+                        isinstance(tc, dict) and tc.get("id") == "toolu_short_loop_00"
+                        for tc in (r.get("tool_calls") or [])
+                    )
+                ]
+                if step0_tools:
+                    self.assertEqual(
+                        len(step0_tools),
+                        1,
+                        f"gate:short_loop_{leg}_step0_single_tool_row",
+                    )
+                    self.assertEqual(
+                        len(step0_calls),
+                        1,
+                        f"gate:short_loop_{leg}_step0_pair_present",
+                    )
+                    step0_out_content = str(step0_tools[0].get("content", ""))
+                    step0_in_content = str(step0_in_tool.get("content", ""))
+                    is_byte_identical = step0_tools[0] == step0_in_tool
+                    is_single_line_reduced = (
+                        bool(step0_out_content.strip())
+                        and "\n" not in step0_out_content
+                        and len(step0_out_content) < len(step0_in_content)
+                    )
+                    self.assertTrue(
+                        is_byte_identical or is_single_line_reduced,
+                        f"gate:short_loop_{leg}_step0_intact_or_single_line_stub",
+                    )
+                else:
+                    self.assertEqual(
+                        len(step0_calls),
+                        0,
+                        f"gate:short_loop_{leg}_step0_pair_dropped_together",
+                    )
                 self.assertEqual(
                     out[-2].get("tool_calls"),
                     rows[-2]["tool_calls"],
@@ -12651,23 +14632,28 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         """When tier 2 follows a non-committing tier-1 pass on the automatic over-window leg, tier 1 does not emit a false terminal WARNING ('stopping without data loss' / 'returning input unchanged'), and last_compaction_error reflects the final outcome."""
         import selection
 
+        turn_steps = self._build_inflight_older_tool_steps(14, 1100)
         rows: list[dict[str, Any]] = []
         for i in range(20):
             rows.append(
                 {
                     "role": "user",
-                    "content": f"BAND_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                    "content": f"BAND_CHAT_USER_{i:02d}: check question {i:02d}.",
                 }
             )
             rows.append(
                 {
                     "role": "assistant",
-                    "content": f"BAND_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                    "content": (
+                        f"BAND_CHAT_ASST_{i:02d}: short answer {i:02d}."
+                        if i == 0
+                        else f"BAND_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 900)
+                    ),
                 }
             )
         cur_user_idx = len(rows)
         rows.append({"role": "user", "content": "BAND_TURN_USER: audit modules."})
-        rows.extend(self._build_inflight_older_tool_steps(14, 1100))
+        rows.extend(turn_steps)
 
         home_dir = self.root / "hermes_home_double_pass_log"
         with mock.patch.dict(os.environ, self._isolated_env(home_dir)):
@@ -12691,6 +14677,18 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             )
             agent = _build_isolated_agent(home_dir, self.work_cwd)
             eng = agent.context_compressor
+            # Size the last non-protected history assistant so stubbing all 13 older in-turn
+            # pairs alone still exceeds threshold_tokens while dropping older pairs fits.
+            fixed_without_last_asst = rows[:39] + [rows[cur_user_idx], rows[-2], rows[-1]]
+            rows[39] = {
+                "role": "assistant",
+                "content": self._sized_text_for_token_goal(
+                    "BAND_CHAT_ASST_19: ",
+                    eng.threshold_tokens - 150,
+                    fixed_without_last_asst,
+                    {"role": "assistant", "content": ""},
+                ),
+            }
             inp = copy.deepcopy(rows)
             raw_tok = selection.count_messages_tokens(inp)[0]
             turn_tok = selection.count_messages_tokens(inp[cur_user_idx:])[0]
@@ -12742,6 +14740,73 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 eng.last_compaction_error,
                 "summarizer unavailable: SummarizerUnavailableError",
                 "gate:double_pass_last_error_matches_final",
+            )
+
+        # Explicit D1 tier-1 floor control: when protected user rows + current turn exceed
+        # window_budget, tier 1 is skipped directly (1 aux call) and tier 2 commits cleanly.
+        ctrl_rows: list[dict[str, Any]] = []
+        for i in range(20):
+            ctrl_rows.append(
+                {
+                    "role": "user",
+                    "content": f"BAND_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                }
+            )
+            ctrl_rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"BAND_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                }
+            )
+        ctrl_cur_idx = len(ctrl_rows)
+        ctrl_rows.append({"role": "user", "content": "BAND_TURN_USER: audit modules."})
+        ctrl_rows.extend(copy.deepcopy(turn_steps))
+        home_ctrl = self.root / "hermes_home_double_pass_tier1_floor"
+        with (
+            self.subTest(control="tier1_protected_user_floor_skips_tier1"),
+            mock.patch.dict(os.environ, self._isolated_env(home_ctrl)),
+        ):
+            home_ctrl.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_ctrl)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_ctrl,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            c_agent = _build_isolated_agent(home_ctrl, self.work_cwd)
+            c_eng = c_agent.context_compressor
+            c_inp = copy.deepcopy(ctrl_rows)
+            c_raw_tok = selection.count_messages_tokens(c_inp)[0]
+            c_t1_floor = selection.count_messages_tokens(
+                [r for i, r in enumerate(c_inp[:ctrl_cur_idx]) if i < 3 or r.get("role") == "user"]
+                + c_inp[ctrl_cur_idx:]
+            )[0]
+            self.assertGreater(c_t1_floor, c_eng.context_length - 200, "gate:double_pass_ctrl_t1_floor_over_window")
+            c_aux_calls, c_aux_fn = _make_failing_aux_llm_stub(RuntimeError("synthetic aux unavailable"))
+            with (
+                mock.patch.object(c_eng._stock, "compress", wraps=c_eng._stock.compress) as c_stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=c_aux_fn),
+            ):
+                c_out = c_eng.compress(c_inp, current_tokens=c_raw_tok + 200, force=False, bypass_cooldown=False)
+                c_stock_calls = c_stock_spy.call_count
+            self.assertEqual(c_stock_calls, 0, "gate:double_pass_ctrl_stock_zero")
+            self.assertEqual(len(c_aux_calls), 1, "gate:double_pass_ctrl_tier1_skipped_single_aux")
+            self.assertIsNot(c_out, c_inp, "gate:double_pass_ctrl_tier2_committed")
+            self.assertLessEqual(
+                selection.count_messages_tokens(c_out)[0],
+                c_eng.threshold_tokens,
+                "gate:double_pass_ctrl_fits_target",
             )
 
     def test_inflight_mixed_checkpoint_row_strips_other_reasoning(self) -> None:
@@ -13000,10 +15065,12 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             "gate:inflight_strip_keeps_tool_nonreasoning_blocks",
         )
 
-    def test_inflight_manual_noop_moderate_summary_stays_unchanged_and_warns(self) -> None:
-        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, compression returns the input unchanged without narrowing the in-flight turn, logs a WARNING containing 'returning input unchanged', and records the rejection in last_compaction_error."""
+    def test_inflight_manual_moderate_summary_falls_back_to_mechanical_drop_and_warns(self) -> None:
+        """On the manual leg within window, when summarizing non-protected rows outside the turn produces text not strictly shorter than the input, tier 1 falls back to dropping an eligible older history tool pair without narrowing the in-flight turn, logs a WARNING naming the actual fallback, and records the rejection in last_compaction_error; when only standalone prose sits outside the turn, D1 never deletes it mechanically."""
         import selection
 
+        # 1. Feasible tier-1 rejection-and-fallback case: eligible older history tool pair drops
+        # without narrowing the in-flight turn and emits a truthful WARNING.
         rows: list[dict[str, Any]] = []
         for i in range(4):
             rows.append(
@@ -13018,6 +15085,30 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                     "content": f"MANUAL_NOOP_ASST_{i:02d}: short answer {i:02d}.",
                 }
             )
+        rows.extend(
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_manual_noop_hist_00",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "src/noop/tiny.py"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "toolu_manual_noop_hist_00",
+                    "name": "read_file",
+                    "content": "ok",
+                },
+            ]
+        )
         cur_user_idx = len(rows)
         rows.append(
             {
@@ -13058,8 +15149,8 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 "gate:manual_noop_mod_sum_in_window",
             )
 
-            # ~300-token stub summary: longer than the 5 short history rows outside
-            # the turn, shorter than those rows plus the 3 older in-turn steps.
+            # ~300-token stub summary: longer than the short history outside the turn,
+            # shorter than those rows plus the 3 older in-turn steps.
             aux_calls, aux_fn = _make_aux_llm_stub("s " * 600)
             with (
                 self.assertLogs("hermes_context_compiler.engine", level="WARNING") as warn_logs,
@@ -13075,17 +15166,20 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 stock_calls = stock_spy.call_count
 
             self.assertEqual(stock_calls, 0, "gate:manual_noop_mod_sum_stock_zero")
-            self.assertIs(out, inp, "gate:manual_noop_mod_sum_returns_same_list")
-            self.assertEqual(out, frozen, "gate:manual_noop_mod_sum_content_unchanged")
+            self.assertIsNot(out, inp, "gate:manual_noop_mod_sum_commits_drop")
+            out_tok = selection.count_messages_tokens(out)[0]
+            self.assertLess(out_tok, raw_tok, "gate:manual_noop_mod_sum_fewer_tokens")
             self.assertEqual(len(aux_calls), 1, "gate:manual_noop_mod_sum_aux_once")
+            out_turn_start = selection._current_turn_start_index(out)
+            self.assertGreaterEqual(out_turn_start, 0, "gate:manual_noop_mod_sum_turn_start")
             self.assertEqual(
-                out[cur_user_idx:],
+                out[out_turn_start:],
                 frozen[cur_user_idx:],
                 "gate:manual_noop_mod_sum_turn_byte_identical",
             )
             self.assertTrue(
-                any("returning input unchanged" in rec for rec in warn_logs.output),
-                "gate:manual_noop_mod_sum_warns_returning_unchanged",
+                any("falling back to rule-based tool pair drop" in rec for rec in warn_logs.output),
+                "gate:manual_noop_mod_sum_warns_tool_pair_drop",
             )
             self.assertIsNotNone(
                 eng.last_compaction_error,
@@ -13097,13 +15191,57 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 "gate:manual_noop_mod_sum_last_error_names_rejection",
             )
             self.assertIn(
-                "returning input unchanged",
+                "falling back to rule-based tool pair drop",
                 str(eng.last_compaction_error),
-                "gate:manual_noop_mod_sum_last_error_names_unchanged",
+                "gate:manual_noop_mod_sum_last_error_names_tool_pair_drop",
             )
 
+        # 2. Explicit D1 prose-only history control: without eligible history tool pairs, tier 1
+        # does not delete standalone assistant rows mechanically and instead narrows to tier 2 cleanly.
+        prose_only_rows = rows[:8] + rows[10:]
+        home_prose_ctrl = self.root / "hermes_home_manual_noop_prose_only_d1"
+        with (
+            self.subTest(control="prose_only_history_no_mechanical_prose_deletion"),
+            mock.patch.dict(os.environ, self._isolated_env(home_prose_ctrl)),
+        ):
+            home_prose_ctrl.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_prose_ctrl)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_prose_ctrl,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            p_agent = _build_isolated_agent(home_prose_ctrl, self.work_cwd)
+            p_eng = p_agent.context_compressor
+            p_inp = copy.deepcopy(prose_only_rows)
+            p_raw_tok = selection.count_messages_tokens(p_inp)[0]
+            p_aux_calls, p_aux_fn = _make_aux_llm_stub("s " * 600)
+            with (
+                self.assertNoLogs("hermes_context_compiler.engine", level="WARNING"),
+                mock.patch.object(p_eng._stock, "compress", wraps=p_eng._stock.compress) as p_stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=p_aux_fn),
+            ):
+                p_out = p_eng.compress(p_inp, current_tokens=p_raw_tok, force=True, bypass_cooldown=False)
+                p_stock_calls = p_stock_spy.call_count
+            self.assertEqual(p_stock_calls, 0, "gate:manual_noop_d1_ctrl_stock_zero")
+            self.assertEqual(len(p_aux_calls), 2, "gate:manual_noop_d1_ctrl_both_tiers_ran")
+            self.assertIsNot(p_out, p_inp, "gate:manual_noop_d1_ctrl_tier2_committed")
+            self.assertLess(selection.count_messages_tokens(p_out)[0], p_raw_tok, "gate:manual_noop_d1_ctrl_fewer_tokens")
+            self.assertIsNone(p_eng.last_compaction_error, "gate:manual_noop_d1_ctrl_no_error")
+
     def test_inflight_turn_only_in_window_manual_narrows_turn(self) -> None:
-        """On the manual leg for an in-window session containing only the in-flight turn, compaction narrows in-turn protection to commit a strictly shorter result: summarizing older steps when the auxiliary summarizer succeeds or dropping at least one older step when it fails, while keeping the turn user row and latest step intact and removing reasoning from every surviving turn row."""
+        """On the manual leg for an in-window session containing only the in-flight turn, compaction narrows in-turn protection to commit a strictly shorter result: summarizing older steps' prose alongside rule-based tool reduction when the auxiliary summarizer succeeds, or reducing older steps by rules (stubbing or oldest-first pair drop) when it fails, while keeping the turn user row and latest step intact and removing reasoning from every surviving turn row."""
         import selection
 
         rows: list[dict[str, Any]] = [
@@ -13179,7 +15317,6 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 self.assertEqual(stock_calls, 0, f"gate:turn_only_manual_{mode}_stock_zero")
                 self.assertEqual(len(aux_calls), 1, f"gate:turn_only_manual_{mode}_aux_once")
                 self.assertIsNot(out, inp, f"gate:turn_only_manual_{mode}_committed")
-                self.assertLess(len(out), len(inp), f"gate:turn_only_manual_{mode}_fewer_rows")
                 out_tok = selection.count_messages_tokens(out)[0]
                 self.assertLess(out_tok, raw_tok, f"gate:turn_only_manual_{mode}_fewer_tokens")
                 self.assertLessEqual(
@@ -13190,16 +15327,25 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
 
                 flat_out = _flatten_rows(out)
                 self.assertNotIn(
-                    "OLDER_STEP_00",
-                    flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_step_removed",
-                )
-                self.assertNotIn(
                     "step_00_detail",
                     flat_out,
-                    f"gate:turn_only_manual_{mode}_oldest_tool_removed",
+                    f"gate:turn_only_manual_{mode}_oldest_tool_reduced",
                 )
+                step0_tools = [
+                    r for r in out if r.get("role") == "tool" and r.get("tool_call_id") == "toolu_older_step_00"
+                ]
+                if step0_tools:
+                    self.assertIn(
+                        "read_file",
+                        str(step0_tools[0].get("content", "")),
+                        f"gate:turn_only_manual_{mode}_oldest_tool_stubbed",
+                    )
                 if summary_text is not None:
+                    self.assertNotIn(
+                        "OLDER_STEP_00",
+                        flat_out,
+                        f"gate:turn_only_manual_{mode}_oldest_step_prose_summarized",
+                    )
                     self.assertIn(
                         "[HCC COMPACTED SUMMARY]",
                         flat_out,
@@ -13255,23 +15401,28 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
         import selection
         import summarizer
 
+        older_steps = self._build_inflight_older_tool_steps(12, 1100)
         rows: list[dict[str, Any]] = []
         for i in range(20):
             rows.append(
                 {
                     "role": "user",
-                    "content": f"TWOPASS_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                    "content": f"TWOPASS_CHAT_USER_{i:02d}: check question {i:02d}.",
                 }
             )
             rows.append(
                 {
                     "role": "assistant",
-                    "content": f"TWOPASS_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                    "content": (
+                        f"TWOPASS_CHAT_ASST_{i:02d}: short answer {i:02d}."
+                        if i == 0
+                        else f"TWOPASS_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 450)
+                    ),
                 }
             )
         history_len = len(rows)
         rows.append({"role": "user", "content": "TWOPASS_TURN_USER: audit modules."})
-        rows.extend(self._build_inflight_older_tool_steps(12, 1100))
+        rows.extend(older_steps)
 
         latest_cid = "toolu_twopass_latest_00"
         latest_asst: dict[str, Any] = {
@@ -13325,7 +15476,27 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             agent = _build_isolated_agent(home_dir, self.work_cwd)
             eng = agent.context_compressor
             window_budget = int(eng.context_length) - 200
-            fixed = rows[:3] + rows[history_len:] + [latest_asst]
+            pf = int(getattr(eng, "protect_first_n", 3) or 3)
+            head_indices: set[int] = set()
+            non_sys_head = 0
+            for idx, r in enumerate(rows[:history_len]):
+                if r.get("role") == "system":
+                    head_indices.add(idx)
+                    continue
+                if non_sys_head < pf:
+                    head_indices.add(idx)
+                    if r.get("role") != "assistant":
+                        non_sys_head += 1
+                else:
+                    break
+            self.assertIn(3, head_indices, "gate:two_pass_sum_rej_d1_head_includes_row3")
+            self.assertIn(4, head_indices, "gate:two_pass_sum_rej_d1_head_includes_third_user")
+            tier1_fixed_head = [
+                r
+                for i, r in enumerate(rows[:history_len])
+                if i in head_indices or r.get("role") == "user"
+            ]
+            fixed = tier1_fixed_head + rows[history_len:] + [latest_asst]
             latest_text = self._sized_text_for_token_goal(
                 "FILE src/audit/twopass_latest_00.py exit=0\n",
                 window_budget - 400,
@@ -13337,11 +15508,15 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             all_rows = copy.deepcopy(rows) + [copy.deepcopy(latest_asst), latest_tool]
 
             summary_stub = "sum " * 900
+            summary_row = summarizer.make_summary_row(summary_stub)
             summary_tok = selection.count_messages_tokens(
                 [{"role": "assistant", "content": summary_stub}]
             )[0]
             tier1_prot_tok = selection.count_messages_tokens(
-                all_rows[:3] + all_rows[history_len:]
+                tier1_fixed_head + all_rows[history_len:]
+            )[0]
+            tier1_with_summary_tok = selection.count_messages_tokens(
+                tier1_fixed_head + [summary_row] + all_rows[history_len:]
             )[0]
             inp = copy.deepcopy(all_rows)
             raw_tok = selection.count_messages_tokens(inp)[0]
@@ -13363,6 +15538,11 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
                 window_budget,
                 "gate:two_pass_sum_rej_tier1_summary_over_window",
             )
+            self.assertGreater(
+                tier1_with_summary_tok,
+                window_budget,
+                "gate:two_pass_sum_rej_tier1_summary_row_over_window",
+            )
 
             aux_calls, aux_fn = _make_aux_llm_stub(summary_stub)
             with (
@@ -13380,6 +15560,38 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
 
             self.assertEqual(stock_calls, 0, "gate:two_pass_sum_rej_stock_zero")
             self.assertEqual(len(aux_calls), 2, "gate:two_pass_sum_rej_aux_twice")
+            aux0_flat = _flatten_rows(aux_calls[0]["messages"])
+            aux1_flat = _flatten_rows(aux_calls[1]["messages"])
+            self.assertNotIn(
+                "OLDER_STEP_00",
+                aux0_flat,
+                "gate:two_pass_sum_rej_pass1_excludes_in_turn_steps",
+            )
+            self.assertIn(
+                "OLDER_STEP_00",
+                aux1_flat,
+                "gate:two_pass_sum_rej_pass2_includes_narrowed_in_turn_steps",
+            )
+            self.assertNotIn(
+                "TWOPASS_CHAT_ASST_01",
+                aux0_flat,
+                "gate:two_pass_sum_rej_pass1_protects_d1_head_row3",
+            )
+            self.assertNotIn(
+                "TWOPASS_CHAT_ASST_01",
+                aux1_flat,
+                "gate:two_pass_sum_rej_pass2_protects_d1_head_row3",
+            )
+            self.assertIn(
+                "TWOPASS_CHAT_ASST_02",
+                aux0_flat,
+                "gate:two_pass_sum_rej_pass1_has_eligible_history_prose",
+            )
+            self.assertIn(
+                "TWOPASS_CHAT_ASST_02",
+                aux1_flat,
+                "gate:two_pass_sum_rej_pass2_has_eligible_history_prose",
+            )
             self.assertIsNot(out, inp, "gate:two_pass_sum_rej_committed")
             self.assertLess(len(out), len(inp), "gate:two_pass_sum_rej_fewer_rows")
             out_tok = selection.count_messages_tokens(out)[0]
@@ -13395,6 +15607,162 @@ class TestAutomaticTurnStartCompaction(unittest.TestCase):
             self._assert_turn_rows_have_no_reasoning(
                 out[out_turn_start:],
                 gate_prefix="two_pass_sum_rej",
+            )
+
+    def test_inflight_two_pass_summary_rejected_tier1_floor_skip_control(self) -> None:
+        """Explicit D1 tier-1 floor control: when the real D1 protected head + user rows + current turn exceed window_budget while tier-2 floor + summary fits threshold_tokens, tier 1 is skipped cleanly (1 aux call) and tier 2 commits with no WARNING."""
+        import selection
+        import summarizer
+
+        older_steps = self._build_inflight_older_tool_steps(12, 1100)
+        ctrl_rows: list[dict[str, Any]] = []
+        for i in range(20):
+            ctrl_rows.append(
+                {
+                    "role": "user",
+                    "content": f"TWOPASS_CHAT_USER_{i:02d}: " + (f"question_{i:02d} " * 300),
+                }
+            )
+            ctrl_rows.append(
+                {
+                    "role": "assistant",
+                    "content": f"TWOPASS_CHAT_ASST_{i:02d}: " + (f"answer_{i:02d} " * 300),
+                }
+            )
+        ctrl_hist_len = len(ctrl_rows)
+        ctrl_rows.append({"role": "user", "content": "TWOPASS_TURN_USER: audit modules."})
+        ctrl_rows.extend(copy.deepcopy(older_steps))
+
+        latest_cid = "toolu_twopass_latest_00"
+        latest_asst: dict[str, Any] = {
+            "role": "assistant",
+            "content": "TWOPASS_LATEST_STEP: reading module.",
+            "reasoning_details": [
+                {
+                    "type": "thinking",
+                    "thinking": "latest step deliberation",
+                    "signature": "sig_twopass_latest_00",
+                }
+            ],
+            "tool_calls": [
+                {
+                    "id": latest_cid,
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": json.dumps({"path": "src/audit/twopass_latest_00.py"}),
+                    },
+                }
+            ],
+        }
+        latest_tool_template: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": latest_cid,
+            "name": "read_file",
+            "content": "",
+        }
+
+        home_ctrl = self.root / "hermes_home_two_pass_sum_rej_t1_floor"
+        with mock.patch.dict(os.environ, self._isolated_env(home_ctrl)):
+            home_ctrl.mkdir(mode=0o700, exist_ok=True)
+            _install_candidate_plugin(home_ctrl)
+            hermes_src = _require_isolated_offline_host_env()
+            from agent import auxiliary_client as agent_auxiliary_client
+
+            _assert_hermes_module_identity(agent_auxiliary_client, hermes_src)
+            _write_config(
+                home_ctrl,
+                (
+                    "context:\n"
+                    "  engine: hermes-context-compiler\n"
+                    "memory:\n"
+                    "  provider: ''\n"
+                    "compression:\n"
+                    "  enabled: true\n"
+                ),
+                context_length=64000,
+            )
+            c_agent = _build_isolated_agent(home_ctrl, self.work_cwd)
+            c_eng = c_agent.context_compressor
+            c_win_budget = int(c_eng.context_length) - 200
+            pf = int(getattr(c_eng, "protect_first_n", 3) or 3)
+            c_head_indices: set[int] = set()
+            c_non_sys = 0
+            for idx, r in enumerate(ctrl_rows[:ctrl_hist_len]):
+                if r.get("role") == "system":
+                    c_head_indices.add(idx)
+                    continue
+                if c_non_sys < pf:
+                    c_head_indices.add(idx)
+                    if r.get("role") != "assistant":
+                        c_non_sys += 1
+                else:
+                    break
+            self.assertIn(3, c_head_indices, "gate:two_pass_ctrl_d1_head_includes_row3")
+            c_t1_head = [
+                r
+                for i, r in enumerate(ctrl_rows[:ctrl_hist_len])
+                if i in c_head_indices or r.get("role") == "user"
+            ]
+            # Size latest_tool so tier-2 floor + summary fits threshold_tokens while
+            # tier-1 floor (including older_steps) exceeds c_win_budget.
+            c_latest_text = self._sized_text_for_token_goal(
+                "FILE src/audit/twopass_latest_00.py exit=0\n",
+                c_eng.threshold_tokens - 2500,
+                c_t1_head + [ctrl_rows[ctrl_hist_len], latest_asst],
+                latest_tool_template,
+            )
+            c_latest_tool = dict(latest_tool_template)
+            c_latest_tool["content"] = c_latest_text
+            c_inp = copy.deepcopy(ctrl_rows) + [copy.deepcopy(latest_asst), c_latest_tool]
+            c_raw_tok = selection.count_messages_tokens(c_inp)[0]
+            c_t1_floor = selection.count_messages_tokens(
+                c_t1_head + c_inp[ctrl_hist_len:]
+            )[0]
+            c_summary_stub = "sum " * 900
+            c_t2_with_summary = selection.count_messages_tokens(
+                c_t1_head
+                + [
+                    summarizer.make_summary_row(c_summary_stub),
+                    c_inp[ctrl_hist_len],
+                    latest_asst,
+                    c_latest_tool,
+                ]
+            )[0]
+            self.assertGreater(c_t1_floor, c_win_budget, "gate:two_pass_ctrl_t1_floor_over_window")
+            self.assertLessEqual(
+                c_t2_with_summary,
+                c_eng.threshold_tokens,
+                "gate:two_pass_ctrl_t2_floor_fits_target",
+            )
+            c_aux_calls, c_aux_fn = _make_aux_llm_stub(c_summary_stub)
+            with (
+                self.assertNoLogs("hermes_context_compiler.engine", level="WARNING"),
+                mock.patch.object(c_eng._stock, "compress", wraps=c_eng._stock.compress) as c_stock_spy,
+                mock.patch.object(agent_auxiliary_client, "call_llm", side_effect=c_aux_fn),
+            ):
+                c_out = c_eng.compress(c_inp, current_tokens=c_raw_tok + 200, force=False, bypass_cooldown=False)
+                c_stock_calls = c_stock_spy.call_count
+            self.assertEqual(c_stock_calls, 0, "gate:two_pass_ctrl_stock_zero")
+            self.assertEqual(len(c_aux_calls), 1, "gate:two_pass_ctrl_tier1_skipped_single_aux")
+            self.assertIn(
+                "OLDER_STEP_00",
+                _flatten_rows(c_aux_calls[0]["messages"]),
+                "gate:two_pass_ctrl_single_aux_is_tier2",
+            )
+            self.assertIsNot(c_out, c_inp, "gate:two_pass_ctrl_tier2_committed")
+            self.assertLessEqual(
+                selection.count_messages_tokens(c_out)[0],
+                c_eng.threshold_tokens,
+                "gate:two_pass_ctrl_fits_target",
+            )
+            self.assertIsNone(c_eng.last_compaction_error, "gate:two_pass_ctrl_no_error")
+            self._assert_pairs_intact(c_out, gate_prefix="two_pass_ctrl")
+            c_out_turn_start = selection._current_turn_start_index(c_out)
+            self.assertGreaterEqual(c_out_turn_start, 0, "gate:two_pass_ctrl_turn_start")
+            self._assert_turn_rows_have_no_reasoning(
+                c_out[c_out_turn_start:],
+                gate_prefix="two_pass_ctrl",
             )
 
 

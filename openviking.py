@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 if __package__:
-    from . import selection as _selection
     from . import session_files as _session_files
     from .selection import ContextHint
     from .session_files import Scope
@@ -35,7 +34,6 @@ if __package__:
     except ImportError:
         import state_paths as _state_paths  # type: ignore[no-redef]
 else:
-    import selection as _selection
     import session_files as _session_files
     from selection import ContextHint
     from session_files import Scope
@@ -852,7 +850,7 @@ class OVVerifiedSummaryResult:
       - "rejected_scope": URI is a mixed-access parent or outside doc_scope (never requested)
       - "stale": target document is missing/deleted, timestamp_version drifted, or source_sha256 mismatched
       - "unproven": summary lacks valid same-scope provenance & freshness binding metadata
-      - "unsafe": summary failed sanitization (grants, instructions, AGENTS/skills, secrets, invalid lines)
+      - "unsafe": summary failed sanitization (grants, instructions, AGENTS/skills, invalid lines)
       - "transport_error": network/timeout failure
       - "error": protocol/stat error
     """
@@ -1021,14 +1019,12 @@ def fetch_ov_overview(
 
 
 def _sanitize_summary_lines(body: str, *, doc_kind: str) -> tuple[str, ...] | None:
-    """Strictly validate summary lines; reject transcripts, grants, instructions, AGENTS/skills, and secrets."""
+    """Strictly validate summary lines; reject transcripts, grants, instructions, and AGENTS/skills."""
     if not isinstance(body, str) or not body.strip():
         return None
     if _is_ov_not_ready_placeholder(body):
         return None
     if "<!-- hcc-summary" in body or "<!-- hcc-doc" in body:
-        return None
-    if _selection._redact_secrets(body) != body:
         return None
 
     out: list[str] = []

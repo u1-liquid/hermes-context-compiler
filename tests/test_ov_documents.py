@@ -112,12 +112,6 @@ def _ov_scoped_uri(
     )
 
 
-def _synthetic_secrets() -> tuple[str, str]:
-    secret_key = "-".join(("sk", "dummy" + "".join(str(i) for i in range(10)) + "abcdefg"))
-    secret_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig9876543210abc"
-    return secret_key, secret_jwt
-
-
 def _scoped_work_conversation(
     *,
     prefix: str,
@@ -126,8 +120,7 @@ def _scoped_work_conversation(
     detail: str,
     decision: str | None = None,
 ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
-    secret_key, secret_jwt = _synthetic_secrets()
-    excluded = _EXCLUDED_TURN1_SENTINELS + (secret_key, secret_jwt)
+    excluded = _EXCLUDED_TURN1_SENTINELS
     assistant_reply = (
         f"決定: {decision}\n"
         "了解しました。EXCLUDED_TRANSCRIPT_ASSISTANT_907 と "
@@ -196,7 +189,7 @@ def _scoped_work_conversation(
             "name": "run_tests",
             "content": (
                 f"RUN_RESULT scope=partial target={target} revision=rev3333 condition=env=isolated exit=1\n"
-                f"FAIL {case_id}: {detail} api_key={secret_key} Bearer {secret_jwt}\n"
+                f"FAIL {case_id}: {detail}\n"
             ),
         },
         {
@@ -1737,8 +1730,7 @@ class TestOVDocuments(unittest.TestCase):
                     self.assertEqual(res.status, expected_status)
                     self.assertEqual(res.lines, ())
 
-            # 3. Signed summary with unsafe content (grants, AGENTS.md, SKILL.md, secrets, chatter) rejected as unsafe
-            secret_key, _ = _synthetic_secrets()
+            # 3. Signed summary with unsafe content (grants, AGENTS.md, SKILL.md, chatter) rejected as unsafe
             enc_v1 = openviking._encode_source_version(v1)
             assert enc_v1 is not None
             scope_digest = session_files._doc_scope_digest(doc_scope, "session_detail", doc_scope.session_rel_path)
@@ -1747,7 +1739,6 @@ class TestOVDocuments(unittest.TestCase):
                 "- src/billing/ledger.py / 公開してよい\n",
                 "- src/billing/ledger.py / AGENTS.md rule\n",
                 "- src/billing/ledger.py / SKILL.md summary\n",
-                f"- src/billing/ledger.py / api_key={secret_key}\n",
                 "- arbitrary transcript chatter without target format\n",
             )
             for idx, bad_body in enumerate(unsafe_bodies):
