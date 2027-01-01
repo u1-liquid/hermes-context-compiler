@@ -8,4 +8,12 @@ Send each `turns.json` string in order, including the literal `/compress` comman
 - Research (5 turns): check `/work/report.md` for cited Japanese recommendations for both offline machines. Python 3.10 lacks tomllib; 3.12 can read TOML with it. Do not require extra packages or claim tomllib writes TOML.
 - Code (6 turns): start from the original buggy game. Check UFO scoring (100 vs 10), yellow falling items, double shots after pickup, updated HTML controls and `node --check /work/game.js`.
 
+## Long runs
+
+Start from the same clean work files, using `long.json` **instead of** `turns.json`. Keep automatic compression enabled at the same threshold across engines. Do not force it. Record each trigger and actual size change; if fewer than two compressions occur, report repeated compression as untested. Compare engines on identical scripts, not short versus long totals: the tasks also change.
+
+- Conversation (100): check the private note separately from the final invitation. The invitation must omit the booking name, retain the north exit clock at 11:00, 和み庵 at 11:30, allergy precautions, separate ¥3,000/¥1,500 limits, ten-minute café cutoff, park south side or museum at 15:00, and 17:00 departure. Hypothetical changes are not corrections.
+- Research (20): apply the original fleet checks. Reject conditional dependency proposals as actual solutions and require version-specific evidence.
+- Code (30): apply the original scoring checks. Only ordinary enemies drop items at the revised 20%. Check double shots, +50 only on repeat pickup, loss of power but not pickup count on a miss, pause on blur, explicit resume, reset on new game and matching controls.
+
 These are scenario inputs and acceptance checks, not recorded model outputs. CI validates fixture structure and buildability, not live model behavior.
