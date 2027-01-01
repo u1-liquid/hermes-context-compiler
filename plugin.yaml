@@ -1,3 +1,7 @@
-name: hermes-context-compiler
-version: "0.1.0"
-description: "Context engine for Hermes that compiles the request context and compacts long sessions."
+name: marker
+version: 0.1.0
+description: Stable evidence references for structured reports
+kind: standalone
+optional_env: [MARKER_ISSUER_KEY, MARKER_OV_KEY]
+provides_hooks: [pre_llm_call, on_session_end, agent_loop_stopped]
+provides_middleware: [tool_execution, llm_request, llm_execution]

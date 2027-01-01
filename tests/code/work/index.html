@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vector Vanguard</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: radial-gradient(circle at top, #13203d 0%, #070b16 68%, #04070f 100%);
+      color: #e2e8f0;
+      font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    .arcade-shell {
+      width: 760px;
+      max-width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .hud {
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 12px;
+      padding: 12px 16px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .hud-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .title {
+      font-size: 1.1rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #7dd3fc;
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: rgba(30, 41, 59, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+
+    .swatch {
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .swatch-ordinary {
+      width: 11px;
+      height: 11px;
+      background: #2dd4bf;
+      border: 1.5px solid #99f6e4;
+      transform: rotate(45deg);
+    }
+
+    .swatch-ufo {
+      width: 18px;
+      height: 10px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #f472b6, #fbbf24, #f472b6);
+      border: 1.5px solid #fde68a;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .stat-card {
+      background: rgba(10, 17, 32, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 8px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .stat-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: #94a3b8;
+    }
+
+    .stat-value {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: #f8fafc;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stage-wrap {
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.5), 0 0 24px rgba(56, 189, 248, 0.1);
+      background: #050914;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 0.84rem;
+      color: #94a3b8;
+    }
+
+    .controls kbd {
+      display: inline-block;
+      padding: 2px 7px;
+      margin-right: 4px;
+      border-radius: 5px;
+      background: #1e293b;
+      border: 1px solid #475569;
+      color: #e2e8f0;
+      font-family: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <main class="arcade-shell">
+    <header class="hud">
+      <div class="hud-top">
+        <h1 class="title">Vector Vanguard</h1>
+        <div class="legend" aria-label="Target point values">
+          <span class="legend-item">
+            <span class="swatch swatch-ordinary" aria-hidden="true"></span>
+            <span>Ordinary <strong>10</strong></span>
+          </span>
+          <span class="legend-item">
+            <span class="swatch swatch-ufo" aria-hidden="true"></span>
+            <span>UFO <strong>100</strong></span>
+          </span>
+        </div>
+      </div>
+
+      <section class="stats" aria-label="Game status">
+        <div class="stat-card">
+          <span class="stat-label">Score</span>
+          <span class="stat-value" id="score">0</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Last Target</span>
+          <span class="stat-value" id="last-target">None</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Remaining</span>
+          <span class="stat-value" id="remaining">10</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Status</span>
+          <span class="stat-value" id="status">Active</span>
+        </div>
+      </section>
+    </header>
+
+    <div class="stage-wrap">
+      <canvas id="game-canvas" width="760" height="460" aria-label="Vector Vanguard arcade canvas"></canvas>
+    </div>
+
+    <footer class="controls">
+      <span><kbd>Arrows</kbd> Move</span>
+      <span><kbd>Space</kbd> Fire (one shot per press)</span>
+      <span><kbd>R</kbd> Reset</span>
+    </footer>
+  </main>
+
+  <script src="game.js"></script>
+</body>
+</html>

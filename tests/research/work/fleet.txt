@@ -1,0 +1,1 @@
+KITE-78: Python 3.10.14 / RILL-26: Python 3.12.5. Both offline; cannot add dependencies.

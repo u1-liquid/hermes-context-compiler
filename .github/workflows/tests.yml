@@ -56,36 +56,12 @@ jobs:
             printf 'PIP_NO_INDEX=1\n'
           } >> "$GITHUB_ENV"
 
-      - name: Run unit tests
+      - name: Build marker and check benchmark inputs
         run: |
-          "$TEST_ROOT/venv/bin/python" -B -m unittest -v \
-            tests.test_automatic_turn_start \
-            tests.test_cleanup.TestCleanupLocal \
-            tests.test_compaction \
-            tests.test_current_evidence \
-            tests.test_distribution \
-            tests.test_guidance_boundary \
-            tests.test_guidance_recall \
-            tests.test_guidance_skills \
-            tests.test_host \
-            tests.test_manual_real_session \
-            tests.test_missing_outcomes \
-            tests.test_openviking \
-            tests.test_ov_documents \
-            tests.test_ov_integration \
-            tests.test_ov_mode_guard \
-            tests.test_prefix_reuse \
-            tests.test_preservation \
-            tests.test_restart \
-            tests.test_run_evidence \
-            tests.test_run_scope \
-            tests.test_scope_fallback \
-            tests.test_scope_provenance \
-            tests.test_scope_recovery \
-            tests.test_scope_retention \
-            tests.test_selection \
-            tests.test_session_files \
-            tests.test_session_owner
+          go build -o marker-child main.go
+          "$TEST_ROOT/venv/bin/python" -m py_compile __init__.py engine.py records.py
+          node --check tests/code/work/game.js
+          jq -se 'map(length) == [14,5,6] and all(.[]; all(.[]; type == "string" and length > 0) and (map(select(startswith("/compress "))) | length == 1))' tests/{conversation,research,code}/turns.json
 
       - name: Validate plugin
         run: |
